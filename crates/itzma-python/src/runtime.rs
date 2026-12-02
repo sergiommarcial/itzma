@@ -42,6 +42,9 @@ struct Published {
     /// Bridge tasks running on `runtime`. Kept per runtime, so a forked
     /// child never waits on the parent's tasks, whose threads it lacks.
     in_flight: AtomicUsize,
+    /// Plain tasks that never enter Python (`spawn_task`). Kept apart so
+    /// `drain` does not wait on a task parked on a full channel.
+    background: AtomicUsize,
 }
 
 /// The runtime for the latest process that asked. No lock guards it, not even
@@ -113,6 +116,7 @@ fn current_for(pid: u32) -> Result<&'static Published, String> {
             pid,
             runtime: unsafe { &*runtime },
             in_flight: AtomicUsize::new(0),
+            background: AtomicUsize::new(0),
         }));
         match PUBLISHED.compare_exchange(seen, published, Ordering::AcqRel, Ordering::Acquire) {
             // Both are now published and never freed; what `seen` pointed at
@@ -171,13 +175,37 @@ where
     pyo3_async_runtimes::generic::future_into_py::<ItzmaRuntime, _, T>(py, fut)
 }
 
+/// Spawn a plain task on this process's runtime. It must never enter Python,
+/// so it is counted apart from the tasks `drain` waits for: a scan's range
+/// task parks on a full channel for as long as its reader stays open, and
+/// waiting on it would stall interpreter exit. Aborting the handle drops the
+/// future and the count with it.
+pub(crate) fn spawn_task<F>(fut: F) -> Result<tokio::task::JoinHandle<()>, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let published = current_for(std::process::id())?;
+    let task = InFlight::enter(&published.background);
+    Ok(published.runtime.spawn(async move {
+        let _task = task;
+        fut.await
+    }))
+}
+
+/// Plain background tasks (`spawn_task`) running on this process's runtime.
+#[cfg(test)]
+pub(crate) fn background_tasks() -> usize {
+    published_for(std::process::id()).map_or(0, |p| p.background.load(Ordering::SeqCst))
+}
+
 /// The task counters are per process, so the tests that read them run one at
 /// a time.
 #[cfg(test)]
 pub(crate) static COUNTER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Wait, up to `limit`, until no bridge task of this process's runtime is
-/// running. False if some still are. Call it with the GIL released, since
+/// running. Background tasks from `spawn_task` are not waited on, since they
+/// never touch Python. False if some still are. Call it with the GIL released, since
 /// the tasks it waits on may need it to finish.
 pub(crate) fn drain(limit: Duration) -> bool {
     let Some(published) = published_for(std::process::id()) else {

@@ -192,6 +192,12 @@ pub(crate) fn defaults() -> Value {
         "index": serde_json::to_value(IndexOptions::default()).unwrap_or_default(),
         "index_sparse": serde_json::to_value(IndexSparseOptions::default()).unwrap_or_default(),
         "index_attrs": serde_json::to_value(IndexAttrsOptions::default()).unwrap_or_default(),
+        "scan": {
+            "batch_rows": itzma_core::scan::DEFAULT_SCAN_BATCH_ROWS,
+            "max_batch_rows": itzma_core::scan::MAX_SCAN_BATCH_ROWS,
+            "parallel": crate::scan::DEFAULT_PARALLEL,
+            "read_ahead": crate::scan::DEFAULT_READ_AHEAD,
+        },
         "compaction": compaction_json(&CompactionOptions::default()),
         "gc": gc_json(&GcOptions::default()),
         "maintain": {
@@ -236,6 +242,15 @@ mod tests {
     use itzma_core::{CompactionOptions, GcOptions, MaintenanceOptions, QueryOptions};
 
     use super::*;
+
+    #[test]
+    fn scan_defaults() {
+        let d = defaults();
+        assert_eq!(d["scan"]["batch_rows"], 8192);
+        assert_eq!(d["scan"]["max_batch_rows"], 65_536);
+        assert_eq!(d["scan"]["parallel"], 4);
+        assert_eq!(d["scan"]["read_ahead"], 2);
+    }
 
     #[test]
     fn empty_is_the_default() {

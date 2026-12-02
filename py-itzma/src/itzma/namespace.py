@@ -7,7 +7,7 @@ worker, if the server forks) and share the handle across requests.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import timedelta
 from types import TracebackType
 from typing import Any, Literal
@@ -26,6 +26,7 @@ from itzma.reports import (
     parse_maintenance,
 )
 from itzma.results import FilterPage, Hits
+from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
 from itzma.store import Cache, FetchPolicy, Store
 
@@ -129,6 +130,42 @@ def _maintain_options(
             ),
         }
     )
+
+
+def _scan_options(
+    where: Expr | None,
+    batch_rows: int,
+    after: str | None,
+    until: str | None,
+    limit: int | None,
+) -> str:
+    return json.dumps(
+        {
+            "filter": None if where is None else where.to_dict(),
+            "batch_rows": batch_rows,
+            "after": after,
+            "until": until,
+            "limit": limit,
+        }
+    )
+
+
+def _scan_columns(columns: Sequence[str] | None) -> list[str] | None:
+    if isinstance(columns, str):
+        raise InvalidInput("columns takes a list of column names, not one string")
+    return None if columns is None else list(columns)
+
+
+def _check_scan_sizes(batch_rows: int, parallel: int, read_ahead: int, limit: int | None) -> None:
+    # The bridge takes usize, so a negative number would be an OverflowError.
+    if not 1 <= batch_rows <= MAX_BATCH_ROWS:
+        raise InvalidQuery(f"scan batch_rows must be between 1 and {MAX_BATCH_ROWS}")
+    if not 1 <= parallel <= 1024:
+        raise InvalidQuery("scan parallel must be between 1 and 1024")
+    if read_ahead < 1:
+        raise InvalidQuery("scan read_ahead must be at least 1")
+    if limit is not None and limit < 0:
+        raise InvalidQuery("scan limit must be 0 or more")
 
 
 # Frozen, so one shared default is safe.
@@ -475,6 +512,44 @@ class Namespace(_Handle):
         )
         return parse_maintenance(self._handle().maintain(options))
 
+    def scan(
+        self,
+        *,
+        where: Expr | None = None,
+        columns: Sequence[str] | None = None,
+        batch_rows: int = 8192,
+        after: str | None = None,
+        until: str | None = None,
+        limit: int | None = None,
+        parallel: int = 4,
+        read_ahead: int = 2,
+    ) -> ScanReader:
+        """Every document, or those matching ``where``, as Arrow batches in id order.
+
+        ``columns`` names what to return besides ``id``: ``"vector"``,
+        ``"sparse"`` and attribute columns (a field named like a built-in
+        column is ``attr_<name>``); ``None`` returns everything. ``after`` and
+        ``until`` bound the ids (``until`` included). ``parallel`` id ranges
+        are read at once, ``read_ahead`` batches ahead each. Each range also
+        holds the batch it is converting or waiting to queue, and the caller
+        holds the one it was handed, so at most
+        ``parallel * (read_ahead + 1) + 1`` batches are held: 13 at the
+        defaults, about 54 MiB at dimension 128. On top, each range holds
+        about 1.4 MiB per segment its id range reaches, and the runtime
+        about 15 MiB: a 400,000-row namespace in eight segments peaks at
+        about 84 MiB. A scan is not a
+        snapshot: writes that land while it runs may or may not be seen, but
+        no document appears twice.
+        """
+        _check_scan_sizes(batch_rows, parallel, read_ahead, limit)
+        data = self._handle().scan(
+            _scan_options(where, batch_rows, after, until, limit),
+            _scan_columns(columns),
+            parallel,
+            read_ahead,
+        )
+        return ScanReader(data)
+
     def __enter__(self) -> Namespace:
         return self
 
@@ -686,6 +761,28 @@ class AsyncNamespace(_Handle):
             fence_wal,
         )
         return parse_maintenance(await self._handle().maintain_async(options))
+
+    async def scan(
+        self,
+        *,
+        where: Expr | None = None,
+        columns: Sequence[str] | None = None,
+        batch_rows: int = 8192,
+        after: str | None = None,
+        until: str | None = None,
+        limit: int | None = None,
+        parallel: int = 4,
+        read_ahead: int = 2,
+    ) -> AsyncScanReader:
+        """Every document, or those matching ``where``, as Arrow batches; see ``Namespace.scan``."""
+        _check_scan_sizes(batch_rows, parallel, read_ahead, limit)
+        data = await self._handle().scan_async(
+            _scan_options(where, batch_rows, after, until, limit),
+            _scan_columns(columns),
+            parallel,
+            read_ahead,
+        )
+        return AsyncScanReader(data)
 
     async def __aenter__(self) -> AsyncNamespace:
         return self

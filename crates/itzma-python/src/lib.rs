@@ -14,6 +14,7 @@ mod predicate;
 mod reports;
 mod results;
 mod runtime;
+mod scan;
 mod schema;
 mod store;
 mod write;
@@ -102,6 +103,7 @@ fn _itzma(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<results::PyHits>()?;
     m.add_class::<results::PyRows>()?;
     m.add_class::<maintainer::PyMaintainer>()?;
+    m.add_class::<scan::PyScanReader>()?;
     m.add_function(wrap_pyfunction!(convert::docs::batch_from_rows, m)?)?;
     m.add_function(wrap_pyfunction!(convert::docs::batch_from_columns, m)?)?;
     m.add_function(wrap_pyfunction!(convert::arrow::stream_from_arrow, m)?)?;

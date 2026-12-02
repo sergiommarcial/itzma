@@ -202,6 +202,7 @@ pub use put::{
 pub use query::{DEFAULT_RERANK, QueryOptions};
 pub use recover::RecoverReport;
 pub use search::Hit;
+pub use segment::Matrix;
 pub use sparse_indexer::{IndexSparseOptions, IndexSparseReport};
 pub use sparse_query::SparseQueryOptions;
 pub use stream::{

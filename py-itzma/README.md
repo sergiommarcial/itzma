@@ -74,7 +74,9 @@ attr("tag") == None  # is_null()
 
 Wrap each comparison in parentheses: `&` and `|` bind tighter than `==` and `>=`. Leaving them out raises a `TypeError` that says so. A comparison with a missing or null field is false, and `~` flips it, so `~(attr("tag") == "x")` also matches documents with no tag.
 
-`ns.filter(where, limit=100, after=None)` pages through matching documents in id order with no vector. `ns.query_sparse(terms, top_k)` ranks by the dot product of sparse `(term id, weight)` vectors.
+`ns.filter(where, limit=100, after=None)` pages through matching documents in id order with no vector.
+
+`ns.scan(where=None, columns=None, batch_rows=8192, after=None, until=None, limit=None, parallel=4, read_ahead=2)` reads the whole namespace, or the part matching `where`, in id order as Arrow record batches, from one open of every segment instead of one per page. `columns` names what to return besides `id` (`"vector"`, `"sparse"`, attribute columns; `None` returns everything). The reader iterates record batches, and `pyarrow` and Polars read it through `__arrow_c_stream__`: `ns.scan().to_arrow()` and `ns.scan().to_polars()` collect it. `parallel` id ranges are read at the same time. `AsyncNamespace.scan` returns an `AsyncScanReader` for `async for`. A scan is not a snapshot, and it needs `pyarrow` or `polars` only to collect, not to iterate. `ns.query_sparse(terms, top_k)` ranks by the dot product of sparse `(term id, weight)` vectors.
 
 ## Keeping it compacted and indexed
 

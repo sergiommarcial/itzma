@@ -30,11 +30,13 @@ from itzma.reports import (
     MaintenanceReport,
 )
 from itzma.results import FilterPage, Hit, Hits, Row
+from itzma.scan import AsyncScanReader, ScanReader
 from itzma.schema import AttrType, Metric, Schema
 from itzma.store import Cache, FetchPolicy, Gate, Store
 
 __all__ = [
     "AsyncNamespace",
+    "AsyncScanReader",
     "Attr",
     "AttrType",
     "Cache",
@@ -55,6 +57,7 @@ __all__ = [
     "Metric",
     "Namespace",
     "Row",
+    "ScanReader",
     "Schema",
     "Store",
     "BatchTooLarge",

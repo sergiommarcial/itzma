@@ -492,6 +492,46 @@ def build_streamed_uploads(directory: Path, size: str, rng: random.Random) -> Bu
     return Built(files=("rows.jsonl", "schema.json"), rows=len(rows))
 
 
+SCAN_DIM = 4
+SCAN_ROWS = {"small": 3_000, "full": 200_000}
+SCAN_GROUPS = 3
+SCAN_SCHEMA = {"n": "number", "group": "string"}
+
+
+def build_public_scan(directory: Path, size: str, rng: random.Random) -> Built:
+    """A bulk set: rows to read back in id order, each with its position and one of three groups.
+
+    `n` is the row's position and `group` is `g-<n mod 3>`, so the count a
+    filter must return is known without running it. `queries.json` lists the
+    reads the demo makes: every row, and one group of the three.
+    """
+    count = SCAN_ROWS[size]
+    rows = [
+        {
+            "id": f"row-{number:08d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(SCAN_DIM)],
+            "attrs": {"n": number, "group": f"g-{number % SCAN_GROUPS}"},
+        }
+        for number in range(count)
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    (directory / "schema.json").write_text(json.dumps(SCAN_SCHEMA, indent=2, sort_keys=True) + "\n")
+    queries = [
+        {
+            "name": "all-rows",
+            "predicate": {"Number": {"field": "n", "op": "Ge", "value": 0}},
+            "expected": count,
+        },
+        {
+            "name": "one-group",
+            "predicate": {"Text": {"field": "group", "op": "Eq", "value": "g-1"}},
+            "expected": sum(1 for row in rows if row["attrs"]["group"] == "g-1"),
+        },
+    ]
+    (directory / "queries.json").write_text(json.dumps(queries, indent=2, sort_keys=True) + "\n")
+    return Built(files=("rows.jsonl", "schema.json", "queries.json"), rows=count)
+
+
 SPARSE_DIM = 4
 SPARSE_ROWS = {"small": 400, "full": 100_000}
 SPARSE_QUERIES = {"small": 10, "full": 100}
@@ -823,6 +863,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_streamed_uploads,
         shown_by="crates/itzma-core/examples/streamed_upload.rs",
         readme="Compaction, garbage collection and maintenance",
+    ),
+    Dataset(
+        name="public-scan",
+        since="0.4.0",
+        summary="Rows read back in id order, with the count of every read worked out, to compare one scan with paging filter",
+        build=build_public_scan,
+        shown_by="crates/itzma-core/examples/scan.rs",
+        readme="Scanning",
     ),
 )
 

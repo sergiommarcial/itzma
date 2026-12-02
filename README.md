@@ -207,6 +207,18 @@ Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Te
 
 A filter on `query_with` is applied after shadowing, and a source short of matches is asked again for more, so the answer is the true filtered top `top_k`, short only when fewer documents match.
 
+## Scanning
+
+`Namespace::scan(ScanOptions)` reads the whole namespace in id order as a stream of batches. It loads the manifest once, folds the WAL tail once and opens every live segment once, then hands out batches from one merge it keeps between them, so each block is read once however many batches there are. Paging `filter` starts again at every page.
+
+`ScanOptions` has a `filter`, the `columns` each batch carries (`Columns`: vectors, sparse vectors and `AttrColumns::None`, `All` or `Fields`; ids always), `batch_rows` (1 to 65,536, default 8,192), `after` and `until` (ids, `until` included) and a `limit`. A batch holds its vectors as one `Matrix`, and the read budget is renewed for every slice of up to 1,024 rows a batch draws, so a namespace bigger than the budget can be scanned, though one batch whose vectors need more than the budget fails: lower `batch_rows`.
+
+A scan is not a snapshot. If a segment it is reading is collected under it, it reloads the manifest and carries on after the last id it handed out, so later rows can come from a newer state than earlier ones, and no id appears twice. Work advances only while the stream is polled and dropping the stream stops it. It reads through the store the handle was opened with, never the cache, so a bulk read does not push out what queries keep warm.
+
+`Namespace::scan_splits(n)` returns up to `n` id ranges of about equal weight, from the segment directories and no data reads, to scan at the same time: pass each to `ScanOptions::range`. In Python, `Namespace.scan(...)` returns a `ScanReader` of Arrow record batches (`pyarrow` and Polars read it through the Arrow C stream interface, and `to_arrow()` and `to_polars()` collect it), reading `parallel` ranges at once, and `AsyncNamespace.scan` gives an `AsyncScanReader` for `async for`.
+
+On the synthetic `public-scan` data (3,000 rows, segment format 2, pages of 100), reading every row by paging `filter` made 177 requests and read about 2.5 MB; one scan made 5 requests and read about 0.2 MB. A scan reads every row whatever its filter, so it does not skip blocks the way a filtered page can: it pays when you want most of the namespace, and paging is cheaper for a few rows.
+
 ## Attribute indexes
 
 A field can be declared indexed at create: `AttrSchema::new().indexed_field("sku", AttrType::Text)` in Rust, `Schema(..., indexed=frozenset({"sku"}))` in Python. The choice is made once and cannot change. `Namespace::index_attrs(&IndexAttrsOptions)` then builds one object per segment (`attr-idx-<n>.bin`): for each indexed field, a sorted table from value to the rows that hold it, with set fields indexed by element. Neither `compact` nor `maintain` builds it, so schedule `index_attrs` after them. `rebuild: true` builds again over existing ones.
