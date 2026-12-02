@@ -385,6 +385,8 @@ Without options, GCS uses Google's default credentials (Workload Identity on GKE
 itzma-store-gcs = "0.2"
 ```
 
+Every write through the S3 and Azure adapters carries a checksum of its body, so the service refuses one that was damaged on the way. S3 gets a SHA-256 with each PUT and each multipart part (and `complete` lists them); Azure gets a Content-MD5 with each Put Blob and each staged block. The check costs one hash of the body on your side and no request. With a custom endpoint the S3 SDK sends checksums only when an operation requires one, which is why the adapter computes it itself.
+
 A store counts as supported when it passes the conformance suite in `crates/itzma-store` (`itzma_store::conformance_tests!`). Each adapter runs it in CI against an emulator: storage-testbench for GCS, Azurite for Azure, MinIO for S3 (`make test-gcs`, `make test-azure`, `make test-aws`). The Python package builds on these adapters for `gs://`, `az://` and `s3://`.
 
 ## Limits

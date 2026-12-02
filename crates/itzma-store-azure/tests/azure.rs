@@ -491,3 +491,28 @@ async fn a_container_url_with_a_trailing_slash_works() {
     assert_eq!(store.head(&key).await.expect("head").size, 1);
     store.delete(&key).await.expect("delete");
 }
+
+/// Azure checks the MD5 every write carries: a body that changes after it was
+/// checksummed is refused and nothing is stored. A small body goes up in one
+/// Put Blob, a big one in staged blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_damaged_on_the_way_is_refused() {
+    let Some(damaged) = common::damaged() else {
+        return;
+    };
+    let Some(honest) = common::azure().await else {
+        return;
+    };
+    for (name, size) in [("small", 24usize), ("big", 5 * 1024 * 1024)] {
+        let key = Path::from(name);
+        let err = damaged
+            .put(&key, PutPayload::from(vec![7u8; size]))
+            .await
+            .expect_err("a damaged body is refused");
+        assert!(err.to_string().contains("Md5"), "{name}: {err}");
+        assert!(
+            matches!(honest.head(&key).await, Err(Error::NotFound { .. })),
+            "{name}"
+        );
+    }
+}
