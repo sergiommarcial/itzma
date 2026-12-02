@@ -227,6 +227,24 @@ def build_lifecycle(directory: Path, size: str, rng: random.Random) -> Built:
     return build_compaction_shadowing(directory, size, rng)
 
 
+COLUMNAR_DIM = 8
+COLUMNAR_ROWS = {"small": 800, "full": 200_000}
+
+
+def build_columnar_ingest(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows to load as Arrow batches, numpy columns or plain dicts, with typed attributes."""
+    rows = [
+        {
+            "id": f"row-{number:08d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(COLUMNAR_DIM)],
+            "attrs": {"tag": rng.choice(["a", "b", "c", "d"]), "year": 1990 + rng.randrange(35)},
+        }
+        for number in range(COLUMNAR_ROWS[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -298,6 +316,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Overlapping writes and deletes for a namespace's whole life: compaction, GC, a lost manifest, recovery and inspect",
         build=build_lifecycle,
         shown_by="crates/itzma-core/examples/lifecycle.rs",
+    ),
+    Dataset(
+        name="columnar-ingest",
+        since="0.1.0",
+        summary="The same rows as dicts, numpy columns, an Arrow table and a streamed Arrow reader, for columnar ingest and the Python bridge's input",
+        build=build_columnar_ingest,
+        shown_by="py-itzma/demos/columnar_ingest.py",
     ),
     Dataset(
         name="flat-search",
