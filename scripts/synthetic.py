@@ -245,6 +245,165 @@ def build_columnar_ingest(directory: Path, size: str, rng: random.Random) -> Bui
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+FORMAT3_DIM = 4
+FORMAT3_ROWS = {"small": 1_200, "full": 200_000}
+FORMAT3_SCHEMA = {
+    "active": "bool",
+    "price": "number",
+    "tag": "string",
+    "labels": "set<string>",
+    "scores": "set<number>",
+}
+
+
+def _format3_predicates() -> list[tuple[str, dict, Callable[[dict], bool]]]:
+    """Each predicate as the filter's JSON and as a plain Python test: two oracles for one answer.
+
+    A missing attribute compares false and `Not` flips the result, as in the filter.
+    """
+
+    def num(attrs: dict, name: str) -> float | None:
+        value = attrs.get(name)
+        return None if value is None else float(value)
+
+    def price_under(attrs: dict) -> bool:
+        price = num(attrs, "price")
+        return price is not None and price < 100.0
+
+    return [
+        ("active", {"IsTrue": "active"}, lambda a: a.get("active") is True),
+        (
+            "cheap",
+            {"Number": {"field": "price", "op": "Lt", "value": 100.0}},
+            price_under,
+        ),
+        (
+            "mid-range",
+            {"Between": {"field": "price", "low": 400.0, "high": 500.0}},
+            lambda a: num(a, "price") is not None and 400.0 <= num(a, "price") <= 500.0,  # type: ignore[operator]
+        ),
+        (
+            "rare-tag",
+            {"Text": {"field": "tag", "op": "Eq", "value": "rare"}},
+            lambda a: a.get("tag") == "rare",
+        ),
+        ("no-price", {"IsNull": "price"}, lambda a: a.get("price") is None),
+        (
+            "active-and-cheap",
+            {
+                "And": [
+                    {"IsTrue": "active"},
+                    {"Number": {"field": "price", "op": "Lt", "value": 100.0}},
+                ]
+            },
+            lambda a: a.get("active") is True and price_under(a),
+        ),
+        (
+            "not-common",
+            {"Not": {"Text": {"field": "tag", "op": "Eq", "value": "common"}}},
+            lambda a: a.get("tag") != "common",
+        ),
+        (
+            "has-red",
+            {"Contains": {"field": "labels", "value": {"Text": "red"}}},
+            lambda a: "red" in (a.get("labels") or []),
+        ),
+        (
+            "has-score-3",
+            {"Contains": {"field": "scores", "value": {"Number": 3.0}}},
+            lambda a: 3.0 in (a.get("scores") or []),
+        ),
+    ]
+
+
+def build_segment_format_3(directory: Path, size: str, rng: random.Random) -> Built:
+    """Every attribute type with missing values, in two orders: sorted by price and shuffled.
+
+    `docs-sorted.jsonl` and `docs-shuffled.jsonl` hold the same rows, so a
+    format 3 segment's zone maps can skip blocks in one and not the other while
+    the answers stay equal. `predicates.json` lists filters with the count each
+    must return, worked out here without the filter.
+    """
+    rows = []
+    for number in range(FORMAT3_ROWS[size]):
+        attrs: dict = {}
+        if rng.random() > 0.1:
+            attrs["active"] = rng.random() < 0.4
+        if rng.random() > 0.1:
+            attrs["price"] = round(rng.uniform(0.0, 1000.0), 2)
+        if rng.random() > 0.1:
+            draw = rng.random()
+            attrs["tag"] = "rare" if draw < 0.02 else "common" if draw < 0.6 else "other"
+        attrs["labels"] = rng.sample(["red", "green", "blue", "gold"], rng.randrange(0, 4))
+        attrs["scores"] = sorted(rng.sample([1.0, 2.0, 3.0, 4.0, 5.0], rng.randrange(0, 4)))
+        rows.append(
+            {
+                "id": f"item-{number:08d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FORMAT3_DIM)],
+                "attrs": attrs,
+            }
+        )
+    shuffled = list(rows)
+    rng.shuffle(shuffled)
+    by_price = sorted(
+        rows,
+        key=lambda r: (r["attrs"].get("price") is None, r["attrs"].get("price") or 0.0, r["id"]),
+    )
+    write_jsonl(directory / "docs-shuffled.jsonl", shuffled)
+    write_jsonl(directory / "docs-sorted.jsonl", by_price)
+    predicates = [
+        {
+            "name": name,
+            "predicate": predicate,
+            "expected": sum(1 for row in rows if test(row["attrs"])),
+        }
+        for name, predicate, test in _format3_predicates()
+    ]
+    (directory / "predicates.json").write_text(
+        json.dumps(predicates, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "schema.json").write_text(json.dumps(FORMAT3_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(
+        files=("docs-shuffled.jsonl", "docs-sorted.jsonl", "predicates.json", "schema.json"),
+        rows=len(rows),
+    )
+
+
+SPARSE_DIM = 4
+SPARSE_ROWS = {"small": 400, "full": 100_000}
+SPARSE_QUERIES = {"small": 10, "full": 100}
+SPARSE_VOCABULARY = {"small": 200, "full": 20_000}
+
+
+def _zipf_terms(rng: random.Random, vocabulary: int, count: int) -> list[tuple[int, float]]:
+    """Distinct term ids drawn with weight 1/(rank+1): a few terms in nearly every row."""
+    weights = [1.0 / (rank + 1) for rank in range(vocabulary)]
+    chosen: set[int] = set()
+    while len(chosen) < count:
+        chosen.update(rng.choices(range(vocabulary), weights=weights, k=count - len(chosen)))
+    return [(term, round(rng.uniform(0.1, 1.0), 4)) for term in sorted(chosen)]
+
+
+def build_sparse_vectors(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows with a dense vector and a sparse one whose terms follow a Zipf law, and sparse queries."""
+    vocabulary = SPARSE_VOCABULARY[size]
+    rows = [
+        {
+            "id": f"doc-{number:07d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(SPARSE_DIM)],
+            "sparse": _zipf_terms(rng, vocabulary, rng.randrange(3, 13)),
+        }
+        for number in range(SPARSE_ROWS[size])
+    ]
+    queries = [
+        {"id": f"q-{number}", "terms": _zipf_terms(rng, vocabulary, rng.randrange(2, 6))}
+        for number in range(SPARSE_QUERIES[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -323,6 +482,20 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="The same rows as dicts, numpy columns, an Arrow table and a streamed Arrow reader, for columnar ingest and the Python bridge's input",
         build=build_columnar_ingest,
         shown_by="py-itzma/demos/columnar_ingest.py",
+    ),
+    Dataset(
+        name="segment-format-3",
+        since="0.1.0",
+        summary="Every attribute type with missing values, sorted by price and shuffled, with the count each filter must return, for typed columns and zone maps",
+        build=build_segment_format_3,
+        shown_by="crates/itzma-core/examples/segment_format.rs",
+    ),
+    Dataset(
+        name="sparse-vectors",
+        since="0.1.0",
+        summary="Rows with a sparse vector whose terms follow a Zipf law, so a few terms overlap almost everywhere, and sparse queries",
+        build=build_sparse_vectors,
+        shown_by="py-itzma/demos/sparse_vectors.py",
     ),
     Dataset(
         name="flat-search",
