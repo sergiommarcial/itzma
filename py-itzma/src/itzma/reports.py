@@ -38,6 +38,8 @@ class GcReport:
     sparse_indexes_too_young: int
     attr_indexes_deleted: int
     attr_indexes_too_young: int
+    staging_deleted: int
+    staging_too_young: int
 
 
 @dataclass(frozen=True)

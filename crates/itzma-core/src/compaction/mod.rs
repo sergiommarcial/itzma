@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{ObjectMeta, ObjectStore};
 
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
@@ -26,6 +26,7 @@ use crate::fetch::FetchPolicy;
 use crate::gc;
 use crate::layer;
 use crate::manifest::{self, Manifest};
+use crate::put::{self, Body, Uploader};
 use crate::segment::SegmentWriter;
 use crate::sparse;
 use crate::{segment, wal};
@@ -198,6 +199,29 @@ fn partition(sizes: &[u64], target_count: usize) -> Vec<usize> {
     cuts
 }
 
+/// What the folded tail adds to an output segment: its listed size is
+/// compressed (ZSTD), so a tail that compresses well would look
+/// small and a merge mostly of tail would not spill. Its decoded
+/// rows are in hand, so they are counted: each document's id, vector and
+/// sparse terms, each tombstone's id, plus a little per row. Attributes are
+/// not serialized to be measured, so this is a lower bound of the segment;
+/// the listed size is too, and the larger is kept.
+fn tail_stored(listed: u64, tail: &layer::Layer, dim: usize) -> u64 {
+    let docs: u64 = tail
+        .docs()
+        .map(|doc| {
+            let sparse = doc.sparse.as_ref().map_or(0, Vec::len);
+            (doc.id.len() + dim * 4 + sparse * 8 + 16) as u64
+        })
+        .sum();
+    let tombstones: u64 = tail
+        .sorted_tombstones()
+        .iter()
+        .map(|id| id.len() as u64 + 8)
+        .sum();
+    listed.max(docs + tombstones)
+}
+
 /// The `data.bin` object's size in one segment's directory, from a listing
 /// (`gc::group`'s output), or 0 if the listing does not show it (a stale
 /// read against a manifest a merge or a GC has since moved past — the actual
@@ -255,6 +279,7 @@ fn fit(sizes: &[u64], cuts: Vec<usize>, limit: u64) -> Vec<usize> {
 /// One compaction run against a manifest the caller has already loaded and
 /// validated. See the module docs and
 /// [`Namespace::compact`](crate::Namespace::compact).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     store: &dyn ObjectStore,
     namespace: &str,
@@ -263,6 +288,7 @@ pub(crate) async fn run(
     options: &CompactionOptions,
     read_budget: u64,
     policy: &FetchPolicy,
+    upload: &Uploader,
 ) -> Result<Compaction> {
     let folded = manifest.wal_folded_through;
     let live = manifest.live_segments;
@@ -317,7 +343,7 @@ pub(crate) async fn run(
         units.push(Unit {
             lo: folded + 1,
             hi: last_seq,
-            stored: tail_size_estimate,
+            stored: tail_stored(tail_size_estimate, &tail, schema.dim),
             charge: tail_size_estimate,
         });
     }
@@ -352,8 +378,8 @@ pub(crate) async fn run(
                 schema.attrs.clone(),
             )
             .await?;
-            write_segment(store, namespace, &id, data).await?;
-            write_sparse(store, namespace, &id, sparse).await?;
+            write_segment(store, namespace, &id, data.into(), upload).await?;
+            write_sparse(store, namespace, &id, sparse.map(Body::from), upload).await?;
 
             let published = manifest::update_if(store, namespace, |m| {
                 if m.wal_folded_through != folded || m.live_segments != live {
@@ -417,15 +443,22 @@ pub(crate) async fn run(
                         inputs.push(merge::Input::layer(t));
                     }
                 }
-                let writer =
+                let mut writer =
                     SegmentWriter::new(schema.dim, manifest.segment_format, &schema.attrs)?;
+                // An output expected over the streaming threshold spills its
+                // sections to files as they fill, so the merge holds
+                // about a chunk per section instead of the whole segment.
+                let expected: u64 = units[start..end].iter().map(|u| u.stored).sum();
+                if expected > upload.options.stream_above {
+                    writer.spill_to(&upload.options.spill());
+                }
                 let writer = merge::merge_into(inputs, group_lo == 1, writer).await?;
                 docs += writer.docs();
                 tombstones += writer.tombstones();
                 let id = segment::segment_id(group_lo, group_hi);
                 let (data, sparse) = finish_on(writer).await?;
-                write_segment(store, namespace, &id, data).await?;
-                write_sparse(store, namespace, &id, sparse).await?;
+                write_segment(store, namespace, &id, data, upload).await?;
+                write_sparse(store, namespace, &id, sparse, upload).await?;
                 new_live.push(id);
                 start = end;
             }
@@ -464,119 +497,84 @@ pub(crate) async fn run(
 
 /// [`SegmentWriter::finish`] on the maintenance lane: it builds the Bloom
 /// filter and the directory over every row.
-async fn finish_on(writer: SegmentWriter) -> Result<(PutPayload, Option<PutPayload>)> {
+async fn finish_on(writer: SegmentWriter) -> Result<(Body, Option<Body>)> {
     let cost = Cost::Bytes(writer.docs() * 64 + writer.tombstones() * 16);
-    cpu::run(Lane::Maintenance, cost, move || writer.finish()).await
+    cpu::run(Lane::Maintenance, cost, move || writer.finish_body()).await
 }
 
-/// Bytes compared per request when an object is already at a key.
-const COMPARE_PIECE: usize = 8 * 1024 * 1024;
-
-/// Put the segment at its final key with put-if-absent. An object already at
-/// that key is not trusted: it must be byte-identical to what this run built,
-/// or it is damaged (or came from an encoder that disagrees), and publishing
-/// it would poison the namespace. It is never overwritten.
-async fn write_segment(
+/// Write a segment's `data.bin` with put-if-absent, or reuse an identical
+/// object already at the key, streamed through a staging key when it is large.
+pub(crate) async fn write_segment(
     store: &dyn ObjectStore,
     namespace: &str,
     id: &str,
-    data: PutPayload,
+    data: Body,
+    upload: &Uploader,
 ) -> Result<()> {
     let path = segment::segment_path(namespace, id);
-    put_or_reuse(
+    put::write(
         store,
         &path,
         data,
-        segment::missing,
-        "an object already at this key differs from the segment this range produces; if the \
-         manifest does not list it, delete it and rerun",
+        upload,
+        &put::Refusal {
+            missing: segment::missing,
+            differs: "an object already at this key differs from the segment this range \
+                      produces; if the manifest does not list it, delete it and rerun",
+        },
     )
     .await
 }
 
-/// Write the segment's sparse sidecar with the same put-if-absent,
-/// byte-compare-on-reuse rule [`write_segment`] uses for `data.bin` — only
-/// when the writer made one, which it does when at least one document has a
-/// sparse vector, since a segment with none legitimately has no `sparse.bin`.
-async fn write_sparse(
+/// Write the segment's sparse sidecar with the same put-if-absent, when it
+/// has one.
+pub(crate) async fn write_sparse(
     store: &dyn ObjectStore,
     namespace: &str,
     id: &str,
-    sparse: Option<PutPayload>,
+    sparse: Option<Body>,
+    upload: &Uploader,
 ) -> Result<()> {
     let Some(sparse) = sparse else {
         return Ok(());
     };
     let path = sparse::sparse_path(namespace, id);
-    put_or_reuse(
+    put::write(
         store,
         &path,
         sparse,
-        sparse::missing,
-        "an object already at this key differs from the sparse sidecar this range produces; if \
-         the manifest's segment is not live, delete it and rerun",
+        upload,
+        &put::Refusal {
+            missing: sparse::missing,
+            differs: "an object already at this key differs from the sparse sidecar this range \
+                      produces; if the manifest's segment is not live, delete it and rerun",
+        },
     )
     .await
-}
-
-/// Put `payload` at `path` with put-if-absent, or accept an object already
-/// there only if it holds the same bytes, compared a piece at a time so the
-/// existing object is never held whole beside the new one. A dead
-/// orphan can be deleted by garbage collection between the refused put and
-/// the compare; that is `missing`, which `Namespace::compact` treats as a
-/// stale read.
-async fn put_or_reuse(
-    store: &dyn ObjectStore,
-    path: &Path,
-    payload: PutPayload,
-    missing: fn(&Path) -> ItzmaError,
-    differs: &str,
-) -> Result<()> {
-    match store
-        .put_opts(path, payload.clone(), PutOptions::from(PutMode::Create))
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(object_store::Error::AlreadyExists { .. }) => {
-            match same_object(store, path, &payload).await {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(ItzmaError::CorruptSegment {
-                    path: path.to_string(),
-                    reason: differs.into(),
-                }),
-                Err(object_store::Error::NotFound { .. }) => Err(missing(path)),
-                Err(e) => Err(e.into()),
-            }
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Whether the object at `path` holds exactly `payload`'s bytes.
-async fn same_object(
-    store: &dyn ObjectStore,
-    path: &Path,
-    payload: &PutPayload,
-) -> object_store::Result<bool> {
-    if store.head(path).await?.size != payload.content_length() as u64 {
-        return Ok(false);
-    }
-    let mut at = 0u64;
-    for chunk in payload.iter() {
-        for piece in chunk.chunks(COMPARE_PIECE) {
-            let end = at + piece.len() as u64;
-            if store.get_range(path, at..end).await?.as_ref() != piece {
-                return Ok(false);
-            }
-            at = end;
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tail that compresses well is counted by its rows, not by its
+    /// listed size, so a merge mostly of tail still spills.
+    #[test]
+    fn a_compressible_tail_is_counted_by_its_rows() {
+        let mut tail = layer::Layer::new();
+        for i in 0..1000 {
+            tail.apply(crate::document::WalOp::Upsert(crate::document::Document {
+                id: format!("d{i:04}"),
+                vector: vec![0.0; 128],
+                attrs: None,
+                sparse: None,
+            }));
+        }
+        tail.apply(crate::document::WalOp::Delete("gone".into()));
+        let rows = tail_stored(0, &tail, 128);
+        assert!(rows >= 1000 * 128 * 4, "{rows}");
+        assert_eq!(tail_stored(u64::MAX, &tail, 128), u64::MAX);
+    }
 
     #[test]
     fn oversized_forces_a_merge_even_under_max_segments() {

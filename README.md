@@ -239,6 +239,8 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **`compact`** folds the WAL tail into a new segment and publishes it with one conditional manifest update. When there are more than `max_segments` (default 8) live segments, or one is at `max_segment_bytes` (default 128 MiB), it merges instead, into size-capped segments, streaming the inputs. A segment's bytes depend only on its WAL range, so a rerun after a crash writes the same object, and racing compactors cannot publish different answers. Compaction never deletes anything.
 
+**Large segments.** A segment (or its `sparse.bin`) over 64 MiB is not sent as one PUT. It goes up in parts of 8 MiB, four at a time, to `segments/<id>/staging-<nonce>.bin`, then is copied to its key with put-if-absent (`CopyMode::Create`), so the byte compare and the race between two compactors work exactly as above. The staging object is deleted afterwards, and one a stopped run leaves is collected by `gc` once it is older than `min_age`. A merge whose output is expected over that size also writes its sections to spill files in an `itzma-<pid>` directory under the system temp directory as they fill, so it holds a few parts instead of its whole output. `Namespace::with_upload_options(UploadOptions)` changes the threshold, the part size (at least 5 MiB), the parts in flight and the spill directory. On a store that cannot copy with put-if-absent, an object up to `fallback_max` (256 MiB) is written with one PUT instead and a larger one fails. A multipart upload that never completed does not show in a listing, so give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day. The Azure adapter copies by reading the staging object back and writing it in one request, so on Azure a streamed segment is held whole while it is copied.
+
 **`gc`** deletes segments that a merge or a later fold replaced, once they and their replacement are at least `min_age` old (default 24 hours), so readers still holding an old manifest have time to finish. With `fence_wal: true` it also replaces folded WAL objects with 8-byte fences, which keep put-if-absent working at their keys. WAL objects are never deleted. `dry_run` reports what it would do.
 
 **`maintain`** is the one call to schedule (from cron, a loop, a worker): it compacts when the tail is long enough (64 objects, 64 MiB, or an optional age) or there are too many segments, then runs `gc`. The library starts no background task itself; the Python bridge has an optional maintainer.
@@ -309,6 +311,7 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
   segments/<lo>-<hi>/sparse-idx-<n>.bin its sparse inverted index, generation n
   segments/<lo>-<hi>/attr-idx-<n>.bin  its attribute index, generation n
   segments/<lo>-<hi>/generation       the highest index generation ever used
+  segments/<lo>-<hi>/staging-<nonce>.bin a large segment's upload in progress, deleted after its copy
   gc/fenced-through                   a hint for gc, only with fence_wal
 ```
 

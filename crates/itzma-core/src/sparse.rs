@@ -98,7 +98,19 @@ impl SparseWriter {
     }
 
     /// The object, and whether any row was given a sparse vector.
+    #[cfg(test)]
     pub(crate) fn finish(self) -> Result<(object_store::PutPayload, bool)> {
+        let (body, any) = self.finish_body()?;
+        Ok((body.into_memory()?, any))
+    }
+
+    /// Spill the body's sealed chunks to files under `spill`.
+    pub(crate) fn spill_to(&mut self, spill: &crate::put::Spill) {
+        self.body.spill_to(spill);
+    }
+
+    /// [`finish`](Self::finish) as a body, which may be in a spill file.
+    pub(crate) fn finish_body(self) -> Result<(crate::put::Body, bool)> {
         let rows = u32::try_from(self.dir.len()).map_err(|_| ItzmaError::CorruptSegment {
             path: "(encoding)".into(),
             reason: "too many rows for sparse.bin's u32 row count".into(),
@@ -111,10 +123,10 @@ impl SparseWriter {
             head.extend_from_slice(&term_count.to_le_bytes());
             head.extend_from_slice(&byte_offset.to_le_bytes());
         }
-        let payload = std::iter::once(Bytes::from(head))
-            .chain(self.body.into_bytes())
-            .collect();
-        Ok((payload, self.any))
+        let mut body = crate::put::Body::default();
+        body.push(Bytes::from(head));
+        self.body.into_body(&mut body)?;
+        Ok((body, self.any))
     }
 }
 

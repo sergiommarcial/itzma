@@ -82,6 +82,10 @@ pub fn s3_at(prefix: &str) -> Option<Arc<dyn ObjectStore>> {
         .with_secret_access_key(var("ITZMA_TEST_S3_SECRET_KEY", "itzma-test-secret"))
         .with_region("us-east-1")
         .with_allow_http(true)
+        // Streamed segment uploads copy from a staging key with
+        // put-if-absent, which S3 does only through a multipart
+        // copy with a conditional completion.
+        .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart)
         .build()
         .expect("s3 store");
     Some(gated(Arc::new(PrefixStore::new(store, prefix))))

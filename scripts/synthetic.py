@@ -458,6 +458,35 @@ def build_attr_indexes(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("docs.jsonl", "predicates.json", "schema.json"), rows=len(rows))
 
 
+STREAMED_DIM = 4
+STREAMED_ROWS = {"small": 3_000, "full": 70_000}
+STREAMED_SCHEMA = {"n": "number", "filler": "string"}
+
+
+def build_streamed_uploads(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows heavy enough that one segment passes the default streaming threshold at `full`.
+
+    Every row carries 1,000 characters of random hex that does not compress,
+    so a segment's stored size follows the row count: about 2.5 MB at `small`
+    and about 70 MB at `full`, over the 64 MiB a segment may be before it is
+    sent in parts. `n` is the row's position, for checking an answer without
+    reading the filler.
+    """
+    rows = [
+        {
+            "id": f"row-{number:08d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(STREAMED_DIM)],
+            "attrs": {"n": number, "filler": format(rng.getrandbits(4000), "01000x")},
+        }
+        for number in range(STREAMED_ROWS[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    (directory / "schema.json").write_text(
+        json.dumps(STREAMED_SCHEMA, indent=2, sort_keys=True) + "\n"
+    )
+    return Built(files=("rows.jsonl", "schema.json"), rows=len(rows))
+
+
 SPARSE_DIM = 4
 SPARSE_ROWS = {"small": 400, "full": 100_000}
 SPARSE_QUERIES = {"small": 10, "full": 100}
@@ -767,6 +796,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows whose indexed attributes have 1:1, 1,000 and 10 distinct values and a price range, with the count each filter must return, for attribute indexes",
         build=build_attr_indexes,
         shown_by="crates/itzma-core/examples/attr_index.rs",
+    ),
+    Dataset(
+        name="streamed-uploads",
+        since="0.4.0",
+        summary="Rows with incompressible attributes, enough that a segment is large, to compare a streamed upload with one PUT",
+        build=build_streamed_uploads,
+        shown_by="crates/itzma-core/examples/streamed_upload.rs",
     ),
 )
 
