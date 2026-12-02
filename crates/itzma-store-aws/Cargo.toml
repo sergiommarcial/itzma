@@ -19,13 +19,20 @@ async-trait = "0.1"
 # default https client is hyper 1 with current rustls.
 aws-config = "1.13"
 aws-sdk-s3 = { version = "1.157", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+# The SDK's own base64, for the x-amz-checksum-sha256 value.
+aws-smithy-types = "1.9"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 md5 = { package = "md-5", version = "0.11" }
 object_store = "0.14"
 percent-encoding = "2"
+# The body's SHA-256 sent with every PUT, a transfer checksum.
+sha2 = "0.10"
 
 [dev-dependencies]
+# A fake HTTP client for the multipart checksum test; already in the tree
+# through aws-sdk-s3.
+aws-smithy-runtime-api = { version = "1.19", features = ["client"] }
 itzma-store = { path = "../itzma-store", version = "=0.3.1", features = ["conformance"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

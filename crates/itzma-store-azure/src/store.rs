@@ -170,7 +170,7 @@ impl AzureStore {
                 "a token credential needs an https endpoint; use a SAS token or anonymous access for http (Azurite)",
             ));
         }
-        let client = BlobContainerClient::new(url, token, None)
+        let client = BlobContainerClient::new(url, token, Some(client_options()))
             .map_err(|e| errors::generic(errors::redact(&e.to_string())))?;
         Ok(Self::new(client))
     }
@@ -356,6 +356,8 @@ impl ObjectStore for AzureStore {
             return Err(errors::not_implemented("put_opts with tags or attributes"));
         }
         let path = location.as_ref();
+        // The SDK's upload takes no transactional MD5; `ContentMd5Policy`
+        // adds one to every request it sends.
         let mut options = BlockBlobClientUploadOptions {
             blob_content_type: Some("application/octet-stream".into()),
             ..Default::default()
@@ -589,9 +591,116 @@ impl ObjectStore for AzureStore {
     }
 }
 
+/// The options `connect` builds its client with: every write carries a
+/// transactional MD5 ([`ContentMd5Policy`](crate::ContentMd5Policy)).
+fn client_options() -> azure_storage_blob::BlobContainerClientOptions {
+    let mut options = azure_storage_blob::BlobContainerClientOptions::default();
+    options
+        .client_options
+        .per_call_policies
+        .push(Arc::new(crate::ContentMd5Policy));
+    options
+}
+
+/// The MD5 Azure checks a body against when it is sent as
+/// `transactional_content_md5`: a transfer checksum, never a security one.
+pub(crate) fn md5_of(body: &[u8]) -> Vec<u8> {
+    use md5::{Digest, Md5};
+    Md5::digest(body).to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records each request's `Content-MD5` and body, and fails it.
+    #[derive(Debug, Default)]
+    struct Md5s(std::sync::Mutex<Vec<(Option<String>, Vec<u8>)>>);
+
+    #[async_trait]
+    impl azure_core::http::HttpClient for Md5s {
+        async fn execute_request(
+            &self,
+            request: &azure_core::http::Request,
+        ) -> azure_core::Result<azure_core::http::AsyncRawResponse> {
+            let md5 = request
+                .headers()
+                .get_optional_str(&HeaderName::from_static("content-md5"))
+                .map(str::to_string);
+            let body = match request.body() {
+                azure_core::http::Body::Bytes(bytes) => bytes.to_vec(),
+                _ => Vec::new(),
+            };
+            self.0.lock().unwrap().push((md5, body));
+            Err(azure_core::Error::with_message(
+                azure_core::error::ErrorKind::Other,
+                "recorded",
+            ))
+        }
+    }
+
+    /// Every block this adapter stages carries its MD5, so Azure refuses a
+    /// block damaged on the way, even on a client built without
+    /// `ContentMd5Policy`.
+    #[tokio::test]
+    async fn every_staged_block_carries_its_md5() {
+        use md5::{Digest, Md5};
+        let calls = Arc::new(Md5s::default());
+        let mut options = azure_storage_blob::BlobContainerClientOptions::default();
+        options.client_options.transport = Some(azure_core::http::Transport::new(calls.clone()));
+        options.client_options.retry = azure_core::http::RetryOptions::none();
+        let url = Url::parse("https://account.blob.core.windows.net/c").unwrap();
+        let store = AzureStore::new(BlobContainerClient::new(url, None, Some(options)).unwrap());
+        let mut upload = store.put_multipart(&Path::from("b")).await.unwrap();
+        let _ = upload.put_part(PutPayload::from_static(b"a block")).await;
+        let _ = upload
+            .put_part(PutPayload::from_static(b"another block"))
+            .await;
+        let seen = calls.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (md5, body) in seen {
+            assert!(!body.is_empty());
+            assert_eq!(
+                md5,
+                Some(azure_core::base64::encode(Md5::digest(&body))),
+                "{body:?}"
+            );
+        }
+    }
+
+    /// A plain `put` on a client built the way `connect` builds it carries
+    /// its body's MD5, whether the SDK sends it in one Put Blob or stages
+    /// blocks for a body over 4 MiB, so Azure refuses a body damaged on the
+    /// way. A copy, which sends no body, carries none.
+    #[tokio::test]
+    async fn a_connected_put_carries_its_md5() {
+        use md5::{Digest, Md5};
+        use object_store::ObjectStoreExt;
+        let calls = Arc::new(Md5s::default());
+        let mut options = client_options();
+        options.client_options.transport = Some(azure_core::http::Transport::new(calls.clone()));
+        options.client_options.retry = azure_core::http::RetryOptions::none();
+        let url = Url::parse("https://account.blob.core.windows.net/c").unwrap();
+        let store = AzureStore::new(BlobContainerClient::new(url, None, Some(options)).unwrap());
+        let _ = store
+            .put(&Path::from("a"), PutPayload::from_static(b"wal batch"))
+            .await;
+        let big = vec![7u8; 5 * 1024 * 1024];
+        let _ = store.put(&Path::from("b"), big.into()).await;
+        let _ = store.copy(&Path::from("a"), &Path::from("c")).await;
+        let seen = calls.0.lock().unwrap().clone();
+        let (with_body, without): (Vec<_>, Vec<_>) =
+            seen.into_iter().partition(|(_, body)| !body.is_empty());
+        assert!(with_body.len() >= 2, "{}", with_body.len());
+        assert!(with_body.iter().any(|(_, b)| b == b"wal batch"));
+        assert!(with_body.iter().any(|(_, b)| b.len() > 1024 * 1024));
+        for (md5, body) in with_body {
+            assert_eq!(md5, Some(azure_core::base64::encode(Md5::digest(&body))));
+        }
+        assert!(!without.is_empty());
+        assert!(without.iter().all(|(md5, _)| md5.is_none()), "{without:?}");
+    }
+
     use azure_storage_blob::models::BlobMetadata;
 
     fn page(names: &[&str], next: Option<&str>) -> ListBlobsResponse {

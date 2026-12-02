@@ -148,6 +148,45 @@ impl azure_core::http::policies::Policy for IfMatch {
     }
 }
 
+/// Flips one bit of every PUT body, after the policies before it have run, as
+/// a body damaged on the way would be.
+#[derive(Debug, Default)]
+pub struct CorruptBody;
+
+#[async_trait::async_trait]
+impl azure_core::http::policies::Policy for CorruptBody {
+    async fn send(
+        &self,
+        ctx: &azure_core::http::Context,
+        request: &mut azure_core::http::Request,
+        next: &[Arc<dyn azure_core::http::policies::Policy>],
+    ) -> azure_core::http::policies::PolicyResult {
+        if request.method() == azure_core::http::Method::Put
+            && let azure_core::http::Body::Bytes(body) = request.body()
+            && !body.is_empty()
+        {
+            let mut damaged = body.to_vec();
+            damaged[0] ^= 1;
+            request.set_body(bytes::Bytes::from(damaged));
+        }
+        next[0].send(ctx, request, &next[1..]).await
+    }
+}
+
+/// A store over the container whose writes carry the adapter's MD5 and are
+/// then damaged by [`CorruptBody`].
+pub fn damaged() -> Option<AzureStore> {
+    let (endpoint, container) = settings()?;
+    let url = Url::parse(&format!("{endpoint}/{container}?{}", test_sas())).expect("url");
+    let mut options = azure_storage_blob::BlobContainerClientOptions::default();
+    let policies = &mut options.client_options.per_call_policies;
+    policies.push(Arc::new(itzma_store_azure::ContentMd5Policy));
+    policies.push(Arc::new(CorruptBody));
+    let client =
+        azure_storage_blob::BlobContainerClient::new(url, None, Some(options)).expect("client");
+    Some(AzureStore::new(client))
+}
+
 /// A store over the container with `policy` in its client's pipeline.
 pub fn with_policy(policy: Arc<dyn azure_core::http::policies::Policy>) -> Option<AzureStore> {
     let (endpoint, container) = settings()?;

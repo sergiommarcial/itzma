@@ -46,6 +46,17 @@ that section into the version's notes.
 - `public-scan` synthetic dataset and a `scan` example that reads the same rows
   by paging `filter` and by one scan, checks the answers agree and that ranges
   from `scan_splits` cover every row once, and writes `demo-results.json`.
+- S3 and Azure upload checksums. `itzma-store-aws` sends the body's SHA-256
+  with every PUT and every multipart part, creates multipart uploads with
+  SHA-256 as their algorithm and lists each part's checksum in `complete`.
+  `itzma-store-azure` sends a Content-MD5 with every Put Blob and staged block
+  through a new `ContentMd5Policy`, which `AzureStore::connect` installs (a
+  container client built by hand adds it to its `per_call_policies`). A body
+  damaged on the way is refused instead of stored. The S3 adapter now depends
+  directly on `sha2` and `aws-smithy-types`, the Azure adapter on `md-5`. Run
+  against MinIO and Azurite, where a body damaged in flight is refused; over
+  plain HTTP MinIO's signed payload hash catches it first, so the S3 header's
+  own check is not exercised live; unit tests pin that it is sent.
 
 ### Compatibility
 

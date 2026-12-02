@@ -10,8 +10,10 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod checksum;
 mod errors;
 mod store;
 mod upload;
 
+pub use checksum::ContentMd5Policy;
 pub use store::{AzureCredential, AzureOptions, AzureStore};

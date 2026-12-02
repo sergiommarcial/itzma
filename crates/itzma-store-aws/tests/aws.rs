@@ -683,3 +683,52 @@ async fn folder_markers_are_not_objects() {
     let inner: Vec<_> = inner.objects.iter().map(|m| m.location.clone()).collect();
     assert_eq!(inner, [file]);
 }
+
+/// A body that changes after the SDK checksummed it is refused and nothing is
+/// stored. Over plain HTTP the signed payload hash catches it first, so this
+/// does not isolate the `x-amz-checksum-sha256` header (over HTTPS the payload
+/// is unsigned and that header is the check); it pins that MinIO takes the
+/// header and still refuses damage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_damaged_on_the_way_is_refused() {
+    let Some(damaged) = common::with_interceptor(common::CorruptBody) else {
+        return;
+    };
+    let Some(honest) = common::bare().await else {
+        return;
+    };
+    let key = Path::from(format!("{}/damaged", common::fresh_prefix()));
+    let err = damaged
+        .put(&key, PutPayload::from_static(b"a body of some length"))
+        .await
+        .expect_err("a damaged body is refused");
+    assert!(
+        err.to_string().contains("Mismatch") || err.to_string().contains("BadDigest"),
+        "{err}"
+    );
+    assert!(matches!(
+        honest.head(&key).await,
+        Err(Error::NotFound { .. })
+    ));
+    honest
+        .put(&key, PutPayload::from_static(b"a body of some length"))
+        .await
+        .expect("an intact body is stored");
+}
+
+/// The same for a multipart upload: a part damaged on the way is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_damaged_on_the_way_is_refused() {
+    let Some(damaged) = common::with_interceptor(common::CorruptBody) else {
+        return;
+    };
+    let key = Path::from(format!("{}/damaged-part", common::fresh_prefix()));
+    let mut upload = damaged.put_multipart(&key).await.expect("created");
+    let first = upload.put_part(PutPayload::from_static(b"a part")).await;
+    let done = match first {
+        Ok(()) => upload.complete().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    assert!(done.is_err(), "a damaged part must not complete");
+    let _ = upload.abort().await;
+}

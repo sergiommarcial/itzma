@@ -6,7 +6,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use azure_core::http::{NoFormat, RequestContent};
 use azure_storage_blob::BlobContainerClient;
-use azure_storage_blob::models::{BlockBlobClientCommitBlockListOptions, BlockLookupList};
+use azure_storage_blob::models::{
+    BlockBlobClientCommitBlockListOptions, BlockBlobClientStageBlockOptions, BlockLookupList,
+};
 use bytes::Bytes;
 use object_store::{MultipartUpload, PutPayload, PutResult, Result, UploadPart};
 
@@ -59,8 +61,12 @@ impl MultipartUpload for Staged {
         id.extend_from_slice(&(self.blocks.len() as u64).to_be_bytes());
         self.blocks.push(id.clone());
         let (container, name) = (self.container.clone(), self.name.clone());
+        let body = Bytes::from(data);
+        let options = BlockBlobClientStageBlockOptions {
+            transactional_content_md5: Some(crate::store::md5_of(&body)),
+            ..Default::default()
+        };
         Box::pin(async move {
-            let body = Bytes::from(data);
             container
                 .blob_client(&name)
                 .block_blob_client()
@@ -68,7 +74,7 @@ impl MultipartUpload for Staged {
                     &id,
                     body.len() as u64,
                     <RequestContent<Bytes, NoFormat> as From<Bytes>>::from(body),
-                    None,
+                    Some(options),
                 )
                 .await
                 .map_err(|e| errors::map(e, &name, Write::None))?;

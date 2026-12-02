@@ -16,7 +16,7 @@ use aws_sdk_s3::config::{
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
 use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::{ByteStream, DateTime as AwsDateTime};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
@@ -27,6 +27,7 @@ use object_store::{
     MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, Result,
 };
+use sha2::{Digest, Sha256};
 
 use crate::errors::{self, Write};
 use crate::retry::{self, Attempts};
@@ -569,6 +570,11 @@ impl ObjectStore for S3Store {
             .put_object()
             .bucket(&self.bucket)
             .key(path)
+            // The body's SHA-256, so S3 refuses a body damaged on the way.
+            // Computed here: with an endpoint the SDK sends checksums only
+            // when an operation requires one, and naming the algorithm alone
+            // does not make it compute this one.
+            .checksum_sha256(aws_smithy_types::base64::encode(Sha256::digest(&body)))
             .body(ByteStream::from(body.clone()));
         let (request, kind) = match opts.mode {
             PutMode::Overwrite => (request, Write::None),
@@ -649,6 +655,7 @@ impl ObjectStore for S3Store {
             .create_multipart_upload()
             .bucket(&self.bucket)
             .key(&key)
+            .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .send()
             .await
             .map_err(|e| errors::map(e, &key, Write::None))?;
@@ -843,6 +850,190 @@ impl ObjectStore for S3Store {
 mod tests {
     use super::*;
     use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    /// Records each request's `x-amz-checksum-sha256` and body, then stops
+    /// it before it reaches the network.
+    #[derive(Debug, Clone, Default)]
+    struct Checksums(Arc<std::sync::Mutex<Vec<Sent>>>);
+
+    /// A request's `x-amz-checksum-sha256` header and its body.
+    type Sent = (Option<String>, Vec<u8>);
+
+    impl aws_sdk_s3::config::Intercept for Checksums {
+        fn name(&self) -> &'static str {
+            "Checksums"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+            _components: &aws_sdk_s3::config::RuntimeComponents,
+            _config: &mut aws_sdk_s3::config::ConfigBag,
+        ) -> std::result::Result<(), aws_sdk_s3::error::BoxError> {
+            let request = context.request();
+            let header = request
+                .headers()
+                .get("x-amz-checksum-sha256")
+                .map(str::to_string);
+            let body = request.body().bytes().unwrap_or_default().to_vec();
+            self.0.lock().unwrap().push((header, body));
+            Err("captured".into())
+        }
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ABC[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// Every single PUT, which is how itzma writes every segment, index and
+    /// WAL object, carries the body's SHA-256 so S3 refuses a body damaged
+    /// on the way, even with an endpoint, where the client
+    /// otherwise sends checksums only when an operation requires one.
+    #[tokio::test]
+    async fn every_put_carries_the_bodys_sha256() {
+        let checksums = Checksums::default();
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url("http://127.0.0.1:9")
+            .force_path_style(true)
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .interceptor(checksums.clone())
+            .build();
+        let store = S3Store::new(Client::from_conf(config), "b");
+        let a = Path::from("a");
+        let _ = store
+            .put(&a, PutPayload::from_static(b"segment bytes"))
+            .await;
+        let _ = store
+            .put_opts(
+                &a,
+                PutPayload::from_static(b"wal batch"),
+                PutMode::Create.into(),
+            )
+            .await;
+        let seen = checksums.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (header, body) in seen {
+            assert_eq!(header, Some(base64(&Sha256::digest(&body))), "{body:?}");
+        }
+    }
+
+    /// Answers S3's three multipart calls the way S3 does and records every
+    /// request: method, URI, its `x-amz-checksum-sha256` and
+    /// `x-amz-checksum-algorithm` headers and body.
+    #[derive(Debug, Clone, Default)]
+    struct FakeMultipart(Arc<std::sync::Mutex<Vec<Request>>>);
+
+    #[derive(Debug, Clone)]
+    struct Request {
+        method: String,
+        uri: String,
+        sha256: Option<String>,
+        algorithm: Option<String>,
+        body: Vec<u8>,
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for FakeMultipart {
+        fn call(
+            &self,
+            request: aws_sdk_s3::config::http::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            use aws_smithy_runtime_api::http::{Response, StatusCode};
+            use aws_smithy_types::body::SdkBody;
+            let header = |name: &str| request.headers().get(name).map(str::to_string);
+            let seen = Request {
+                method: request.method().to_string(),
+                uri: request.uri().to_string(),
+                sha256: header("x-amz-checksum-sha256"),
+                algorithm: header("x-amz-checksum-algorithm"),
+                body: request.body().bytes().unwrap_or_default().to_vec(),
+            };
+            let n = {
+                let mut all = self.0.lock().unwrap();
+                all.push(seen.clone());
+                all.len()
+            };
+            let body = if seen.uri.contains("uploads") {
+                "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>a</Key>\
+                 <UploadId>u</UploadId></InitiateMultipartUploadResult>"
+            } else if seen.method == "POST" {
+                "<CompleteMultipartUploadResult><ETag>\"done\"</ETag>\
+                 </CompleteMultipartUploadResult>"
+            } else {
+                ""
+            };
+            let mut response =
+                Response::new(StatusCode::try_from(200).unwrap(), SdkBody::from(body));
+            response
+                .headers_mut()
+                .insert("ETag", format!("\"part-{n}\""));
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    /// A multipart upload is created with SHA-256 as its algorithm, every
+    /// part carries its own SHA-256, and `complete` lists each part's
+    /// checksum beside its ETag, so S3 refuses a damaged part and checks the
+    /// list against what it stored.
+    #[tokio::test]
+    async fn every_multipart_part_carries_its_sha256() {
+        let fake = FakeMultipart::default();
+        let connector =
+            aws_smithy_runtime_api::client::http::SharedHttpConnector::new(fake.clone());
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url("http://127.0.0.1:9")
+            .force_path_style(true)
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .http_client(aws_smithy_runtime_api::client::http::http_client_fn(
+                move |_, _| connector.clone(),
+            ))
+            .build();
+        let store = S3Store::new(Client::from_conf(config), "b");
+        let mut upload = store.put_multipart(&Path::from("a")).await.unwrap();
+        let first = vec![1u8; crate::upload::MIN_PART];
+        upload.put_part(first.clone().into()).await.unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"tail"))
+            .await
+            .unwrap();
+        upload.complete().await.unwrap();
+
+        let seen = fake.0.lock().unwrap().clone();
+        let methods: Vec<_> = seen.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["POST", "PUT", "PUT", "POST"], "{seen:?}");
+        assert_eq!(seen[0].algorithm.as_deref(), Some("SHA256"));
+        let parts = &seen[1..3];
+        assert_eq!(parts[0].body, first);
+        assert_eq!(parts[1].body, b"tail");
+        let complete = String::from_utf8(seen[3].body.clone()).unwrap();
+        for part in parts {
+            let want = base64(&Sha256::digest(&part.body));
+            assert_eq!(part.sha256.as_deref(), Some(want.as_str()));
+            assert!(
+                complete.contains(&format!("<ChecksumSHA256>{want}</ChecksumSHA256>")),
+                "{complete}"
+            );
+        }
+    }
 
     fn page(names: &[&str], next: Option<&str>) -> Page {
         Page {

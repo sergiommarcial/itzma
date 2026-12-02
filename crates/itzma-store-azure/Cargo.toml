@@ -20,6 +20,9 @@ azure_storage_blob = "1.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
+# The body's MD5 sent with every upload and staged block: a transfer
+# checksum only.
+md5 = { package = "md-5", version = "0.11" }
 object_store = "0.14"
 
 [dev-dependencies]

@@ -843,6 +843,12 @@ REGISTRY: tuple[Dataset, ...] = (
         test_only="bytes asserted in `tests/filter.rs` and `tests/filtered_query.rs`; the demo (sorted against shuffled attributes) moves to 0.4.0 with the site charts",
     ),
     Dataset(
+        name="upload-checksums",
+        since="0.4.0",
+        summary="Every S3 PUT and multipart part carries a SHA-256 and every Azure write a Content-MD5, so a body damaged on the way is refused",
+        test_only="moves no data a chart could show; unit tests in the adapters' `src/store.rs` and live runs in `tests/aws.rs` and `tests/azure.rs` (`make test-aws`, `make test-azure`)",
+    ),
+    Dataset(
         name="hnsw-resume",
         since="0.3.1",
         summary="A widening HNSW query resumes its walk instead of starting a fresh search",

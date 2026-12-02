@@ -1,6 +1,11 @@
 //! Multipart uploads as S3 multipart uploads: parts go up as they come, and
 //! `complete` sends their ETags in part order. S3 needs 5 MiB in every part
 //! but the last, so smaller parts are held until they add up to that.
+//!
+//! Every part carries its SHA-256, so S3 refuses a part damaged on the way,
+//! and `complete` lists each part's checksum, which S3 checks against what
+//! it stored. The upload is created with SHA-256 as its algorithm, which is
+//! what makes S3 require that list.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,24 +15,33 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bytes::{Bytes, BytesMut};
 use object_store::{MultipartUpload, PutPayload, PutResult, Result, UploadPart};
+use sha2::{Digest, Sha256};
 
 use crate::errors::{self, Write};
 
 /// S3's minimum size for every part but the last.
-const MIN_PART: usize = 5 * 1024 * 1024;
+pub(crate) const MIN_PART: usize = 5 * 1024 * 1024;
 
 pub(crate) struct Upload {
     pub(crate) client: Arc<Client>,
     pub(crate) bucket: String,
     pub(crate) key: String,
     pub(crate) upload_id: String,
-    /// Each part's ETag by index, filled in as its upload finishes.
-    pub(crate) parts: Arc<Mutex<Vec<Option<String>>>>,
+    /// Each part by index, filled in as its upload finishes.
+    pub(crate) parts: Arc<Mutex<Vec<Option<Sent>>>>,
     /// Parts too small to send yet, joined.
     pub(crate) pending: BytesMut,
     /// The part `complete` adds: what is pending, or the one empty part an
     /// upload with none needs. Kept so a retried `complete` can resend it.
     pub(crate) last: Option<Bytes>,
+}
+
+/// A part S3 has stored: its ETag and the SHA-256 it was sent with, both as
+/// `complete` must list them.
+#[derive(Debug, Clone)]
+pub(crate) struct Sent {
+    e_tag: String,
+    sha256: String,
 }
 
 impl std::fmt::Debug for Upload {
@@ -52,12 +66,14 @@ impl Upload {
         Box::pin(async move {
             let number = i32::try_from(index + 1)
                 .map_err(|_| errors::generic("too many parts for one upload"))?;
+            let sha256 = aws_smithy_types::base64::encode(Sha256::digest(&data));
             let response = client
                 .upload_part()
                 .bucket(bucket)
                 .key(&key)
                 .upload_id(upload_id)
                 .part_number(number)
+                .checksum_sha256(&sha256)
                 .body(ByteStream::from(data))
                 .send()
                 .await
@@ -65,7 +81,10 @@ impl Upload {
             let e_tag = response
                 .e_tag()
                 .ok_or_else(|| errors::generic(format!("part {number} of {key} has no ETag")))?;
-            parts.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(e_tag.to_string());
+            parts.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(Sent {
+                e_tag: e_tag.to_string(),
+                sha256,
+            });
             Ok(())
         })
     }
@@ -117,13 +136,14 @@ impl MultipartUpload for Upload {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .enumerate()
-            .map(|(i, e_tag)| {
-                let e_tag = e_tag
+            .map(|(i, sent)| {
+                let sent = sent
                     .clone()
                     .ok_or_else(|| errors::generic(format!("part {} never finished", i + 1)))?;
                 Ok(CompletedPart::builder()
                     .part_number(i32::try_from(i + 1).unwrap_or(i32::MAX))
-                    .e_tag(e_tag)
+                    .e_tag(sent.e_tag)
+                    .checksum_sha256(sent.sha256)
                     .build())
             })
             .collect::<Result<Vec<_>>>()?;

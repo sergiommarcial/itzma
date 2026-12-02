@@ -124,6 +124,32 @@ impl aws_sdk_s3::config::Intercept for FailFirstPart {
     }
 }
 
+/// Flips one bit of every object body (a PUT or a part) after the SDK has
+/// signed and checksummed it, as a body damaged on the way would be.
+#[derive(Debug, Default)]
+pub struct CorruptBody;
+
+impl aws_sdk_s3::config::Intercept for CorruptBody {
+    fn name(&self) -> &'static str {
+        "CorruptBody"
+    }
+
+    fn modify_before_transmit(
+        &self,
+        context: &mut aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut<'_>,
+        _components: &aws_sdk_s3::config::RuntimeComponents,
+        _config: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        let request = context.request_mut();
+        let mut body = request.body().bytes().unwrap_or_default().to_vec();
+        if request.method() == "PUT" && !body.is_empty() {
+            body[0] ^= 1;
+            *request.body_mut() = aws_smithy_types::body::SdkBody::from(body);
+        }
+        Ok(())
+    }
+}
+
 /// A client config for the test store, without the bucket.
 fn config(endpoint: &str) -> aws_sdk_s3::config::Builder {
     let credentials = aws_sdk_s3::config::Credentials::new(

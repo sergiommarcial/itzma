@@ -2399,6 +2399,8 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "bytes",
  "chrono",
  "futures",
@@ -2406,6 +2408,7 @@ dependencies = [
  "md-5",
  "object_store",
  "percent-encoding",
+ "sha2 0.10.9",
  "tokio",
 ]
 
@@ -2421,6 +2424,7 @@ dependencies = [
  "chrono",
  "futures",
  "itzma-store",
+ "md-5",
  "object_store",
  "tokio",
 ]
