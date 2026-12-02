@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use object_store::ObjectStore;
 
+use crate::attr_index;
+use crate::attr_indexer::{self, IndexAttrsOptions, IndexAttrsReport};
 use crate::budget::{DEFAULT_READ_BUDGET, ReadBudget};
 use crate::columns::DocColumns;
 use crate::compaction::{self, Compaction, CompactionOptions};
@@ -1227,6 +1229,80 @@ impl Namespace {
         Ok(report)
     }
 
+    /// Build and publish the attribute index of every live segment, for
+    /// every field the schema marks indexed
+    /// ([`AttrSchema::indexed_field`](crate::AttrSchema::indexed_field)).
+    ///
+    /// A namespace with no indexed field costs one manifest load and
+    /// nothing else: every segment is `skipped_no_indexed_fields` before any
+    /// other storage call. Compaction never builds this index and neither does
+    /// [`maintain`](Self::maintain); call this explicitly. It is only as
+    /// fresh as its last call, like the dense and sparse indexes.
+    ///
+    /// # Errors
+    ///
+    /// Whatever reading a segment gives, and the errors of a manifest
+    /// update.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() -> itzma_core::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use itzma_core::{
+    ///     AttrSchema, AttrType, CompactionOptions, Document, IndexAttrsOptions, Metric,
+    ///     Namespace, Schema,
+    /// };
+    /// use object_store::memory::InMemory;
+    ///
+    /// let store = Arc::new(InMemory::new());
+    /// let schema = Schema::new(1, Metric::L2)
+    ///     .with_attrs(AttrSchema::new().indexed_field("price", AttrType::Number));
+    /// let ns = Namespace::create(store, "docs", schema).await?;
+    /// ns.upsert(vec![Document {
+    ///     id: "a".into(),
+    ///     vector: vec![1.0],
+    ///     attrs: Some(serde_json::json!({"price": 9.0})),
+    ///     sparse: None,
+    /// }])
+    /// .await?;
+    /// ns.compact(&CompactionOptions::default()).await?;
+    ///
+    /// let report = ns.index_attrs(&IndexAttrsOptions::default()).await?;
+    /// assert_eq!(report.indexed, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn index_attrs(&self, options: &IndexAttrsOptions) -> Result<IndexAttrsReport> {
+        let manifest = self.load_manifest().await?;
+        let mut report = IndexAttrsReport::default();
+        for id in &manifest.live_segments {
+            let outcome = attr_indexer::index_segment(
+                &*self.store,
+                &self.id,
+                self.schema.dim,
+                &self.schema.attrs,
+                id,
+                manifest.attr_indexes.get(id),
+                options,
+                self.read_budget,
+                &self.read_policy,
+            )
+            .await;
+            let outcome = match outcome {
+                Err(err) if is_stale_read(&err) => {
+                    self.reload_if_moved(&manifest, err).await?;
+                    attr_indexer::Outcome::Superseded
+                }
+                other => other?,
+            };
+            report.record(outcome);
+        }
+        Ok(report)
+    }
+
     /// Delete the segments that a merge or a later fold has superseded, and
     /// the orphans that can no longer be reused (phase A). With
     /// [`GcOptions::fence_wal`] it also replaces folded WAL objects with fences
@@ -1717,6 +1793,7 @@ impl Namespace {
             policy: &self.read_policy,
             registry: &Builtin,
             decoded: decoded.as_ref(),
+            attrs: &self.schema.attrs,
         };
         query::run(&q, manifest, tail).await
     }
@@ -1812,6 +1889,7 @@ impl Namespace {
                 budget: &budget,
                 policy: &self.read_policy,
                 decoded: decoded.as_ref(),
+                attrs: &self.schema.attrs,
             };
             let reader = self.reader(&budget);
             let tail = self.views.tail(&reader, &plan);
@@ -1921,6 +1999,8 @@ impl Namespace {
                 budget: &budget,
                 policy: &self.read_policy,
                 decoded: decoded.as_ref(),
+                attr_indexes: &plan.manifest.attr_indexes,
+                attrs: &self.schema.attrs,
             };
             let reader = self.reader(&budget);
             let tail = self.views.tail(&reader, &plan);
@@ -1988,6 +2068,7 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
     segment::is_missing(err)
         || index::is_missing(err)
         || sparse_index::is_missing(err)
+        || attr_index::is_missing(err)
         || wal_codec::is_fenced(err)
 }
 

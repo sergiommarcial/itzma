@@ -274,6 +274,20 @@ pub enum ItzmaError {
         reason: String,
     },
 
+    /// An attribute index object cannot be used: it is truncated, has the
+    /// wrong magic, a field directory or an entry that is not sorted, counts
+    /// that disagree with each other, or names a row the segment does not
+    /// have. A query never falls back to scanning without it, and
+    /// [`Namespace::index_attrs`](crate::Namespace::index_attrs) with
+    /// `rebuild` replaces it.
+    #[error("corrupt attribute index {path}: {reason}")]
+    CorruptAttrIndex {
+        /// Object key of the index, or `"(encoding)"` on the write side.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+
     /// A binary WAL object (format version 2) cannot be used: it is
     /// truncated, names an unknown codec, disagrees with its own lengths or
     /// counts, holds a ZSTD frame that does not match its header, has invalid

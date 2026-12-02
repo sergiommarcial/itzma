@@ -207,6 +207,16 @@ Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Te
 
 A filter on `query_with` is applied after shadowing, and a source short of matches is asked again for more, so the answer is the true filtered top `top_k`, short only when fewer documents match.
 
+## Attribute indexes
+
+A field can be declared indexed at create: `AttrSchema::new().indexed_field("sku", AttrType::Text)` in Rust, `Schema(..., indexed=frozenset({"sku"}))` in Python. The choice is made once and cannot change. `Namespace::index_attrs(&IndexAttrsOptions)` then builds one object per segment (`attr-idx-<n>.bin`): for each indexed field, a sorted table from value to the rows that hold it, with set fields indexed by element. Neither `compact` nor `maintain` builds it, so schedule `index_attrs` after them. `rebuild: true` builds again over existing ones.
+
+`filter`, `query_with` and `query_sparse` read the index only when their predicate touches an indexed field, to skip the attribute reads of rows that cannot match. It narrows what is fetched and never decides an answer: every candidate still runs through the whole predicate, and a row the index rules out keeps its place in the merge, so a newer copy of an id still hides an older one that matched.
+
+It pays when a filter matches few rows. On the synthetic `attr-indexes` data (2,000 rows, segment format 2), a filter matching one row read about 40% of the bytes it read without the index. A filter matching a tenth of the rows, or a wide price range, read more, since the index object costs a request and its bytes on top of the attribute blocks. Measure on your own data before building it for a broad field.
+
+A namespace created with an indexed field cannot be opened by itzma 0.3 or earlier, which refuses that schema. A namespace with none opens everywhere, and an older build ignores the manifest's `attr_indexes` entry and drops it on its next manifest write; the index is derived, so that costs a rebuild.
+
 ## Indexing
 
 `Namespace::index(&IndexOptions)` builds an index for each live segment with at least `min_rows` rows (default 4,096) that has none yet, and publishes it in the manifest. Neither `compact` nor `maintain` builds indexes, so schedule `index` after them (the Python maintainer can run it for you). `IndexOptions::kind` picks the kind; a namespace can hold both, and a rebuild can switch one segment's kind.
@@ -297,6 +307,7 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
   segments/<lo>-<hi>/index-<n>.bin    its dense index (HNSW or SQ8), generation n
   segments/<lo>-<hi>/sparse.bin       its sparse vectors, only if a document has one
   segments/<lo>-<hi>/sparse-idx-<n>.bin its sparse inverted index, generation n
+  segments/<lo>-<hi>/attr-idx-<n>.bin  its attribute index, generation n
   segments/<lo>-<hi>/generation       the highest index generation ever used
   gc/fenced-through                   a hint for gc, only with fence_wal
 ```
@@ -311,6 +322,7 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
 | Sparse vectors (`sparse.bin`) | `ITZS` | 1 |
 | Index | `ITZI` | 1, kind 1 (SQ8) or 2 (HNSW) |
 | Sparse index | `ITZP` | 1 |
+| Attribute index | `ITZT` | 1 |
 
 A reader refuses any version or kind it does not know. The one exception is an unknown index kind: that segment is scanned flat, as if it had no index.
 

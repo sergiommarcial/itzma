@@ -37,6 +37,8 @@ pub(crate) fn gc(r: &GcReport) -> Value {
         "indexes_too_young": r.indexes_too_young,
         "sparse_indexes_deleted": r.sparse_indexes_deleted,
         "sparse_indexes_too_young": r.sparse_indexes_too_young,
+        "attr_indexes_deleted": r.attr_indexes_deleted,
+        "attr_indexes_too_young": r.attr_indexes_too_young,
     })
 }
 

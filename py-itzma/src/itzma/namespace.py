@@ -19,6 +19,7 @@ from itzma.predicate import Expr
 from itzma.reports import (
     Compaction,
     GcReport,
+    IndexAttrsReport,
     IndexReport,
     IndexSparseReport,
     MaintenanceReport,
@@ -284,6 +285,7 @@ class Namespace(_Handle):
                 schema.dim,
                 Metric(schema.metric).value,
                 schema._attr_names(),
+                indexed=sorted(schema.indexed),
                 **_open_kwargs(cache, read_budget, fetch, staleness),
             )
         )
@@ -413,6 +415,13 @@ class Namespace(_Handle):
         options = _index_options(kind, min_rows, nlist, rebuild)
         return IndexReport(**json.loads(self._handle().index(options)))
 
+    def index_attrs(self, *, rebuild: bool = False) -> IndexAttrsReport:
+        """Build and publish an attribute index for each segment, over the
+        schema's indexed fields. A filter reads it to skip rows that cannot
+        match; the answer is the same with or without it."""
+        raw = self._handle().index_attrs(json.dumps({"rebuild": rebuild}))
+        return IndexAttrsReport(**json.loads(raw))
+
     def index_sparse(self, *, rebuild: bool = False) -> IndexSparseReport:
         """Build and publish a sparse index for each segment with sparse vectors."""
         raw = self._handle().index_sparse(json.dumps({"rebuild": rebuild}))
@@ -510,6 +519,7 @@ class AsyncNamespace(_Handle):
             schema.dim,
             Metric(schema.metric).value,
             schema._attr_names(),
+            indexed=sorted(schema.indexed),
             **_open_kwargs(cache, read_budget, fetch, staleness),
         )
         handle = cls(ns)
@@ -614,6 +624,13 @@ class AsyncNamespace(_Handle):
         """Build and publish an index for each live segment that has none."""
         options = _index_options(kind, min_rows, nlist, rebuild)
         return IndexReport(**json.loads(await self._handle().index_async(options)))
+
+    async def index_attrs(self, *, rebuild: bool = False) -> IndexAttrsReport:
+        """Build and publish an attribute index for each segment, over the
+        schema's indexed fields. A filter reads it to skip rows that cannot
+        match; the answer is the same with or without it."""
+        raw = await self._handle().index_attrs_async(json.dumps({"rebuild": rebuild}))
+        return IndexAttrsReport(**json.loads(raw))
 
     async def index_sparse(self, *, rebuild: bool = False) -> IndexSparseReport:
         """Build and publish a sparse index for each segment with sparse vectors."""

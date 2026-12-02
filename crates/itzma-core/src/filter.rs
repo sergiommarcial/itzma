@@ -9,6 +9,7 @@ use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
@@ -104,6 +105,11 @@ pub(crate) struct Scan<'a> {
     /// Parsed structures kept between queries, if the handle has a
     /// decoded cache.
     pub(crate) decoded: Option<&'a crate::decoded::DecodedRef>,
+    /// The manifest's attribute indexes, by segment id.
+    pub(crate) attr_indexes:
+        &'a std::collections::BTreeMap<String, crate::manifest::AttrIndexEntry>,
+    /// The namespace's attribute schema.
+    pub(crate) attrs: &'a AttrSchema,
 }
 
 impl<'a> Scan<'a> {
@@ -119,6 +125,8 @@ impl<'a> Scan<'a> {
             decoded: self.decoded,
             after: self.after,
             predicate: Some(self.predicate),
+            attr_indexes: self.attr_indexes,
+            attrs: self.attrs,
         }
     }
 }

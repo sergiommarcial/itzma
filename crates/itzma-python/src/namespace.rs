@@ -15,8 +15,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use itzma_core::{
-    CompactionOptions, FilterOptions, GcOptions, IndexOptions, IndexSparseOptions,
-    MaintenanceOptions, QueryOptions, SparseQueryOptions, StreamOptions, WriteKey,
+    CompactionOptions, FilterOptions, GcOptions, IndexAttrsOptions, IndexOptions,
+    IndexSparseOptions, MaintenanceOptions, QueryOptions, SparseQueryOptions, StreamOptions,
+    WriteKey,
 };
 
 use crate::convert::arrow::PyArrowStream;
@@ -315,7 +316,7 @@ impl PyNamespace {
 #[pymethods]
 impl PyNamespace {
     #[staticmethod]
-    #[pyo3(signature = (store, id, dim, metric, attrs, *, read_budget=None,
+    #[pyo3(signature = (store, id, dim, metric, attrs, *, indexed=Vec::new(), read_budget=None,
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
@@ -328,6 +329,7 @@ impl PyNamespace {
         dim: usize,
         metric: &str,
         attrs: BTreeMap<String, String>,
+        indexed: Vec<String>,
         read_budget: Option<u64>,
         cache_ram_bytes: Option<u64>,
         cache_nvme_dir: Option<PathBuf>,
@@ -340,7 +342,7 @@ impl PyNamespace {
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
     ) -> PyResult<Self> {
-        let schema = schema::from_args(dim, metric, &attrs).map_err(error::input)?;
+        let schema = schema::from_args(dim, metric, &attrs, &indexed).map_err(error::input)?;
         let settings = Settings {
             read_budget,
             cache_ram_bytes,
@@ -359,7 +361,7 @@ impl PyNamespace {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (store, id, dim, metric, attrs, *, read_budget=None,
+    #[pyo3(signature = (store, id, dim, metric, attrs, *, indexed=Vec::new(), read_budget=None,
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
@@ -372,6 +374,7 @@ impl PyNamespace {
         dim: usize,
         metric: &str,
         attrs: BTreeMap<String, String>,
+        indexed: Vec<String>,
         read_budget: Option<u64>,
         cache_ram_bytes: Option<u64>,
         cache_nvme_dir: Option<PathBuf>,
@@ -384,7 +387,7 @@ impl PyNamespace {
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let schema = schema::from_args(dim, metric, &attrs).map_err(error::input)?;
+        let schema = schema::from_args(dim, metric, &attrs, &indexed).map_err(error::input)?;
         let settings = Settings {
             read_budget,
             cache_ram_bytes,
@@ -646,6 +649,20 @@ impl PyNamespace {
         self.report_async(py, |ns| index_sparse_call(ns, o))
     }
 
+    fn index_attrs(&self, py: Python<'_>, options: &str) -> PyResult<String> {
+        let o: IndexAttrsOptions = options::merge(options).map_err(error::input)?;
+        self.report(py, |ns| index_attrs_call(ns, o))
+    }
+
+    fn index_attrs_async<'py>(
+        &self,
+        py: Python<'py>,
+        options: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let o: IndexAttrsOptions = options::merge(options).map_err(error::input)?;
+        self.report_async(py, |ns| index_attrs_call(ns, o))
+    }
+
     fn compact(&self, py: Python<'_>, options: &str) -> PyResult<String> {
         let o = options::compaction(options).map_err(error::input)?;
         self.report(py, |ns| compact_call(ns, o))
@@ -721,6 +738,11 @@ async fn index_call(ns: Arc<Namespace>, o: IndexOptions) -> PyResult<String> {
 
 async fn index_sparse_call(ns: Arc<Namespace>, o: IndexSparseOptions) -> PyResult<String> {
     let r = ns.index_sparse(&o).await.map_err(error::to_py)?;
+    Ok(serde_json::to_string(&r).unwrap_or_default())
+}
+
+async fn index_attrs_call(ns: Arc<Namespace>, o: IndexAttrsOptions) -> PyResult<String> {
+    let r = ns.index_attrs(&o).await.map_err(error::to_py)?;
     Ok(serde_json::to_string(&r).unwrap_or_default())
 }
 

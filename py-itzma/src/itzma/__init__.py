@@ -24,6 +24,7 @@ from itzma.predicate import Attr, Expr, attr
 from itzma.reports import (
     Compaction,
     GcReport,
+    IndexAttrsReport,
     IndexReport,
     IndexSparseReport,
     MaintenanceReport,
@@ -45,6 +46,7 @@ __all__ = [
     "GcReport",
     "Hit",
     "Hits",
+    "IndexAttrsReport",
     "IndexReport",
     "IndexSparseReport",
     "Maintainer",

@@ -42,6 +42,7 @@ EXPECTED: dict[tuple[str, str], Any] = {
     ("index", "nlist"): D["index"]["nlist"],
     ("index", "rebuild"): D["index"]["rebuild"],
     ("index_sparse", "rebuild"): D["index_sparse"]["rebuild"],
+    ("index_attrs", "rebuild"): D["index_attrs"]["rebuild"],
     ("compact", "max_segments"): D["compaction"]["max_segments"],
     ("compact", "max_segment_bytes"): D["compaction"]["max_segment_bytes"],
     ("gc", "min_age"): D["gc"]["min_age_secs"],

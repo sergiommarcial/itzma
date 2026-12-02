@@ -29,7 +29,7 @@
 //! namespace bigger than the budget can be queried through its indexes while
 //! reading it whole is refused.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -38,6 +38,8 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
+use crate::attr_index;
+use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::decoded::DecodedRef;
@@ -195,12 +197,23 @@ pub(crate) struct Query<'a> {
     /// Parsed structures kept between queries, if the handle has a
     /// decoded cache.
     pub(crate) decoded: Option<&'a DecodedRef>,
+    /// The namespace's attribute schema, to know which fields are indexed.
+    pub(crate) attrs: &'a AttrSchema,
 }
 
 impl Query<'_> {
     /// The predicate the query filters by, if any.
     fn filter(&self) -> Option<&Predicate> {
         self.options.filter.as_ref()
+    }
+
+    /// [`filter`](Self::filter), but only when an attribute index could
+    /// narrow it, decided from field names alone with no I/O, so a predicate
+    /// touching no indexed field never pays for an index fetch.
+    fn resolvable_filter(&self) -> Option<&Predicate> {
+        let predicate = self.filter()?;
+        let indexed: BTreeSet<&str> = self.attrs.indexed_field_names().collect();
+        attr_index::could_resolve(predicate, &indexed).then_some(predicate)
     }
 }
 
@@ -211,6 +224,8 @@ enum Step<'a> {
         id: &'a str,
         generation: u32,
         algorithm: &'a dyn Algorithm,
+        /// The generation of the segment's attribute index, if it has one.
+        attr_generation: Option<u32>,
     },
     /// A run of consecutive segments without one.
     Flat(&'a [String]),
@@ -243,6 +258,10 @@ struct Indexed<'a> {
     segment: RangedSegment<'a>,
     algorithm: &'a dyn Algorithm,
     index_path: Path,
+    /// The predicate's superset of matching rows in this segment, resolved
+    /// once when the source opens. `None` when there is no filter, no
+    /// attribute index for this segment, or the predicate did not resolve.
+    attr_candidates: Option<Vec<u32>>,
 }
 
 /// Where a hit's attributes are: already in memory, in the data object, or
@@ -296,6 +315,7 @@ fn plan<'a>(q: &Query<'a>, manifest: &'a Manifest) -> Vec<Step<'a>> {
                 id,
                 generation,
                 algorithm,
+                attr_generation: manifest.attr_indexes.get(id).map(|e| e.generation),
             });
             run_start = at + 1;
         }
@@ -376,6 +396,7 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<Source<'a
             id,
             generation,
             algorithm,
+            attr_generation,
         } => {
             let segment = RangedSegment::open(
                 q.store,
@@ -387,10 +408,20 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<Source<'a
                 q.decoded,
             )
             .await?;
+            let attr_candidates = match (attr_generation, q.resolvable_filter()) {
+                (Some(attr_gen), Some(predicate)) => {
+                    let path = attr_index::attr_index_path(q.namespace, id, attr_gen);
+                    let idx =
+                        attr_index::open(q.store, q.budget, &path, segment.doc_count()).await?;
+                    attr_index::index_candidates(predicate, &idx)
+                }
+                _ => None,
+            };
             Ok(vec![Source::Indexed(Box::new(Indexed {
                 segment,
                 algorithm,
                 index_path: index::index_path(q.namespace, id, generation),
+                attr_candidates,
             }))])
         }
         Step::Flat(ids) => {
@@ -532,6 +563,18 @@ async fn evaluate_candidates(
             (kept, attrs)
         }
         Some(predicate) => {
+            // An attribute index's superset drops rows that cannot match
+            // before any attribute is read.
+            let kept: Vec<(u32, String)> = match &source.attr_candidates {
+                Some(candidates) => {
+                    let allowed: std::collections::HashSet<u32> =
+                        candidates.iter().copied().collect();
+                    kept.into_iter()
+                        .filter(|(row, _)| allowed.contains(row))
+                        .collect()
+                }
+                None => kept,
+            };
             let rows: Vec<u32> = kept.iter().map(|(row, _)| *row).collect();
             // A version 3 segment decides from its zone maps and the
             // predicate's columns, and the attributes of the rows that pass
@@ -1117,6 +1160,8 @@ mod tests {
 
     /// Build the pieces `Indexed::propose` needs against `id`'s segment. The
     /// query is a placeholder: `propose` never looks past what the stub gives it.
+    static NO_ATTRS: std::sync::LazyLock<AttrSchema> = std::sync::LazyLock::new(AttrSchema::new);
+
     fn probe_query<'a>(
         store: &'a dyn ObjectStore,
         vector: &'a [f32],
@@ -1136,6 +1181,7 @@ mod tests {
             policy,
             registry: &Builtin,
             decoded: None,
+            attrs: &NO_ATTRS,
         }
     }
 
@@ -1192,6 +1238,7 @@ mod tests {
             segment,
             algorithm: &stub,
             index_path: index::index_path("docs", &id, 1),
+            attr_candidates: None,
         }))];
 
         // The documents have no attributes, so no one of them is `x = true`.
@@ -1307,6 +1354,7 @@ mod tests {
             segment,
             algorithm: &counting,
             index_path: index::index_path("docs", &id, 1),
+            attr_candidates: None,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 5;
@@ -1454,6 +1502,7 @@ mod tests {
             segment,
             algorithm: &dishonest,
             index_path: index::index_path("docs", &id, 1),
+            attr_candidates: None,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 3; // more than the dishonest cursor will ever truly deliver
