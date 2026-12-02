@@ -129,6 +129,421 @@ def build_small_batches(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+KEYED_DIM = 4
+KEYED_BATCHES = {"small": 30, "full": 400}
+KEYED_PER_BATCH = 5
+MAX_ID_BYTES = 512
+
+
+def build_wal_keys(directory: Path, size: str, rng: random.Random) -> Built:
+    """Keyed writes with repeated ids, some sent twice, and ids at the length limits.
+
+    `batch` is the write a row belongs to and `key` its idempotency key. A batch
+    with `retry` true is submitted a second time by the demo, as a client would
+    after a lost ack. Ids come from a pool half the size of the rows, so later
+    batches overwrite earlier ones. Batch 0 holds a one byte id and batch 1 an id
+    of exactly 512 bytes.
+    """
+    batches = KEYED_BATCHES[size]
+    pool = batches * KEYED_PER_BATCH // 2
+    rows = []
+    for batch in range(batches):
+        for item in range(KEYED_PER_BATCH):
+            if batch == 0 and item == 0:
+                doc_id = "a"
+            elif batch == 1 and item == 0:
+                doc_id = "x" * MAX_ID_BYTES
+            else:
+                doc_id = f"doc-{rng.randrange(pool):06d}"
+            rows.append(
+                {
+                    "id": doc_id,
+                    "batch": batch,
+                    "key": f"write-{batch:05d}",
+                    "retry": batch % 5 == 4,
+                    "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(KEYED_DIM)],
+                }
+            )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+BOUNDED_DIM = 16
+BOUNDED_ROWS = {"small": 600, "full": 60_000}
+
+
+def build_bounded_reads(directory: Path, size: str, rng: random.Random) -> Built:
+    """One namespace's worth of vectors, big enough to pass a low read budget."""
+    rows = [
+        {
+            "id": f"vec-{number:07d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(BOUNDED_DIM)],
+        }
+        for number in range(BOUNDED_ROWS[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+COMPACT_DIM = 4
+COMPACT_BATCHES = {"small": 12, "full": 300}
+COMPACT_PER_BATCH = 20
+
+
+def build_compaction_shadowing(directory: Path, size: str, rng: random.Random) -> Built:
+    """Writes whose id ranges overlap, with deletes, so newer data shadows older data.
+
+    One JSON object per line, in write order: `{"op": "upsert", "rows": [...]}` or
+    `{"op": "delete", "ids": [...]}`. Ids come from a pool a third the size of the
+    rows written, and every fourth write deletes some of them.
+    """
+    batches = COMPACT_BATCHES[size]
+    pool = batches * COMPACT_PER_BATCH // 3
+    ops = []
+    for batch in range(batches):
+        if batch % 4 == 3:
+            ids = sorted({f"doc-{rng.randrange(pool):06d}" for _ in range(COMPACT_PER_BATCH // 4)})
+            ops.append({"op": "delete", "batch": batch, "ids": ids})
+            continue
+        rows = [
+            {
+                "id": f"doc-{rng.randrange(pool):06d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(COMPACT_DIM)],
+            }
+            for _ in range(COMPACT_PER_BATCH)
+        ]
+        ops.append({"op": "upsert", "batch": batch, "rows": rows})
+    write_jsonl(directory / "ops.jsonl", ops)
+    return Built(files=("ops.jsonl",), rows=len(ops))
+
+
+
+def build_lifecycle(directory: Path, size: str, rng: random.Random) -> Built:
+    """The compaction dataset's shape with its own seed, for a namespace's whole life.
+
+    Overlapping writes and deletes. The `lifecycle` example folds it, collects
+    what compaction left dead, loses the manifest and recovers it.
+    """
+    return build_compaction_shadowing(directory, size, rng)
+
+
+COLUMNAR_DIM = 8
+COLUMNAR_ROWS = {"small": 800, "full": 200_000}
+
+
+def build_columnar_ingest(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows to load as Arrow batches, numpy columns or plain dicts, with typed attributes."""
+    rows = [
+        {
+            "id": f"row-{number:08d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(COLUMNAR_DIM)],
+            "attrs": {"tag": rng.choice(["a", "b", "c", "d"]), "year": 1990 + rng.randrange(35)},
+        }
+        for number in range(COLUMNAR_ROWS[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+FORMAT3_DIM = 4
+FORMAT3_ROWS = {"small": 1_200, "full": 200_000}
+FORMAT3_SCHEMA = {
+    "active": "bool",
+    "price": "number",
+    "tag": "string",
+    "labels": "set<string>",
+    "scores": "set<number>",
+}
+
+
+def _format3_predicates() -> list[tuple[str, dict, Callable[[dict], bool]]]:
+    """Each predicate as the filter's JSON and as a plain Python test: two oracles for one answer.
+
+    A missing attribute compares false and `Not` flips the result, as in the filter.
+    """
+
+    def num(attrs: dict, name: str) -> float | None:
+        value = attrs.get(name)
+        return None if value is None else float(value)
+
+    def price_under(attrs: dict) -> bool:
+        price = num(attrs, "price")
+        return price is not None and price < 100.0
+
+    return [
+        ("active", {"IsTrue": "active"}, lambda a: a.get("active") is True),
+        (
+            "cheap",
+            {"Number": {"field": "price", "op": "Lt", "value": 100.0}},
+            price_under,
+        ),
+        (
+            "mid-range",
+            {"Between": {"field": "price", "low": 400.0, "high": 500.0}},
+            lambda a: num(a, "price") is not None and 400.0 <= num(a, "price") <= 500.0,  # type: ignore[operator]
+        ),
+        (
+            "rare-tag",
+            {"Text": {"field": "tag", "op": "Eq", "value": "rare"}},
+            lambda a: a.get("tag") == "rare",
+        ),
+        ("no-price", {"IsNull": "price"}, lambda a: a.get("price") is None),
+        (
+            "active-and-cheap",
+            {
+                "And": [
+                    {"IsTrue": "active"},
+                    {"Number": {"field": "price", "op": "Lt", "value": 100.0}},
+                ]
+            },
+            lambda a: a.get("active") is True and price_under(a),
+        ),
+        (
+            "not-common",
+            {"Not": {"Text": {"field": "tag", "op": "Eq", "value": "common"}}},
+            lambda a: a.get("tag") != "common",
+        ),
+        (
+            "has-red",
+            {"Contains": {"field": "labels", "value": {"Text": "red"}}},
+            lambda a: "red" in (a.get("labels") or []),
+        ),
+        (
+            "has-score-3",
+            {"Contains": {"field": "scores", "value": {"Number": 3.0}}},
+            lambda a: 3.0 in (a.get("scores") or []),
+        ),
+    ]
+
+
+def build_segment_format_3(directory: Path, size: str, rng: random.Random) -> Built:
+    """Every attribute type with missing values, in two orders: sorted by price and shuffled.
+
+    `docs-sorted.jsonl` and `docs-shuffled.jsonl` hold the same rows, so a
+    format 3 segment's zone maps can skip blocks in one and not the other while
+    the answers stay equal. `predicates.json` lists filters with the count each
+    must return, worked out here without the filter.
+    """
+    rows = []
+    for number in range(FORMAT3_ROWS[size]):
+        attrs: dict = {}
+        if rng.random() > 0.1:
+            attrs["active"] = rng.random() < 0.4
+        if rng.random() > 0.1:
+            attrs["price"] = round(rng.uniform(0.0, 1000.0), 2)
+        if rng.random() > 0.1:
+            draw = rng.random()
+            attrs["tag"] = "rare" if draw < 0.02 else "common" if draw < 0.6 else "other"
+        attrs["labels"] = rng.sample(["red", "green", "blue", "gold"], rng.randrange(0, 4))
+        attrs["scores"] = sorted(rng.sample([1.0, 2.0, 3.0, 4.0, 5.0], rng.randrange(0, 4)))
+        rows.append(
+            {
+                "id": f"item-{number:08d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FORMAT3_DIM)],
+                "attrs": attrs,
+            }
+        )
+    shuffled = list(rows)
+    rng.shuffle(shuffled)
+    by_price = sorted(
+        rows,
+        key=lambda r: (r["attrs"].get("price") is None, r["attrs"].get("price") or 0.0, r["id"]),
+    )
+    write_jsonl(directory / "docs-shuffled.jsonl", shuffled)
+    write_jsonl(directory / "docs-sorted.jsonl", by_price)
+    predicates = [
+        {
+            "name": name,
+            "predicate": predicate,
+            "expected": sum(1 for row in rows if test(row["attrs"])),
+        }
+        for name, predicate, test in _format3_predicates()
+    ]
+    (directory / "predicates.json").write_text(
+        json.dumps(predicates, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "schema.json").write_text(json.dumps(FORMAT3_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(
+        files=("docs-shuffled.jsonl", "docs-sorted.jsonl", "predicates.json", "schema.json"),
+        rows=len(rows),
+    )
+
+
+SPARSE_DIM = 4
+SPARSE_ROWS = {"small": 400, "full": 100_000}
+SPARSE_QUERIES = {"small": 10, "full": 100}
+SPARSE_VOCABULARY = {"small": 200, "full": 20_000}
+
+
+def _zipf_terms(rng: random.Random, vocabulary: int, count: int) -> list[tuple[int, float]]:
+    """Distinct term ids drawn with weight 1/(rank+1): a few terms in nearly every row."""
+    weights = [1.0 / (rank + 1) for rank in range(vocabulary)]
+    chosen: set[int] = set()
+    while len(chosen) < count:
+        chosen.update(rng.choices(range(vocabulary), weights=weights, k=count - len(chosen)))
+    return [(term, round(rng.uniform(0.1, 1.0), 4)) for term in sorted(chosen)]
+
+
+def build_sparse_vectors(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows with a dense vector and a sparse one whose terms follow a Zipf law, and sparse queries."""
+    vocabulary = SPARSE_VOCABULARY[size]
+    rows = [
+        {
+            "id": f"doc-{number:07d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(SPARSE_DIM)],
+            "sparse": _zipf_terms(rng, vocabulary, rng.randrange(3, 13)),
+        }
+        for number in range(SPARSE_ROWS[size])
+    ]
+    queries = [
+        {"id": f"q-{number}", "terms": _zipf_terms(rng, vocabulary, rng.randrange(2, 6))}
+        for number in range(SPARSE_QUERIES[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
+ANN_DIM = 128
+ANN_ROWS = {"small": 2_000, "full": 20_000}
+ANN_QUERIES = {"small": 20, "full": 50}
+ANN_CLUSTERS = 20
+ANN_NEIGHBOURS = 10
+
+
+def build_ann_clusters(directory: Path, size: str, rng: random.Random) -> Built:
+    """Gaussian clusters in 128 dimensions with each query's true nearest neighbours.
+
+    The truth is a brute-force L2 ranking in `float`, ties by id, so recall is
+    measured against something no index touched.
+    """
+    centres = [[rng.gauss(0.0, 3.0) for _ in range(ANN_DIM)] for _ in range(ANN_CLUSTERS)]
+
+    def point(centre: list[float]) -> list[float]:
+        return [round(c + rng.gauss(0.0, 1.0), 4) for c in centre]
+
+    rows = [
+        {"id": f"vec-{number:07d}", "vector": point(centres[number % ANN_CLUSTERS])}
+        for number in range(ANN_ROWS[size])
+    ]
+    queries = []
+    for number in range(ANN_QUERIES[size]):
+        vector = point(rng.choice(centres))
+        ranked = sorted(
+            (sum((a - b) ** 2 for a, b in zip(vector, row["vector"], strict=True)), row["id"])
+            for row in rows
+        )
+        queries.append(
+            {
+                "id": f"q-{number}",
+                "vector": vector,
+                "neighbours": [doc_id for _, doc_id in ranked[:ANN_NEIGHBOURS]],
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
+ZIPF_DIM = 32
+ZIPF_ROWS = {"small": 3_000, "full": 100_000}
+ZIPF_POOL = {"small": 40, "full": 500}
+ZIPF_LOG = {"small": 200, "full": 20_000}
+
+
+def build_zipf_queries(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows, a pool of distinct query vectors and a log that asks for them with Zipf weights.
+
+    A few queries repeat all the time and most come rarely, so what one query
+    reads is read again soon: the case a cache is for. `log.json` is a list of
+    indexes into `pool.jsonl`.
+    """
+
+    def vector() -> list[float]:
+        return [round(rng.gauss(0.0, 1.0), 4) for _ in range(ZIPF_DIM)]
+
+    rows = [{"id": f"vec-{number:07d}", "vector": vector()} for number in range(ZIPF_ROWS[size])]
+    pool = [{"id": f"q-{number}", "vector": vector()} for number in range(ZIPF_POOL[size])]
+    weights = [1.0 / (rank + 1) for rank in range(len(pool))]
+    log = rng.choices(range(len(pool)), weights=weights, k=ZIPF_LOG[size])
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "pool.jsonl", pool)
+    (directory / "log.json").write_text(json.dumps(log) + "\n")
+    return Built(files=("rows.jsonl", "pool.jsonl", "log.json"), rows=len(rows))
+
+
+BLOB_UNIT = {"small": 64 * 1024, "full": 8 * 1024 * 1024}
+
+
+def build_store_blobs(directory: Path, size: str, rng: random.Random) -> Built:
+    """Blobs whose sizes sit on the edges of a part and of two parts, and ranges on those edges.
+
+    A multipart upload cuts a blob into parts of `unit` bytes, and a ranged read
+    that crosses a part boundary is where a store's code is most likely wrong.
+    `unit` is 8 MiB at `full` (itzma's default part size) and 64 KiB at `small`.
+    `blobs.json` lists each blob with its size, and `ranges.json` the `[start,
+    end)` windows and suffix lengths to read back from it.
+    """
+    unit = BLOB_UNIT[size]
+    sizes = [0, 1, unit - 1, unit, unit + 1, 2 * unit - 1, 2 * unit, 2 * unit + 1]
+    (directory / "blobs").mkdir(exist_ok=True)
+    blobs, ranges = [], []
+    for length in sizes:
+        name = f"blob-{length:010d}"
+        (directory / "blobs" / f"{name}.bin").write_bytes(rng.randbytes(length))
+        blobs.append({"name": name, "size": length})
+        windows: list[list[int]] = []
+        if length >= 1:
+            windows += [[0, 1], [length - 1, length], [0, length]]
+        for edge in (unit, 2 * unit):
+            if 1 <= edge - 1 and edge + 1 <= length:
+                windows += [[edge - 1, edge + 1], [edge - 1, edge], [edge, edge + 1]]
+        suffixes = [n for n in (1, unit + 1) if n <= length]
+        ranges.append({"name": name, "windows": windows, "suffixes": suffixes})
+    (directory / "blobs.json").write_text(
+        json.dumps({"unit": unit, "blobs": blobs}, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "ranges.json").write_text(json.dumps(ranges, indent=2, sort_keys=True) + "\n")
+    files = tuple(f"blobs/{blob['name']}.bin" for blob in blobs) + ("blobs.json", "ranges.json")
+    return Built(files=files, rows=len(blobs))
+
+
+FLAT_DIM = 4
+FLAT_ROWS = {"small": 60, "full": 5_000}
+FLAT_QUERIES = {"small": 5, "full": 50}
+
+
+def build_flat_search(directory: Path, size: str, rng: random.Random) -> Built:
+    """Small sets for each metric with the awkward cases: ties, a zero vector, huge and tiny values.
+
+    `rows.jsonl` is shared by every metric. The first rows are the special ones;
+    `queries.jsonl` ends with the zero vector.
+    """
+    special = [
+        ("tie-a", [1.0, 2.0, 3.0, 4.0]),
+        ("tie-b", [1.0, 2.0, 3.0, 4.0]),
+        ("zero", [0.0, 0.0, 0.0, 0.0]),
+        ("huge", [1e18, -1e18, 1e18, -1e18]),
+        ("tiny", [1e-30, -1e-30, 1e-30, 1e-30]),
+    ]
+    rows = [{"id": name, "vector": vector} for name, vector in special]
+    for number in range(FLAT_ROWS[size] - len(rows)):
+        rows.append(
+            {
+                "id": f"vec-{number:07d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FLAT_DIM)],
+            }
+        )
+    queries = [
+        {"id": f"q-{number}", "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FLAT_DIM)]}
+        for number in range(FLAT_QUERIES[size] - 1)
+    ]
+    queries.append({"id": "q-zero", "vector": [0.0] * FLAT_DIM})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -136,6 +551,83 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Typed attributes with skewed values for filters: a rare tag, a common tag, a price range",
         build=build_filters,
         shown_by="py-itzma/demos/filters.py",
+    ),
+    Dataset(
+        name="wal-keys",
+        since="0.1.0",
+        summary="Keyed writes with repeated ids, retried keys and ids of 1 and 512 bytes, for the WAL, idempotency keys and fences",
+        build=build_wal_keys,
+        shown_by="py-itzma/demos/wal_keys.py",
+    ),
+    Dataset(
+        name="bounded-reads",
+        since="0.1.0",
+        summary="A namespace bigger than a low read budget, for bounded reads and read-your-writes",
+        build=build_bounded_reads,
+        shown_by="py-itzma/demos/bounded_reads.py",
+    ),
+    Dataset(
+        name="compaction-shadowing",
+        since="0.1.0",
+        summary="Writes with overlapping id ranges and deletes, so compaction and merges have newer data shadowing older",
+        build=build_compaction_shadowing,
+        shown_by="py-itzma/demos/compaction_shadowing.py",
+    ),
+    Dataset(
+        name="lifecycle",
+        since="0.1.0",
+        summary="Overlapping writes and deletes for a namespace's whole life: compaction, GC, a lost manifest, recovery and inspect",
+        build=build_lifecycle,
+        shown_by="crates/itzma-core/examples/lifecycle.rs",
+    ),
+    Dataset(
+        name="columnar-ingest",
+        since="0.1.0",
+        summary="The same rows as dicts, numpy columns, an Arrow table and a streamed Arrow reader, for columnar ingest and the Python bridge's input",
+        build=build_columnar_ingest,
+        shown_by="py-itzma/demos/columnar_ingest.py",
+    ),
+    Dataset(
+        name="segment-format-3",
+        since="0.1.0",
+        summary="Every attribute type with missing values, sorted by price and shuffled, with the count each filter must return, for typed columns and zone maps",
+        build=build_segment_format_3,
+        shown_by="crates/itzma-core/examples/segment_format.rs",
+    ),
+    Dataset(
+        name="sparse-vectors",
+        since="0.1.0",
+        summary="Rows with a sparse vector whose terms follow a Zipf law, so a few terms overlap almost everywhere, and sparse queries",
+        build=build_sparse_vectors,
+        shown_by="py-itzma/demos/sparse_vectors.py",
+    ),
+    Dataset(
+        name="ann-clusters",
+        since="0.1.0",
+        summary="Gaussian clusters in 128 dimensions with each query's true nearest neighbours, to measure the recall of SQ8 and HNSW",
+        build=build_ann_clusters,
+        shown_by="py-itzma/demos/ann_recall.py",
+    ),
+    Dataset(
+        name="zipf-queries",
+        since="0.1.0",
+        summary="Rows and a Zipf query log, where a few queries repeat all the time, for the fetch planner, the RAM cache, the decoded cache and the compute pool",
+        build=build_zipf_queries,
+        shown_by="crates/itzma-core/examples/caches.rs",
+    ),
+    Dataset(
+        name="flat-search",
+        since="0.1.0",
+        summary="Small sets for each metric with ties, a zero vector and huge and near-zero values, for flat search and the kernels",
+        build=build_flat_search,
+        shown_by="py-itzma/demos/flat_search.py",
+    ),
+    Dataset(
+        name="store-blobs",
+        since="0.2.0",
+        summary="Blobs sized on the edges of a multipart part and of two parts, with ranged and suffix reads on those edges, for the store adapters and the conformance suite",
+        build=build_store_blobs,
+        shown_by="crates/itzma-core/examples/store_blobs.rs",
     ),
     Dataset(
         name="small-batches",
