@@ -217,6 +217,16 @@ def build_compaction_shadowing(directory: Path, size: str, rng: random.Random) -
     return Built(files=("ops.jsonl",), rows=len(ops))
 
 
+
+def build_lifecycle(directory: Path, size: str, rng: random.Random) -> Built:
+    """The compaction dataset's shape with its own seed, for a namespace's whole life.
+
+    Overlapping writes and deletes. The `lifecycle` example folds it, collects
+    what compaction left dead, loses the manifest and recovers it.
+    """
+    return build_compaction_shadowing(directory, size, rng)
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -281,6 +291,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Writes with overlapping id ranges and deletes, so compaction and merges have newer data shadowing older",
         build=build_compaction_shadowing,
         shown_by="py-itzma/demos/compaction_shadowing.py",
+    ),
+    Dataset(
+        name="lifecycle",
+        since="0.1.0",
+        summary="Overlapping writes and deletes for a namespace's whole life: compaction, GC, a lost manifest, recovery and inspect",
+        build=build_lifecycle,
+        shown_by="crates/itzma-core/examples/lifecycle.rs",
     ),
     Dataset(
         name="flat-search",
