@@ -472,6 +472,42 @@ def build_zipf_queries(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("rows.jsonl", "pool.jsonl", "log.json"), rows=len(rows))
 
 
+BLOB_UNIT = {"small": 64 * 1024, "full": 8 * 1024 * 1024}
+
+
+def build_store_blobs(directory: Path, size: str, rng: random.Random) -> Built:
+    """Blobs whose sizes sit on the edges of a part and of two parts, and ranges on those edges.
+
+    A multipart upload cuts a blob into parts of `unit` bytes, and a ranged read
+    that crosses a part boundary is where a store's code is most likely wrong.
+    `unit` is 8 MiB at `full` (itzma's default part size) and 64 KiB at `small`.
+    `blobs.json` lists each blob with its size, and `ranges.json` the `[start,
+    end)` windows and suffix lengths to read back from it.
+    """
+    unit = BLOB_UNIT[size]
+    sizes = [0, 1, unit - 1, unit, unit + 1, 2 * unit - 1, 2 * unit, 2 * unit + 1]
+    (directory / "blobs").mkdir(exist_ok=True)
+    blobs, ranges = [], []
+    for length in sizes:
+        name = f"blob-{length:010d}"
+        (directory / "blobs" / f"{name}.bin").write_bytes(rng.randbytes(length))
+        blobs.append({"name": name, "size": length})
+        windows: list[list[int]] = []
+        if length >= 1:
+            windows += [[0, 1], [length - 1, length], [0, length]]
+        for edge in (unit, 2 * unit):
+            if 1 <= edge - 1 and edge + 1 <= length:
+                windows += [[edge - 1, edge + 1], [edge - 1, edge], [edge, edge + 1]]
+        suffixes = [n for n in (1, unit + 1) if n <= length]
+        ranges.append({"name": name, "windows": windows, "suffixes": suffixes})
+    (directory / "blobs.json").write_text(
+        json.dumps({"unit": unit, "blobs": blobs}, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "ranges.json").write_text(json.dumps(ranges, indent=2, sort_keys=True) + "\n")
+    files = tuple(f"blobs/{blob['name']}.bin" for blob in blobs) + ("blobs.json", "ranges.json")
+    return Built(files=files, rows=len(blobs))
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -585,6 +621,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Small sets for each metric with ties, a zero vector and huge and near-zero values, for flat search and the kernels",
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
+    ),
+    Dataset(
+        name="store-blobs",
+        since="0.2.0",
+        summary="Blobs sized on the edges of a multipart part and of two parts, with ranged and suffix reads on those edges, for the store adapters and the conformance suite",
+        build=build_store_blobs,
+        shown_by="crates/itzma-core/examples/store_blobs.rs",
     ),
     Dataset(
         name="small-batches",
