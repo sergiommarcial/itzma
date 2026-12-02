@@ -129,6 +129,62 @@ def build_small_batches(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+KEYED_DIM = 4
+KEYED_BATCHES = {"small": 30, "full": 400}
+KEYED_PER_BATCH = 5
+MAX_ID_BYTES = 512
+
+
+def build_wal_keys(directory: Path, size: str, rng: random.Random) -> Built:
+    """Keyed writes with repeated ids, some sent twice, and ids at the length limits.
+
+    `batch` is the write a row belongs to and `key` its idempotency key. A batch
+    with `retry` true is submitted a second time by the demo, as a client would
+    after a lost ack. Ids come from a pool half the size of the rows, so later
+    batches overwrite earlier ones. Batch 0 holds a one byte id and batch 1 an id
+    of exactly 512 bytes.
+    """
+    batches = KEYED_BATCHES[size]
+    pool = batches * KEYED_PER_BATCH // 2
+    rows = []
+    for batch in range(batches):
+        for item in range(KEYED_PER_BATCH):
+            if batch == 0 and item == 0:
+                doc_id = "a"
+            elif batch == 1 and item == 0:
+                doc_id = "x" * MAX_ID_BYTES
+            else:
+                doc_id = f"doc-{rng.randrange(pool):06d}"
+            rows.append(
+                {
+                    "id": doc_id,
+                    "batch": batch,
+                    "key": f"write-{batch:05d}",
+                    "retry": batch % 5 == 4,
+                    "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(KEYED_DIM)],
+                }
+            )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+BOUNDED_DIM = 16
+BOUNDED_ROWS = {"small": 600, "full": 60_000}
+
+
+def build_bounded_reads(directory: Path, size: str, rng: random.Random) -> Built:
+    """One namespace's worth of vectors, big enough to pass a low read budget."""
+    rows = [
+        {
+            "id": f"vec-{number:07d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(BOUNDED_DIM)],
+        }
+        for number in range(BOUNDED_ROWS[size])
+    ]
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -136,6 +192,20 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Typed attributes with skewed values for filters: a rare tag, a common tag, a price range",
         build=build_filters,
         shown_by="py-itzma/demos/filters.py",
+    ),
+    Dataset(
+        name="wal-keys",
+        since="0.1.0",
+        summary="Keyed writes with repeated ids, retried keys and ids of 1 and 512 bytes, for the WAL, idempotency keys and fences",
+        build=build_wal_keys,
+        shown_by="py-itzma/demos/wal_keys.py",
+    ),
+    Dataset(
+        name="bounded-reads",
+        since="0.1.0",
+        summary="A namespace bigger than a low read budget, for bounded reads and read-your-writes",
+        build=build_bounded_reads,
+        shown_by="py-itzma/demos/bounded_reads.py",
     ),
     Dataset(
         name="small-batches",
