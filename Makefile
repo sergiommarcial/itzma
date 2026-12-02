@@ -32,7 +32,7 @@ PY_BASE_PYTHON = $(shell $(PY_VENV_PYTHON) -c 'import os, sys; print(os.path.rea
 	lint lint-latest fmt-check clippy doc deny machete \
 	format doc-open \
 	py-env py-dev py-rust py-rust-one py-lint py-format py-test py \
-	release-test synthetic package \
+	release-test demo-results synthetic package \
 	ci clean
 
 ##@ General
@@ -217,6 +217,9 @@ py: py-rust py-lint py-test ## Everything CI's python job runs
 
 release-test: check-uv ## Test scripts/release.py, release_json.py, readme_check.py and synthetic.py (version bumps, changelog, tag checks, release.json, README against the build, deterministic data)
 	uv run --no-project --with pytest pytest -q scripts
+
+demo-results: ## Run the demos that chart their results into DIR (default dist/): VERSION=X.Y.Z [DIR=<folder>] [SIZE=small|full], as Publish does at a tag
+	python3 scripts/demo_results.py $(VERSION) --out $(or $(DIR),dist) --size $(or $(SIZE),full)
 
 synthetic: ## Generate the synthetic test and demo data into synthetic/ (gitignored); SIZE=small|full, ONLY="name ..." for some
 	python3 scripts/synthetic.py build $(if $(ONLY),--only $(ONLY),--all) --size $(or $(SIZE),small)
