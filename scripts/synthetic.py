@@ -822,6 +822,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows with incompressible attributes, enough that a segment is large, to compare a streamed upload with one PUT",
         build=build_streamed_uploads,
         shown_by="crates/itzma-core/examples/streamed_upload.rs",
+        readme="Compaction, garbage collection and maintenance",
     ),
 )
 
