@@ -34,6 +34,7 @@ use crate::lease::{LeaseOptions, MaintenanceLease};
 use crate::maintain::{self, MaintenanceOptions, MaintenanceReport};
 use crate::manifest::{self, Manifest};
 use crate::predicate::Predicate;
+use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
 use crate::schema_object;
@@ -119,6 +120,9 @@ pub struct Namespace {
     read_policy: FetchPolicy,
     /// Whether [`with_cache`](Self::with_cache) was called.
     cached: bool,
+    /// How segments are written: large ones in parts through a staging key.
+    /// Set with [`with_upload_options`](Self::with_upload_options).
+    upload: Uploader,
     /// Parsed structures kept between queries, set with
     /// [`with_decoded_cache`](Self::with_decoded_cache).
     decoded_cache: Option<Arc<DecodedCache>>,
@@ -295,6 +299,7 @@ impl Namespace {
             fetch_policy: FetchPolicy::object_store(),
             read_policy: FetchPolicy::object_store().align(1),
             cached: false,
+            upload: Uploader::default(),
             decoded_cache: None,
             views: view::Views::new(),
         }
@@ -481,6 +486,22 @@ impl Namespace {
         self.fetch_policy = policy;
         self.refresh_read_policy();
         self
+    }
+
+    /// Set how this handle's compactions, merges and purges write segments
+    /// and return the handle: an object over
+    /// [`UploadOptions::stream_above`] goes up in parts through a staging key
+    /// and a conditional copy, which needs a store that supports
+    /// `CopyMode::Create` (see [`UploadOptions`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidConfig`] for options
+    /// [`UploadOptions::validate`] refuses.
+    pub fn with_upload_options(mut self, options: UploadOptions) -> Result<Self> {
+        options.validate()?;
+        self.upload = Uploader::new(options);
+        Ok(self)
     }
 
     /// The namespace id this handle was created or opened with.
@@ -1019,6 +1040,7 @@ impl Namespace {
             options,
             self.read_budget,
             &self.read_policy,
+            &self.upload,
         )
         .await;
         match outcome {

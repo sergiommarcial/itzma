@@ -9,9 +9,17 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use itzma_core::{Compaction, CompactionOptions, Document, Metric, Namespace, Schema};
+use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 
 /// Counts the bytes allocated right now and the most ever at once.
 struct Counting;
@@ -57,11 +65,130 @@ impl Rng {
     }
 }
 
-#[tokio::test]
-async fn a_merge_holds_about_one_output_segment() {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+/// `InMemory`, except that staging objects live on local disk:
+/// `InMemory` assembles a multipart upload in memory, which would count the
+/// store's copy of the staging object as the merge's. A copy from staging
+/// reads the file and puts the object, the output's one copy in memory.
+#[derive(Debug)]
+struct DiskStaging {
+    memory: InMemory,
+    disk: LocalFileSystem,
+    disk_root: std::path::PathBuf,
+}
+
+fn is_staging(path: &Path) -> bool {
+    path.as_ref().contains("/staging-")
+}
+
+impl std::fmt::Display for DiskStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DiskStaging")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for DiskStaging {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.memory.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if is_staging(location) {
+            self.disk.put_multipart_opts(location, opts).await
+        } else {
+            self.memory.put_multipart_opts(location, opts).await
+        }
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if is_staging(location) {
+            self.disk.get_opts(location, options).await
+        } else {
+            self.memory.get_opts(location, options).await
+        }
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let (memory, disk) = (self.memory.clone(), self.disk_clone());
+        locations
+            .then(move |path| {
+                let (memory, disk) = (memory.clone(), disk.clone());
+                async move {
+                    let path = path?;
+                    if is_staging(&path) {
+                        disk.delete(&path).await?;
+                    } else {
+                        memory.delete(&path).await?;
+                    }
+                    Ok(path)
+                }
+            })
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.memory.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.memory.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        if !is_staging(from) {
+            return self.memory.copy_opts(from, to, options).await;
+        }
+        let bytes = self.disk.get(from).await?.bytes().await?;
+        let mode = match options.mode {
+            object_store::CopyMode::Create => PutMode::Create,
+            object_store::CopyMode::Overwrite => PutMode::Overwrite,
+        };
+        self.memory
+            .put_opts(to, bytes.into(), mode.into())
+            .await
+            .map(|_| ())
+    }
+}
+
+impl DiskStaging {
+    fn disk_clone(&self) -> Arc<LocalFileSystem> {
+        Arc::new(LocalFileSystem::new_with_prefix(self.disk_root.clone()).expect("disk"))
+    }
+}
+
+/// The output's size and how much the merge held beyond it.
+async fn merge_peak(upload: itzma_core::UploadOptions) -> (usize, usize) {
+    let disk = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(DiskStaging {
+        memory: InMemory::new(),
+        disk: LocalFileSystem::new_with_prefix(disk.path()).unwrap(),
+        disk_root: disk.path().to_owned(),
+    });
     let ns = Namespace::create(store.clone(), "docs", Schema::new(DIM, Metric::L2))
         .await
+        .unwrap()
+        .with_upload_options(upload)
         .unwrap();
     let fold = CompactionOptions {
         max_segments: SEGMENTS + 1,
@@ -98,15 +225,37 @@ async fn a_merge_holds_about_one_output_segment() {
     let output = store.head(&path).await.unwrap().size as usize;
     // The store keeps its own copy of the output, so the merge itself is
     // what grew beyond that.
-    let held = grew.saturating_sub(output);
+    (output, grew.saturating_sub(output))
+}
+
+/// One test, both cases in turn: the allocator counts the whole binary.
+#[tokio::test]
+async fn a_merge_holds_about_one_output_segment_and_a_spilled_one_far_less() {
+    let (output, held) = merge_peak(itzma_core::UploadOptions::default()).await;
     eprintln!(
-        "output {} MiB, peak growth {} MiB, merge held {} MiB",
+        "in memory: output {} MiB, merge held {} MiB",
         output / MIB,
-        grew / MIB,
         held / MIB
     );
     assert!(
         held < output + SEGMENTS * WINDOW + 16 * MIB,
         "the merge held {held} bytes for an output of {output}"
+    );
+
+    // Spilled and streamed: the sections go to files as they fill
+    // and the upload reads them back a part at a time.
+    let dir = tempfile::tempdir().unwrap();
+    let streamed = itzma_core::UploadOptions::default()
+        .stream_above(MIB as u64)
+        .spill_dir(Some(dir.path().to_owned()));
+    let (output, spilled) = merge_peak(streamed).await;
+    eprintln!(
+        "spilled: output {} MiB, merge held {} MiB",
+        output / MIB,
+        spilled / MIB
+    );
+    assert!(
+        spilled < held / 2,
+        "spilling held {spilled} bytes, in memory {held}"
     );
 }

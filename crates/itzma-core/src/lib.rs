@@ -158,6 +158,7 @@ pub mod maintain;
 pub mod manifest;
 pub mod namespace;
 pub mod predicate;
+mod put;
 pub mod quant;
 mod query;
 pub mod recover;
@@ -194,6 +195,10 @@ pub use maintain::{CompactTrigger, MaintenanceOptions, MaintenanceReport};
 pub use manifest::{AttrIndexEntry, IndexEntry, Manifest, SparseIndexEntry};
 pub use namespace::Namespace;
 pub use predicate::{AttrValue, Compare, Predicate, TextCompare};
+pub use put::{
+    DEFAULT_FALLBACK_MAX, DEFAULT_PART_SIZE, DEFAULT_STREAM_ABOVE, DEFAULT_UPLOAD_CONCURRENCY,
+    MIN_PART_SIZE, UploadOptions,
+};
 pub use query::{DEFAULT_RERANK, QueryOptions};
 pub use recover::RecoverReport;
 pub use search::Hit;

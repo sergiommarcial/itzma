@@ -6,6 +6,8 @@
 //! The bytes are the ones `encode_as` always wrote: the equality
 //! test below compares them with the encoders this one replaced.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use object_store::PutPayload;
 
@@ -17,6 +19,7 @@ use crate::attrs::AttrSchema;
 use crate::bloom::Bloom;
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::put::{Body, Spill, SpillFile};
 use crate::sparse::SparseWriter;
 
 /// Most bytes one chunk of a section holds before the next one starts. A
@@ -24,11 +27,22 @@ use crate::sparse::SparseWriter;
 pub(crate) const SECTION_CHUNK: usize = 8 * 1024 * 1024;
 
 /// One section of an object being written: sealed chunks and an open tail.
+/// Given a [`Spill`], sealed chunks go to a spill file instead of staying in
+/// memory; a failed spill write is kept and returned by
+/// [`into_body`](Self::into_body).
 #[derive(Default)]
 pub(crate) struct Chunks {
-    done: Vec<Bytes>,
+    done: Vec<Sealed>,
     open: Vec<u8>,
     len: u64,
+    spill: Option<Spill>,
+    file: Option<Arc<SpillFile>>,
+    failed: Option<ItzmaError>,
+}
+
+enum Sealed {
+    Memory(Bytes),
+    Spilled { offset: u64, len: u64 },
 }
 
 impl Chunks {
@@ -57,15 +71,88 @@ impl Chunks {
         self.len
     }
 
-    fn seal(&mut self) {
-        if !self.open.is_empty() {
-            self.done.push(Bytes::from(std::mem::take(&mut self.open)));
+    /// Send sealed chunks to a file under `spill` from now on, and the ones
+    /// sealed already.
+    pub(crate) fn spill_to(&mut self, spill: &Spill) {
+        self.spill = Some(spill.clone());
+        let earlier = std::mem::take(&mut self.done);
+        for sealed in earlier {
+            match sealed {
+                Sealed::Memory(bytes) => self.spill_bytes(&bytes),
+                spilled => self.done.push(spilled),
+            }
         }
     }
 
+    fn seal(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let open = std::mem::take(&mut self.open);
+        if self.spill.is_some() {
+            self.spill_bytes(&open);
+        } else {
+            self.done.push(Sealed::Memory(Bytes::from(open)));
+        }
+    }
+
+    fn spill_bytes(&mut self, bytes: &[u8]) {
+        if self.failed.is_some() {
+            return;
+        }
+        let written = (|| {
+            let file = match &self.file {
+                Some(file) => file.clone(),
+                None => {
+                    let spill = self
+                        .spill
+                        .as_ref()
+                        .expect("spill_bytes runs with a spill set");
+                    let file = spill.file()?;
+                    self.file = Some(file.clone());
+                    file
+                }
+            };
+            file.append(bytes)
+        })();
+        match written {
+            Ok(offset) => self.done.push(Sealed::Spilled {
+                offset,
+                len: bytes.len() as u64,
+            }),
+            Err(e) => self.failed = Some(e),
+        }
+    }
+
+    /// The section's chunks appended to `body`, in order.
+    pub(crate) fn into_body(mut self, body: &mut Body) -> Result<()> {
+        self.seal();
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        for sealed in self.done {
+            match sealed {
+                Sealed::Memory(bytes) => body.push(bytes),
+                Sealed::Spilled { offset, len } => {
+                    let file = self.file.as_ref().expect("a spilled chunk has its file");
+                    body.push_spilled(file, offset, len);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The section's chunks in memory. Only for a section never given a
+    /// spill (the zone section).
     pub(crate) fn into_bytes(mut self) -> Vec<Bytes> {
         self.seal();
         self.done
+            .into_iter()
+            .filter_map(|sealed| match sealed {
+                Sealed::Memory(bytes) => Some(bytes),
+                Sealed::Spilled { .. } => None,
+            })
+            .collect()
     }
 }
 
@@ -528,14 +615,50 @@ impl SegmentWriter {
     /// [`ItzmaError::CorruptSegment`] for a first id longer than 4 GiB or more
     /// rows than `sparse.bin` can count.
     pub(crate) fn finish(self) -> Result<(PutPayload, Option<PutPayload>)> {
-        let (sparse, any) = self.sparse.finish()?;
+        let (data, sparse) = self.finish_body()?;
+        Ok((
+            data.into_memory()?,
+            sparse.map(Body::into_memory).transpose()?,
+        ))
+    }
+
+    /// Spill every section's sealed chunks to files under `spill`,
+    /// so a large merge holds about a chunk per section in memory.
+    pub(crate) fn spill_to(&mut self, spill: &Spill) {
+        self.vectors.spill_to(spill);
+        self.sparse.spill_to(spill);
+        match &mut self.layout {
+            Layout::Blocked {
+                ids,
+                attrs,
+                tombstones,
+                ..
+            } => {
+                ids.section.spill_to(spill);
+                tombstones.section.spill_to(spill);
+                match attrs {
+                    AttrSink::Json(blocks) => blocks.section.spill_to(spill),
+                    AttrSink::Columns { section, .. } => section.spill_to(spill),
+                }
+            }
+        }
+    }
+
+    /// [`finish`](Self::finish) as bodies, whose sections may be in spill
+    /// files.
+    ///
+    /// # Errors
+    ///
+    /// Those of `finish`, and a failed spill write.
+    pub(crate) fn finish_body(self) -> Result<(Body, Option<Body>)> {
+        let (sparse, any) = self.sparse.finish_body()?;
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(&MAGIC);
         header.extend_from_slice(&self.version.to_le_bytes());
         header.extend_from_slice(&self.dim32.to_le_bytes());
         header.extend_from_slice(&self.docs.to_le_bytes());
         header.extend_from_slice(&self.tombstones.to_le_bytes());
-        let mut parts = Vec::new();
+        let mut parts = Body::default();
         match self.layout {
             Layout::Blocked {
                 ids,
@@ -562,7 +685,7 @@ impl SegmentWriter {
                     tombstones.finish(tombstones_base);
                 let bloom_offset = tombstones_base + tombstones.len();
                 for section in [ids, self.vectors, attrs.section, tombstones] {
-                    parts.extend(section.into_bytes());
+                    section.into_body(&mut parts)?;
                 }
 
                 let mut start = 0;
@@ -630,7 +753,7 @@ impl SegmentWriter {
                 parts.push(Bytes::from(tail));
             }
         }
-        Ok((parts.into_iter().collect(), any.then_some(sparse)))
+        Ok((parts, any.then_some(sparse)))
     }
 }
 
@@ -853,6 +976,54 @@ mod tests {
     use crate::attrs::{AttrSchema, AttrType};
     use crate::document::Schema;
     use crate::segment::{decode, encode_with_schema};
+    /// A writer given a spill writes the very bytes it writes in memory,
+    /// with its sealed chunks in files under the spill directory, which go
+    /// once the bodies are dropped.
+    #[tokio::test]
+    async fn a_spilled_writer_writes_the_same_bytes_and_cleans_up() {
+        let dim = 512;
+        let rows = 2 * SECTION_CHUNK / (dim * 4) + 10;
+        let sparse = vec![(3u32, 0.5f32), (9, 1.5)];
+        let write = |spill: Option<&Spill>| {
+            let mut w = SegmentWriter::new(dim, 2, &AttrSchema::free_form()).unwrap();
+            if let Some(spill) = spill {
+                w.spill_to(spill);
+            }
+            for n in 0..rows {
+                let attrs = format!("{{\"n\":{n}}}");
+                w.doc(
+                    &format!("{n:08}"),
+                    &vec![n as f32; dim],
+                    AttrIn::Json(attrs.as_bytes()),
+                    Some(&sparse),
+                )
+                .unwrap();
+            }
+            w.tombstone("zz").unwrap();
+            w.finish_body().unwrap()
+        };
+        let (plain, plain_sparse) = write(None);
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::put::UploadOptions::default()
+            .spill_dir(Some(dir.path().to_owned()))
+            .spill();
+        let (spilled, spilled_sparse) = write(Some(&spill));
+        assert!(spilled.spilled(), "the sealed chunks went to files");
+        let as_bytes = |p: PutPayload| Bytes::from(p);
+        assert_eq!(
+            as_bytes(spilled.into_payload().await.unwrap()),
+            as_bytes(plain.into_payload().await.unwrap())
+        );
+        assert_eq!(
+            as_bytes(spilled_sparse.unwrap().into_payload().await.unwrap()),
+            as_bytes(plain_sparse.unwrap().into_payload().await.unwrap())
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "files removed"
+        );
+    }
 
     fn typed() -> Schema {
         Schema::new(3, crate::Metric::L2).with_attrs(

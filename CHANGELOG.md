@@ -22,6 +22,19 @@ that section into the version's notes.
   it, and `ItzmaError::CorruptAttrIndex`. No format level changes.
 - `attr-indexes` synthetic dataset and an `attr_index` example that counts
   requests and bytes with and without the index and writes `demo-results.json`.
+- Streamed segment uploads. A segment or `sparse.bin` over
+  `UploadOptions::stream_above` (64 MiB) goes up in parts to a staging key and
+  is copied to its key with put-if-absent, instead of being one PUT, and a
+  merge's sections spill to files, so a merge holds a few parts instead of its
+  whole output. `Namespace::with_upload_options` sets the threshold, part size
+  (at least 5 MiB), parts in flight, fallback and spill directory. `gc` removes
+  a staging object a stopped run left (`GcReport::staging_deleted`,
+  `staging_too_young`, in Python too) and `inspect` reports it. Needs a store
+  that copies with put-if-absent; on one that does not, an object up to
+  `fallback_max` (256 MiB) is one PUT. The Python package uses the defaults.
+- `streamed-uploads` synthetic dataset and a `streamed_upload` example that
+  loads the same rows with one PUT per segment and streamed, and checks the
+  segment bytes are identical and no staging object is left.
 
 ### Compatibility
 

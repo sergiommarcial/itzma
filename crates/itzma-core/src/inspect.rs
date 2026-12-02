@@ -114,6 +114,11 @@ pub struct SegmentReport {
     /// [`Namespace::gc`](crate::Namespace::gc) deletes them of a live segment
     /// once they are old enough.
     pub stray_attr_indexes: Vec<u32>,
+    /// Staging objects (`staging-<nonce>.bin`) in the directory: what a
+    /// streamed write left when it stopped before deleting one.
+    /// Not a problem; [`Namespace::gc`](crate::Namespace::gc) deletes them
+    /// once they are old enough.
+    pub staging_objects: usize,
 }
 
 /// An index the manifest names, and whether its object is there.
@@ -445,6 +450,7 @@ fn segment_report(
         stray_sparse_indexes,
         attr_index,
         stray_attr_indexes,
+        staging_objects: found.staging.len(),
     }
 }
 
@@ -544,6 +550,9 @@ impl fmt::Display for Report {
             }
             if !s.stray_attr_indexes.is_empty() {
                 write!(f, "  unnamed attribute indexes {:?}", s.stray_attr_indexes)?;
+            }
+            if s.staging_objects > 0 {
+                write!(f, "  staging objects {}", s.staging_objects)?;
             }
             writeln!(f)?;
         }

@@ -46,6 +46,7 @@ use crate::attr_index;
 use crate::error::{ItzmaError, Result};
 use crate::index;
 use crate::manifest::Manifest;
+use crate::put;
 use crate::sparse_index;
 use crate::{segment, wal, wal_codec};
 
@@ -155,14 +156,29 @@ pub struct GcReport {
     /// Attribute index objects left for a later run because they, or the index
     /// that replaced them, are younger than `min_age`.
     pub attr_indexes_too_young: usize,
+    /// Staging objects (`staging-<nonce>.bin`) removed from segment
+    /// directories that are kept: what a streamed write left when it stopped
+    /// between its upload and its copy, or before deleting it. One inside a
+    /// dead segment's directory goes with the segment. Their size is part of
+    /// `bytes_freed`.
+    pub staging_deleted: usize,
+    /// Staging objects left for a later run because they are younger than
+    /// `min_age`: a streamed write may still be using one.
+    pub staging_too_young: usize,
 }
 
 /// One `segments/<id>/` directory, as the listing shows it.
 pub(crate) struct Found {
     pub(crate) lo: u64,
     pub(crate) hi: u64,
-    /// Write time of the newest object in the directory, in unix milliseconds.
+    /// Write time of the newest object in the directory other than a
+    /// staging object, in unix milliseconds: the segment's own age, which a
+    /// stray staging object must not reset.
     pub(crate) modified_ms: i64,
+    /// Write time of the newest object of all, staging objects included:
+    /// what deleting the whole directory waits for, since a young staging
+    /// object may be a streamed write still under way.
+    pub(crate) newest_ms: i64,
     /// Every object in the directory with its size.
     pub(crate) objects: Vec<(Path, u64)>,
     /// The index objects among them (`index-<generation>.bin`).
@@ -171,6 +187,9 @@ pub(crate) struct Found {
     pub(crate) sparse_indexes: Vec<FoundIndex>,
     /// The attribute index objects among them (`attr-idx-<generation>.bin`).
     pub(crate) attr_indexes: Vec<FoundIndex>,
+    /// The staging objects among them (`staging-<nonce>.bin`), with
+    /// their write times.
+    pub(crate) staging: Vec<(Path, u64, i64)>,
 }
 
 /// One index object in a segment directory.
@@ -259,13 +278,22 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
             lo,
             hi,
             modified_ms: i64::MIN,
+            newest_ms: i64::MIN,
             objects: Vec::new(),
             indexes: Vec::new(),
             sparse_indexes: Vec::new(),
             attr_indexes: Vec::new(),
+            staging: Vec::new(),
         });
         let modified_ms = meta.last_modified.timestamp_millis();
-        entry.modified_ms = entry.modified_ms.max(modified_ms);
+        entry.newest_ms = entry.newest_ms.max(modified_ms);
+        if meta.location.filename().is_some_and(put::is_staging) {
+            entry
+                .staging
+                .push((meta.location.clone(), meta.size, modified_ms));
+        } else {
+            entry.modified_ms = entry.modified_ms.max(modified_ms);
+        }
         if let Some(generation) = meta.location.filename().and_then(index::generation_of) {
             entry.indexes.push(FoundIndex {
                 generation,
@@ -323,7 +351,7 @@ fn plan(
         if !is_dead(folded, &live_ids, &id, &segment) {
             continue;
         }
-        if age.enough(segment.modified_ms)
+        if age.enough(segment.newest_ms)
             && covering
                 .modified_ms(segment.hi)
                 .is_some_and(|m| age.enough(m))
@@ -341,6 +369,32 @@ fn plan(
 struct IndexPlan {
     delete: Vec<(Path, u64)>,
     too_young: usize,
+}
+
+/// Decide which staging objects to delete: every one at least
+/// `min_age` old, except in a directory [`plan`] deletes whole, which takes
+/// them with it. A staging object is never named by a manifest, so its age
+/// is the only question. Pure: no storage.
+fn plan_staging(found: Vec<(Path, u64, i64)>, dead: &[Found], age: Age) -> IndexPlan {
+    let gone: HashSet<&Path> = dead
+        .iter()
+        .flat_map(|dir| dir.objects.iter().map(|(path, _)| path))
+        .collect();
+    let mut plan = IndexPlan {
+        delete: Vec::new(),
+        too_young: 0,
+    };
+    for (path, size, modified_ms) in found {
+        if gone.contains(&path) {
+            continue;
+        }
+        if age.enough(modified_ms) {
+            plan.delete.push((path, size));
+        } else {
+            plan.too_young += 1;
+        }
+    }
+    plan
 }
 
 /// Decide which index objects of live segments to delete. Pure: no storage.
@@ -504,7 +558,10 @@ pub(crate) async fn run(
     let indexes = plan_indexes(manifest, &found, age);
     let sparse_indexes = plan_sparse_indexes(manifest, &found, age);
     let attr_indexes = plan_attr_indexes(manifest, &found, age);
+    let staging_found: Vec<(Path, u64, i64)> =
+        found.values().flat_map(|dir| dir.staging.clone()).collect();
     let Plan { delete, too_young } = plan(manifest, found, &covering, age);
+    let staging = plan_staging(staging_found, &delete, age);
     let hint = if options.fence_wal {
         read_hint(store, namespace).await?
     } else {
@@ -529,6 +586,7 @@ pub(crate) async fn run(
             .chain(indexes.delete.iter().map(|(_, size)| size))
             .chain(sparse_indexes.delete.iter().map(|(_, size)| size))
             .chain(attr_indexes.delete.iter().map(|(_, size)| size))
+            .chain(staging.delete.iter().map(|(_, size)| size))
             .sum(),
         segments_too_young: too_young,
         wal_objects_fenced: wal_plan.fence.len(),
@@ -544,6 +602,8 @@ pub(crate) async fn run(
         sparse_indexes_too_young: sparse_indexes.too_young,
         attr_indexes_deleted: attr_indexes.delete.len(),
         attr_indexes_too_young: attr_indexes.too_young,
+        staging_deleted: staging.delete.len(),
+        staging_too_young: staging.too_young,
     };
     if !options.dry_run {
         let paths: Vec<Path> = delete
@@ -552,6 +612,7 @@ pub(crate) async fn run(
             .chain(indexes.delete)
             .chain(sparse_indexes.delete)
             .chain(attr_indexes.delete)
+            .chain(staging.delete)
             .map(|(path, _)| path)
             .collect();
         delete_all(store, paths).await?;
@@ -745,10 +806,12 @@ mod tests {
                 lo,
                 hi,
                 modified_ms: NOW - age_hours * HOUR_MS,
+                newest_ms: NOW - age_hours * HOUR_MS,
                 objects: vec![(path, 100)],
                 indexes: Vec::new(),
                 sparse_indexes: Vec::new(),
                 attr_indexes: Vec::new(),
+                staging: Vec::new(),
             },
         )
     }
