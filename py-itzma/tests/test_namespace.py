@@ -84,6 +84,19 @@ def test_cache_options(tmp_path: Path, ns_id: str) -> None:
         itzma.Cache(nvme_dir=tmp_path)
 
 
+def test_an_nvme_directory_serves_one_store(tmp_path: Path, ns_id: str) -> None:
+    cache = itzma.Cache(ram_bytes=1 << 20, nvme_dir=tmp_path / "nvme", nvme_bytes=1 << 20)
+    first = itzma.Store("memory://")
+    itzma.Namespace.create(first, ns_id, schema())
+    itzma.Namespace.open(first, ns_id, cache=cache)
+    # The same store opens it again; another store is refused.
+    itzma.Namespace.open(first, ns_id, cache=cache)
+    second = itzma.Store("memory://")
+    itzma.Namespace.create(second, ns_id, schema())
+    with pytest.raises(itzma.ItzmaError, match="another store"):
+        itzma.Namespace.open(second, ns_id, cache=cache)
+
+
 def test_fetch_policy_is_accepted_and_defaults_to_none(ns_id: str) -> None:
     store = itzma.Store("memory://")
     ns = itzma.Namespace.create(store, ns_id, schema(), fetch=itzma.FetchPolicy.local())
