@@ -35,6 +35,17 @@ that section into the version's notes.
 - `streamed-uploads` synthetic dataset and a `streamed_upload` example that
   loads the same rows with one PUT per segment and streamed, and checks the
   segment bytes are identical and no staging object is left.
+- Public `scan`. `Namespace::scan(ScanOptions)` reads the namespace in id
+  order as a stream of batches (ids, vectors, sparse vectors and attributes as
+  asked, `filter`, `after`, `until`, `limit`), from one open of every segment
+  instead of one per page, and `Namespace::scan_splits(n)` cuts the id space
+  into ranges to scan at the same time. New `Matrix` export. In Python,
+  `Namespace.scan` and `AsyncNamespace.scan` return Arrow record batches
+  (`ScanReader`, `AsyncScanReader`) that pyarrow and Polars read directly. No
+  format changes.
+- `public-scan` synthetic dataset and a `scan` example that reads the same rows
+  by paging `filter` and by one scan, checks the answers agree and that ranges
+  from `scan_splits` cover every row once, and writes `demo-results.json`.
 
 ### Compatibility
 

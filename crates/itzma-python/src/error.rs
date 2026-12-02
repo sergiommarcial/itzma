@@ -230,6 +230,11 @@ pub(crate) fn input(message: String) -> PyErr {
     raise(Kind::InvalidInput.name(), message)
 }
 
+/// A refused query argument the bridge checks itself (a scan column name).
+pub(crate) fn invalid_query(message: String) -> PyErr {
+    raise(Kind::InvalidQuery.name(), message)
+}
+
 /// Record how far a split write got before it failed.
 pub(crate) fn with_last_seq(err: PyErr, last_seq: Option<u64>) -> PyErr {
     Python::attach(|py| match err.value(py).setattr("last_seq", last_seq) {

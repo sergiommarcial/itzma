@@ -19,6 +19,7 @@ use tempfile::TempDir;
 
 pub mod counting;
 pub mod faulty;
+pub mod latency;
 
 /// Point this at an S3-compatible endpoint (for example `http://127.0.0.1:9000`)
 /// to run the storage tests against it too. `make test-s3` does that. Unset,

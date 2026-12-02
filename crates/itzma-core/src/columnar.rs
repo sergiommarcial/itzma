@@ -25,6 +25,14 @@ impl IdColumn {
         column
     }
 
+    /// An empty column with room for `text` bytes of ids and `rows` ids.
+    pub(crate) fn with_capacity(text: usize, rows: usize) -> Self {
+        Self {
+            text: String::with_capacity(text),
+            ends: Vec::with_capacity(rows),
+        }
+    }
+
     /// Add `id` after the last. Whether the column stays sorted is
     /// [`is_strictly_ascending`](Self::is_strictly_ascending)'s question.
     pub(crate) fn push(&mut self, id: &str) {
@@ -69,6 +77,22 @@ impl IdColumn {
             }
         }
         false
+    }
+
+    /// How many ids, from the first, `pred` holds for; `pred` must hold for a
+    /// prefix of the column and fail for the rest, as for
+    /// [`slice::partition_point`].
+    pub(crate) fn partition_point(&self, pred: impl Fn(&str) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.get(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     pub(crate) fn is_strictly_ascending(&self) -> bool {

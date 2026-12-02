@@ -132,6 +132,11 @@ impl Layer {
         self.docs.contains_key(id) || self.tombstones.contains(id)
     }
 
+    /// The live document `id`, if this layer holds one.
+    pub(crate) fn doc(&self, id: &str) -> Option<&Document> {
+        self.docs.get(id)
+    }
+
     /// The live documents, borrowed, in no particular order, but the same
     /// order on every call while the layer is unchanged. The compute pool
     /// relies on that: it scores `docs()` in one pass and the caller pairs the

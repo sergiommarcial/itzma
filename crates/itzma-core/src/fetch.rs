@@ -431,7 +431,8 @@ fn build_candidate(
     }
 }
 
-const FETCH_CONCURRENCY: usize = 16;
+/// How many requests one reader keeps in flight at once.
+pub(crate) const FETCH_CONCURRENCY: usize = 16;
 
 /// Pick between `plan`'s two candidates, send the winner's requests
 /// (concurrently), and return one slice per originally wanted range, in
@@ -497,6 +498,127 @@ pub(crate) async fn execute(
             Ok(whole.slice(local_start..local_start + local_len))
         })
         .collect()
+}
+
+/// [`execute`], but each response's body is handed to `sink` as it arrives
+/// instead of being collected: `sink(wanted, offset, bytes)` gets the bytes of
+/// wanted range `wanted` that start `offset` bytes into it. A caller that
+/// decodes as it goes holds its decoded result and one chunk, not the fetched
+/// bytes beside it. The requests run concurrently and `sink` is called from
+/// one at a time, in no particular order across requests; every byte of every
+/// wanted range is handed over exactly once, unless an error comes back.
+///
+/// # Errors
+///
+/// As for [`execute`]; a store that sends fewer or more bytes than a
+/// request's range is [`short_read`].
+pub(crate) async fn execute_into<F>(
+    store: &dyn ObjectStore,
+    budget: &ReadBudget,
+    path: &Path,
+    plan: Plan,
+    sink: F,
+) -> Result<()>
+where
+    F: FnMut(usize, usize, &[u8]) + Send,
+{
+    if plan.wanted.is_empty() {
+        return Ok(());
+    }
+    let Plan {
+        merged,
+        unmerged,
+        wanted,
+    } = plan;
+    let chosen = choose(budget, path, merged, || unmerged.build(&wanted))?;
+    // Each request's wanted ranges, by start, so a chunk visits only the
+    // ones that can overlap it.
+    let mut covers: Vec<Vec<usize>> = vec![Vec::new(); chosen.requests.len()];
+    for (w, parts) in chosen.owners.iter().enumerate() {
+        for &r in parts {
+            covers[r].push(w);
+        }
+    }
+    for list in &mut covers {
+        list.sort_by_key(|&w| wanted[w].start);
+    }
+    let sink = std::sync::Mutex::new(sink);
+    let ranges: Vec<Range<u64>> = chosen.requests.iter().map(|r| r.range.clone()).collect();
+    stream::iter(0..ranges.len())
+        .map(|r| stream_into(store, path, &ranges[r], &covers[r], &wanted, &sink))
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_collect::<()>()
+        .await
+}
+
+/// One request of [`execute_into`]: stream `range` and hand each chunk's
+/// overlap with the wanted ranges in `covers` to `sink`.
+async fn stream_into<F>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    range: &Range<u64>,
+    covers: &[usize],
+    wanted: &[Range<u64>],
+    sink: &std::sync::Mutex<F>,
+) -> Result<()>
+where
+    F: FnMut(usize, usize, &[u8]) + Send,
+{
+    if range.end <= range.start {
+        return Ok(());
+    }
+    let options = object_store::GetOptions {
+        range: Some(range.clone().into()),
+        ..object_store::GetOptions::default()
+    };
+    let mut body = store
+        .get_opts(path, options)
+        .await
+        .map_err(ItzmaError::from)?
+        .into_stream();
+    let need = range.end - range.start;
+    let mut pos = range.start;
+    // Every wanted range before `first` ended before `pos`: chunks arrive in
+    // order, so it only moves forward.
+    let mut first = 0;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(ItzmaError::from)?;
+        let end = pos + chunk.len() as u64;
+        if end > range.end {
+            return Err(short_read(
+                path,
+                (end - range.start) as usize,
+                need as usize,
+            ));
+        }
+        while first < covers.len() && wanted[covers[first]].end <= pos {
+            first += 1;
+        }
+        let mut sink = sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &w in covers[first..]
+            .iter()
+            .take_while(|&&w| wanted[w].start < end)
+        {
+            let from = wanted[w].start.max(pos);
+            let to = wanted[w].end.min(end);
+            if from < to {
+                let bytes = &chunk[(from - pos) as usize..(to - pos) as usize];
+                sink(w, (from - wanted[w].start) as usize, bytes);
+            }
+        }
+        drop(sink);
+        pos = end;
+    }
+    if pos != range.end {
+        return Err(short_read(
+            path,
+            (pos - range.start) as usize,
+            need as usize,
+        ));
+    }
+    Ok(())
 }
 
 /// Pick between a merged and an unmerged candidate and reserve its bytes.

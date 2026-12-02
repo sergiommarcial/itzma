@@ -273,6 +273,11 @@ pub(crate) fn decode(path: &str, bytes: &[u8], rows: u64) -> Result<Vec<Option<S
     Ok(out)
 }
 
+/// Kept rows at most this far apart are read in one range by
+/// [`SparseRows::rows_at`]: below it, a request costs more than the rows
+/// between.
+const RUN_GAP: u32 = 64;
+
 /// A segment's `sparse.bin`, read forward a range of rows at a time by a
 /// streaming merge: the directory once, then one body request per
 /// range. Every request is charged to the budget before it is sent.
@@ -399,6 +404,44 @@ impl<'a> SparseRows<'a> {
                 terms.push((row.u32()?, row.f32()?));
             }
             out.push(Some(terms));
+        }
+        Ok(out)
+    }
+
+    /// The listed rows, ascending, in order. Rows within [`RUN_GAP`] of each
+    /// other are read as one range and the runs are fetched at the same time,
+    /// so rows a filter dropped between two far-apart kept rows cost nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for [`rows`](Self::rows).
+    pub(crate) async fn rows_at(&self, rows: &[u32]) -> Result<Vec<Option<SparseVector>>> {
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for (i, pair) in rows.windows(2).enumerate() {
+            if pair[1].saturating_sub(pair[0]) > RUN_GAP {
+                let start = runs.last().map_or(0, |r| r.end);
+                runs.push(start..i + 1);
+            }
+        }
+        if !rows.is_empty() {
+            let start = runs.last().map_or(0, |r| r.end);
+            runs.push(start..rows.len());
+        }
+        // Indexed by position, not mapped over borrowed values (see
+        // `query::open_sources`).
+        let fetched = futures::future::try_join_all((0..runs.len()).map(|i| {
+            let run = &rows[runs[i].clone()];
+            let (lo, hi) = (run[0], run[run.len() - 1]);
+            self.rows(u64::from(lo)..u64::from(hi) + 1)
+        }))
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (run, mut span) in runs.iter().zip(fetched) {
+            let run = &rows[run.clone()];
+            let lo = run[0];
+            for &row in run {
+                out.push(span.get_mut((row - lo) as usize).and_then(Option::take));
+            }
         }
         Ok(out)
     }

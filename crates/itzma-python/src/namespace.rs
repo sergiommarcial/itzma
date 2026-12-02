@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use itzma_core::scan::ScanOptions;
 use itzma_core::{
     CacheOptions, CacheStore, DEFAULT_RAM_MAX_BYTES, FetchPolicy, Namespace, NvmeOptions, Schema,
 };
@@ -25,6 +26,7 @@ use crate::convert::docs::PyBatch;
 use crate::convert::layout::ArrowLayout;
 use crate::convert::vectors;
 use crate::results::{PyHits, PyRows};
+use crate::scan::{PyScanReader, ScanDriver};
 use crate::store::PyStore;
 use crate::write::{self, Op};
 use crate::{error, maintainer, options, predicate, reports, runtime, schema};
@@ -52,6 +54,21 @@ impl PyNamespace {
             Some(message) => Err(error::itzma_error(message)),
             None => Ok(self.inner.clone()),
         }
+    }
+
+    /// What `scan` needs, gathered while the GIL is held.
+    fn scan_of(
+        &self,
+        options: &str,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<(Arc<Namespace>, ScanOptions)> {
+        let ns = self.handle()?;
+        let mut o: ScanOptions = options::merge(options).map_err(error::input)?;
+        o.columns = self
+            .layout
+            .columns(columns.as_deref())
+            .map_err(error::invalid_query)?;
+        Ok((ns, o))
     }
 
     /// Run a maintenance-style call to completion; the report comes back as JSON.
@@ -315,6 +332,38 @@ impl PyNamespace {
 
 #[pymethods]
 impl PyNamespace {
+    #[pyo3(signature = (options, columns, parallel, read_ahead))]
+    fn scan(
+        &self,
+        py: Python<'_>,
+        options: &str,
+        columns: Option<Vec<String>>,
+        parallel: usize,
+        read_ahead: usize,
+    ) -> PyResult<PyScanReader> {
+        let (ns, o) = self.scan_of(options, columns)?;
+        runtime::block_on(
+            py,
+            scan_call(ns, self.layout.clone(), o, parallel, read_ahead),
+        )
+    }
+
+    #[pyo3(signature = (options, columns, parallel, read_ahead))]
+    fn scan_async<'py>(
+        &self,
+        py: Python<'py>,
+        options: &str,
+        columns: Option<Vec<String>>,
+        parallel: usize,
+        read_ahead: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (ns, o) = self.scan_of(options, columns)?;
+        runtime::spawn(
+            py,
+            scan_call(ns, self.layout.clone(), o, parallel, read_ahead),
+        )
+    }
+
     #[staticmethod]
     #[pyo3(signature = (store, id, dim, metric, attrs, *, indexed=Vec::new(), read_budget=None,
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
@@ -787,6 +836,20 @@ async fn query_sparse_call(
         .await
         .map_err(error::to_py)?;
     Ok(PyHits { hits, layout })
+}
+
+async fn scan_call(
+    ns: Arc<Namespace>,
+    layout: Arc<ArrowLayout>,
+    options: ScanOptions,
+    parallel: usize,
+    read_ahead: usize,
+) -> PyResult<PyScanReader> {
+    let schema = layout.schema(&options.columns, false);
+    let driver = ScanDriver::open(ns, layout, options, parallel, read_ahead)
+        .await
+        .map_err(crate::scan::Failure::into_py)?;
+    Ok(PyScanReader::new(driver, schema))
 }
 
 async fn filter_call(
