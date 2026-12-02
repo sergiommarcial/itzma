@@ -201,10 +201,23 @@ pub struct CacheOptions {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NvmeOptions {
-    /// Directory the cache's files live under (created if missing).
+    /// Directory the cache's files live under (created if missing). It
+    /// serves one store: entries are named by object path and range, so a
+    /// directory shared with another store, or kept across a restart under
+    /// another one, could serve that store's bytes. Set
+    /// [`owner`](Self::owner) and the directory records which store it
+    /// serves.
     pub dir: std::path::PathBuf,
     /// Maximum bytes held in this tier.
     pub max_bytes: u64,
+    /// A name for the store this tier caches, the same in every process that
+    /// opens that store (a URL with its endpoint, say). With one, the tier
+    /// writes it to `.itzma-cache-owner` in `dir` and keeps to it: a
+    /// directory with no owner yet has its entries cleared first, since
+    /// nothing says whose they are, and a directory another owner claimed is
+    /// refused ([`CacheStore::new`] fails). `None`, the default, checks
+    /// nothing.
+    pub owner: Option<String>,
 }
 
 impl NvmeOptions {
@@ -215,7 +228,14 @@ impl NvmeOptions {
         Self {
             dir: dir.into(),
             max_bytes,
+            owner: None,
         }
+    }
+
+    /// Sets [`owner`](Self::owner).
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
     }
 }
 
@@ -241,7 +261,8 @@ impl CacheStore {
     /// # Errors
     ///
     /// Whatever `NvmeCache::new` returns if `options.nvme` is set and its
-    /// directory cannot be used.
+    /// directory cannot be used, and an error if that directory is claimed
+    /// by another [`owner`](NvmeOptions::owner).
     ///
     /// # Examples
     ///
@@ -267,7 +288,12 @@ impl CacheStore {
     ) -> std::result::Result<Self, object_store::Error> {
         let nvme = options
             .nvme
-            .map(|n| NvmeCache::new(&n.dir, n.max_bytes))
+            .map(|n| {
+                if let Some(owner) = &n.owner {
+                    claim_dir(&n.dir, owner)?;
+                }
+                NvmeCache::new(&n.dir, n.max_bytes)
+            })
             .transpose()?;
         Ok(CacheStore {
             inner,
@@ -393,6 +419,113 @@ fn nvme_key(key: &CacheKey) -> Path {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
     Path::from(format!("{:016x}", hasher.finish()))
+}
+
+/// Delete every entry file in `dir`, and the staging files a put left. Only
+/// names [`nvme_key`] gives (16 hex digits), with or without
+/// `LocalFileSystem`'s `#<n>` staging suffix, are touched, so the directory
+/// may hold other files. Fails open: a file that cannot be listed or removed
+/// is left.
+fn clear_entries(dir: &std::path::Path) {
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in listing.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let stem = name.split_once('#').map_or(name, |(stem, _)| stem);
+        let is_entry = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_entry && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The file in an NVMe directory naming the store it serves.
+const OWNER_FILE: &str = ".itzma-cache-owner";
+
+fn nvme_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "NvmeCache",
+        source: source.into(),
+    }
+}
+
+/// Bind `dir` to the store named `owner` (see [`NvmeOptions::owner`]): the
+/// first owner of a directory clears the entries it finds and writes the
+/// marker whole, so two processes racing for a fresh directory agree on one;
+/// a directory another owner holds is refused.
+fn claim_dir(dir: &std::path::Path, owner: &str) -> std::result::Result<(), object_store::Error> {
+    use std::io::ErrorKind;
+    std::fs::create_dir_all(dir).map_err(nvme_error)?;
+    let marker = dir.join(OWNER_FILE);
+    for _ in 0..2 {
+        match std::fs::read_to_string(&marker) {
+            Ok(found) if found == owner => return Ok(()),
+            // Empty: a marker that was created and never written, so nobody's
+            // entries are here yet. `write_marker` never shows one.
+            Ok(found) if found.is_empty() => {
+                return write_marker(dir, &marker, owner, true);
+            }
+            Ok(found) => {
+                return Err(nvme_error(format!(
+                    "the NVMe cache directory {} serves another store ({found:?}); give \
+                     this store a directory of its own, or empty that one",
+                    dir.display()
+                )));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(nvme_error(e)),
+        }
+        clear_entries(dir);
+        match write_marker(dir, &marker, owner, false) {
+            Ok(()) => return Ok(()),
+            // Another process claimed it between the read and the create.
+            Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(nvme_error(
+        "the NVMe cache directory's owner changed while it was claimed",
+    ))
+}
+
+/// Put `owner` at `marker` whole or not at all: written to a file of its
+/// own first, then linked to the marker's name (`replace` false, failing
+/// with `AlreadyExists` when a marker is there) or renamed over it
+/// (`replace` true). Creating the marker and then writing it would let
+/// another process read it empty in between and take it for a claim that
+/// stopped, so two stores would both own one directory.
+fn write_marker(
+    dir: &std::path::Path,
+    marker: &std::path::Path,
+    owner: &str,
+    replace: bool,
+) -> std::result::Result<(), object_store::Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let staged = dir.join(format!(
+        "{OWNER_FILE}.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&staged, owner).map_err(nvme_error)?;
+    let placed = if replace {
+        std::fs::rename(&staged, marker)
+    } else {
+        std::fs::hard_link(&staged, marker)
+    };
+    let _ = std::fs::remove_file(&staged);
+    match placed {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(object_store::Error::AlreadyExists {
+                path: marker.display().to_string(),
+                source: e.into(),
+            })
+        }
+        Err(e) => Err(nvme_error(e)),
+    }
 }
 
 #[derive(Clone)]
@@ -534,6 +667,85 @@ impl NvmeCache {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// Claims racing for one fresh directory: exactly one owner wins each
+    /// round. A claim never shows another process an empty marker, which it
+    /// would take for a claim that stopped.
+    #[test]
+    fn racing_claims_on_a_fresh_directory_have_one_winner() {
+        for round in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let winners: usize = (0..8)
+                .map(|i| {
+                    let (dir, barrier) = (dir.path().to_owned(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        claim_dir(&dir, &format!("s3://owner-{i}")).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| usize::from(t.join().unwrap()))
+                .sum();
+            assert_eq!(winners, 1, "round {round}");
+        }
+    }
+
+    /// A directory names the store it serves, so a tier never hands one
+    /// store's bytes to another across processes or restarts: entries of
+    /// unknown origin go, and another owner is refused.
+    #[test]
+    fn a_directory_serves_the_store_that_claimed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("0123456789abcdef");
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&entry, b"of unknown origin").unwrap();
+        std::fs::write(&notes, b"not an entry").unwrap();
+        claim_dir(dir.path(), "s3://a").unwrap();
+        assert!(
+            !entry.exists(),
+            "an unclaimed directory's entries are cleared"
+        );
+        assert!(notes.exists());
+
+        std::fs::write(&entry, b"store a's").unwrap();
+        claim_dir(dir.path(), "s3://a").unwrap();
+        assert!(entry.exists(), "the same store keeps its entries");
+
+        let refused = claim_dir(dir.path(), "s3://b").unwrap_err();
+        assert!(refused.to_string().contains("another store"), "{refused}");
+        assert!(entry.exists(), "a refusal changes nothing");
+
+        std::fs::write(dir.path().join(OWNER_FILE), b"").unwrap();
+        claim_dir(dir.path(), "s3://c").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(OWNER_FILE)).unwrap(),
+            "s3://c"
+        );
+    }
+
+    /// Through `CacheStore::new`, on a real directory: the second store is
+    /// refused and the first's cached entry survives a restart.
+    #[tokio::test]
+    async fn a_cache_store_keeps_to_the_owner_of_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = |owner: &str| CacheOptions {
+            nvme: Some(NvmeOptions::new(dir.path(), 1 << 20).owner(owner)),
+            ..CacheOptions::default()
+        };
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        inner
+            .put(&Path::from("obj"), PutPayload::from(&b"hello"[..]))
+            .await
+            .unwrap();
+        let first = CacheStore::new(inner.clone(), options("s3://a")).unwrap();
+        first.get(&Path::from("obj")).await.unwrap();
+        assert!(dir.path().join(OWNER_FILE).is_file());
+
+        assert!(CacheStore::new(inner.clone(), options("s3://b")).is_err());
+        CacheStore::new(inner, options("s3://a")).unwrap();
+    }
 
     #[test]
     fn nvme_options_new_sets_both_fields() {
@@ -984,6 +1196,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )
@@ -1001,6 +1214,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )
@@ -1038,6 +1252,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )
@@ -1052,6 +1267,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )
@@ -1110,6 +1326,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )
@@ -1133,6 +1350,7 @@ mod tests {
                 nvme: Some(NvmeOptions {
                     dir: dir.path().to_path_buf(),
                     max_bytes: 1024,
+                    owner: None,
                 }),
             },
         )

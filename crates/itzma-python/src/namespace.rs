@@ -170,6 +170,8 @@ struct Opening {
     /// The store query reads go through: the query gate when the `Store` has
     /// one, else `store`.
     query_store: Arc<dyn ObjectStore>,
+    /// What the NVMe cache directory records as the store it serves.
+    cache_owner: String,
     id: String,
     schema: Option<Schema>,
     read_budget: Option<u64>,
@@ -198,7 +200,10 @@ impl Opening {
             None => ns,
         };
         let ns = match self.cache {
-            Some(options) => {
+            Some(mut options) => {
+                if let Some(nvme) = options.nvme.take() {
+                    options.nvme = Some(nvme.owner(self.cache_owner));
+                }
                 let cached = CacheStore::new(self.query_store, options)
                     .map_err(|e| error::to_py(itzma_core::ItzmaError::Storage(e)))?;
                 ns.with_cache(Arc::new(cached))
@@ -258,6 +263,7 @@ fn opening(
     Ok(Opening {
         store: store.handle()?,
         query_store: store.query_handle()?,
+        cache_owner: store.cache_owner.clone(),
         id,
         schema,
         read_budget: settings.read_budget,
