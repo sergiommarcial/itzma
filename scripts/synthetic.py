@@ -404,6 +404,47 @@ def build_sparse_vectors(directory: Path, size: str, rng: random.Random) -> Buil
     return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
 
 
+ANN_DIM = 128
+ANN_ROWS = {"small": 2_000, "full": 20_000}
+ANN_QUERIES = {"small": 20, "full": 50}
+ANN_CLUSTERS = 20
+ANN_NEIGHBOURS = 10
+
+
+def build_ann_clusters(directory: Path, size: str, rng: random.Random) -> Built:
+    """Gaussian clusters in 128 dimensions with each query's true nearest neighbours.
+
+    The truth is a brute-force L2 ranking in `float`, ties by id, so recall is
+    measured against something no index touched.
+    """
+    centres = [[rng.gauss(0.0, 3.0) for _ in range(ANN_DIM)] for _ in range(ANN_CLUSTERS)]
+
+    def point(centre: list[float]) -> list[float]:
+        return [round(c + rng.gauss(0.0, 1.0), 4) for c in centre]
+
+    rows = [
+        {"id": f"vec-{number:07d}", "vector": point(centres[number % ANN_CLUSTERS])}
+        for number in range(ANN_ROWS[size])
+    ]
+    queries = []
+    for number in range(ANN_QUERIES[size]):
+        vector = point(rng.choice(centres))
+        ranked = sorted(
+            (sum((a - b) ** 2 for a, b in zip(vector, row["vector"], strict=True)), row["id"])
+            for row in rows
+        )
+        queries.append(
+            {
+                "id": f"q-{number}",
+                "vector": vector,
+                "neighbours": [doc_id for _, doc_id in ranked[:ANN_NEIGHBOURS]],
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -496,6 +537,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows with a sparse vector whose terms follow a Zipf law, so a few terms overlap almost everywhere, and sparse queries",
         build=build_sparse_vectors,
         shown_by="py-itzma/demos/sparse_vectors.py",
+    ),
+    Dataset(
+        name="ann-clusters",
+        since="0.1.0",
+        summary="Gaussian clusters in 128 dimensions with each query's true nearest neighbours, to measure the recall of SQ8 and HNSW",
+        build=build_ann_clusters,
+        shown_by="py-itzma/demos/ann_recall.py",
     ),
     Dataset(
         name="flat-search",
