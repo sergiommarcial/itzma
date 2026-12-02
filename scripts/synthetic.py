@@ -445,6 +445,33 @@ def build_ann_clusters(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
 
 
+ZIPF_DIM = 32
+ZIPF_ROWS = {"small": 3_000, "full": 100_000}
+ZIPF_POOL = {"small": 40, "full": 500}
+ZIPF_LOG = {"small": 200, "full": 20_000}
+
+
+def build_zipf_queries(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows, a pool of distinct query vectors and a log that asks for them with Zipf weights.
+
+    A few queries repeat all the time and most come rarely, so what one query
+    reads is read again soon: the case a cache is for. `log.json` is a list of
+    indexes into `pool.jsonl`.
+    """
+
+    def vector() -> list[float]:
+        return [round(rng.gauss(0.0, 1.0), 4) for _ in range(ZIPF_DIM)]
+
+    rows = [{"id": f"vec-{number:07d}", "vector": vector()} for number in range(ZIPF_ROWS[size])]
+    pool = [{"id": f"q-{number}", "vector": vector()} for number in range(ZIPF_POOL[size])]
+    weights = [1.0 / (rank + 1) for rank in range(len(pool))]
+    log = rng.choices(range(len(pool)), weights=weights, k=ZIPF_LOG[size])
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "pool.jsonl", pool)
+    (directory / "log.json").write_text(json.dumps(log) + "\n")
+    return Built(files=("rows.jsonl", "pool.jsonl", "log.json"), rows=len(rows))
+
+
 FLAT_DIM = 4
 FLAT_ROWS = {"small": 60, "full": 5_000}
 FLAT_QUERIES = {"small": 5, "full": 50}
@@ -544,6 +571,13 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Gaussian clusters in 128 dimensions with each query's true nearest neighbours, to measure the recall of SQ8 and HNSW",
         build=build_ann_clusters,
         shown_by="py-itzma/demos/ann_recall.py",
+    ),
+    Dataset(
+        name="zipf-queries",
+        since="0.1.0",
+        summary="Rows and a Zipf query log, where a few queries repeat all the time, for the fetch planner, the RAM cache, the decoded cache and the compute pool",
+        build=build_zipf_queries,
+        shown_by="crates/itzma-core/examples/caches.rs",
     ),
     Dataset(
         name="flat-search",
