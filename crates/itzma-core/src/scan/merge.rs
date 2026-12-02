@@ -22,12 +22,15 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use serde_json::Value;
 
+use crate::attr_index;
+use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::columnar::Bitmap;
 use crate::decoded::DecodedRef;
 use crate::error::Result;
 use crate::fetch::FetchPolicy;
 use crate::layer::{Layer, NewestWins};
+use crate::manifest::AttrIndexEntry;
 use crate::predicate::{Passes, Predicate, Tri};
 use crate::segment::{BLOCK_ROWS, RangedSegment};
 
@@ -70,6 +73,21 @@ pub(crate) struct Open<'a> {
     /// segment's blocks are judged by their zone maps before any attribute is
     /// read.
     pub(crate) predicate: Option<&'a Predicate>,
+    /// The manifest's attribute indexes, by segment id.
+    pub(crate) attr_indexes: &'a std::collections::BTreeMap<String, AttrIndexEntry>,
+    /// The namespace's attribute schema, to know which fields are indexed.
+    pub(crate) attrs: &'a AttrSchema,
+}
+
+impl Open<'_> {
+    /// The predicate, if an attribute index could narrow it: checked from
+    /// field names alone, so a predicate touching no indexed field never pays
+    /// for an index fetch.
+    fn resolvable_predicate(&self) -> Option<&Predicate> {
+        let predicate = self.predicate?;
+        let indexed: BTreeSet<&str> = self.attrs.indexed_field_names().collect();
+        attr_index::could_resolve(predicate, &indexed).then_some(predicate)
+    }
 }
 
 /// A source of entries in strictly ascending id order.
@@ -105,6 +123,11 @@ pub(crate) struct SegmentSource<'a> {
     /// What the segment's zone maps say of the predicate for each block, on a
     /// version 3 segment. A `Never` block is read for its ids only.
     verdicts: Option<Vec<Tri>>,
+    /// The rows an attribute index says may match, ascending. Every row still
+    /// takes its place in the merge, so a newer copy of an id shadows an older
+    /// source's stale match, but only these rows' attributes are read; the
+    /// others are `NonMatchingDoc`.
+    candidates: Option<Vec<u32>>,
     /// The predicate and the positions of the columns it reads, on a version 3
     /// segment: a `Maybe` block is evaluated on those columns alone and only
     /// the rows that match have their attributes read.
@@ -161,12 +184,12 @@ impl Source<'_> {
             let block = s.docs.next_block;
             s.docs.next_block += 1;
             let verdict = s.verdicts.as_ref().and_then(|v| v.get(block)).copied();
-            let entries = match (verdict, &s.evaluate) {
-                (Some(Tri::Never), _) => non_matching_block(&s.segment, block).await?,
-                (Some(Tri::Maybe), Some(evaluate)) => {
-                    evaluated_block(&s.segment, evaluate, block).await?
+            let entries = match (&s.candidates, verdict, &s.evaluate) {
+                (_, Some(Tri::Never), _) => non_matching_block(&s.segment, block).await?,
+                (candidates, Some(Tri::Maybe), Some(evaluate)) => {
+                    evaluated_block(&s.segment, evaluate, candidates.as_deref(), block).await?
                 }
-                _ => s
+                (None, ..) => s
                     .segment
                     .doc_block(block)
                     .await?
@@ -176,6 +199,7 @@ impl Source<'_> {
                         body: Body::Doc(attrs),
                     })
                     .collect(),
+                (Some(candidates), ..) => pruned_block(&s.segment, candidates, block).await?,
             };
             push_sorted(
                 &s.segment,
@@ -390,6 +414,7 @@ async fn non_matching_block(segment: &RangedSegment<'_>, block: usize) -> Result
 async fn evaluated_block(
     segment: &RangedSegment<'_>,
     evaluate: &Evaluate<'_>,
+    candidates: Option<&[u32]>,
     block: usize,
 ) -> Result<Vec<Entry>> {
     let (ids, columns) = futures::try_join!(
@@ -399,11 +424,22 @@ async fn evaluated_block(
     if ids.len() != columns.rows() {
         return Err(segment.corrupt("an id block and its attribute block differ in length"));
     }
-    let hits =
-        evaluate
-            .predicate
-            .on_columns_planned(&columns, &Bitmap::full(ids.len()), &evaluate.passes);
     let first = first_row(block);
+    let within = match candidates {
+        None => Bitmap::full(ids.len()),
+        Some(candidates) => {
+            let mut within = Bitmap::new(ids.len());
+            let end = first.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+            candidates[candidates.partition_point(|&r| r < first)..]
+                .iter()
+                .take_while(|&&r| r < end)
+                .for_each(|&r| within.set((r - first) as usize));
+            within
+        }
+    };
+    let hits = evaluate
+        .predicate
+        .on_columns_planned(&columns, &within, &evaluate.passes);
     let wanted: Vec<u32> = (0..ids.len())
         .filter(|&i| hits.get(i))
         .map(|i| first + i as u32)
@@ -413,6 +449,43 @@ async fn evaluated_block(
     } else {
         segment.attrs_of(&wanted).await?
     };
+    let mut matched = wanted.iter().copied().zip(attrs).peekable();
+    Ok(ids
+        .into_iter()
+        .zip(first..)
+        .map(|(id, row)| {
+            let body = match matched.next_if(|(r, _)| *r == row) {
+                Some((_, attrs)) => Body::Doc(attrs),
+                None => Body::NonMatchingDoc,
+            };
+            Entry { id, body }
+        })
+        .collect())
+}
+
+/// Document block `block` of a pruned segment: every row's id, so each row
+/// keeps its place in the merge, and the attributes of the rows in
+/// `candidates` (ascending) only; the other rows are `NonMatchingDoc`, which an
+/// index's superset guarantee rules out. A block holding no candidate costs its
+/// id block alone.
+async fn pruned_block(
+    segment: &RangedSegment<'_>,
+    candidates: &[u32],
+    block: usize,
+) -> Result<Vec<Entry>> {
+    let first = first_row(block);
+    let end = u32::try_from(segment.doc_count())
+        .unwrap_or(u32::MAX)
+        .min(first.saturating_add(u32::try_from(BLOCK_ROWS).unwrap_or(u32::MAX)));
+    let wanted = &candidates
+        [candidates.partition_point(|&r| r < first)..candidates.partition_point(|&r| r < end)];
+    let (ids, attrs) = futures::try_join!(segment.id_block(block), async {
+        if wanted.is_empty() {
+            Ok(Vec::new())
+        } else {
+            segment.attrs_of(wanted).await
+        }
+    })?;
     let mut matched = wanted.iter().copied().zip(attrs).peekable();
     Ok(ids
         .into_iter()
@@ -444,7 +517,21 @@ async fn open_sources<'a>(open: &Open<'a>, ids: &'a [String]) -> Result<Vec<Sour
             .map_or_else(|| Mutex::new(Passes::new(0)), Predicate::passes),
     );
     let mut sources = Vec::with_capacity(opened.len());
-    for segment in opened {
+    for (at, segment) in opened.into_iter().enumerate() {
+        let pruned = match (open.resolvable_predicate(), open.attr_indexes.get(&ids[at])) {
+            (Some(predicate), Some(entry)) => {
+                let path = attr_index::attr_index_path(open.namespace, &ids[at], entry.generation);
+                let index =
+                    attr_index::open(open.store, open.budget, &path, segment.doc_count()).await?;
+                attr_index::index_candidates(predicate, &index)
+            }
+            _ => None,
+        };
+        let candidates = pruned.map(|mut rows| {
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        });
         let verdicts = match open.predicate {
             Some(predicate) => segment.block_verdicts(predicate).await?,
             None => None,
@@ -461,7 +548,9 @@ async fn open_sources<'a>(open: &Open<'a>, ids: &'a [String]) -> Result<Vec<Sour
                     passes: Arc::clone(&passes),
                 })
             });
-        sources.push(segment_source(segment, open.after, verdicts, evaluate));
+        sources.push(segment_source(
+            segment, open.after, candidates, verdicts, evaluate,
+        ));
     }
     Ok(sources)
 }
@@ -484,6 +573,7 @@ async fn open_one<'a>(open: &Open<'a>, id: &str) -> Result<RangedSegment<'a>> {
 fn segment_source<'a>(
     segment: RangedSegment<'a>,
     after: Option<&str>,
+    candidates: Option<Vec<u32>>,
     verdicts: Option<Vec<Tri>>,
     evaluate: Option<Evaluate<'a>>,
 ) -> Source<'a> {
@@ -511,6 +601,7 @@ fn segment_source<'a>(
         docs,
         tombstones,
         after: after.map(str::to_owned),
+        candidates,
         verdicts,
         evaluate,
     }))
@@ -675,6 +766,8 @@ mod tests {
     async fn winners(store: &InMemory, after: Option<&str>) -> Vec<(String, Option<Value>)> {
         let budget = ReadBudget::unlimited();
         let policy = FetchPolicy::local();
+        let indexes = std::collections::BTreeMap::new();
+        let schema = AttrSchema::new();
         let open = Open {
             store,
             namespace: "ns",
@@ -684,6 +777,8 @@ mod tests {
             decoded: None,
             after,
             predicate: None,
+            attr_indexes: &indexes,
+            attrs: &schema,
         };
         let ids = vec!["seg".to_string()];
         let mut merge = Merge::open(&open, &ids, async { Ok(Arc::new(Layer::new())) })

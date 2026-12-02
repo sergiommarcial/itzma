@@ -36,6 +36,8 @@ class GcReport:
     indexes_too_young: int
     sparse_indexes_deleted: int
     sparse_indexes_too_young: int
+    attr_indexes_deleted: int
+    attr_indexes_too_young: int
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,14 @@ class IndexReport:
 class IndexSparseReport:
     indexed: int
     skipped_no_sparse: int
+    already_indexed: int
+    superseded: int
+
+
+@dataclass(frozen=True)
+class IndexAttrsReport:
+    indexed: int
+    skipped_no_indexed_fields: int
     already_indexed: int
     superseded: int
 

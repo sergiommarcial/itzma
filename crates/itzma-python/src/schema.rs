@@ -6,12 +6,17 @@ use itzma_core::{AttrSchema, AttrType, Metric, Schema};
 use serde_json::Value;
 
 /// A typed schema. `attrs` maps field names to the type names `schema.json`
-/// uses (`bool`, `number`, `string`, `set<string>`, `set<number>`).
+/// uses (`bool`, `number`, `string`, `set<string>`, `set<number>`), and
+/// `indexed` names the fields that get an attribute index, each one in `attrs`.
 pub(crate) fn from_args(
     dim: usize,
     metric: &str,
     attrs: &BTreeMap<String, String>,
+    indexed: &[String],
 ) -> Result<Schema, String> {
+    if let Some(name) = indexed.iter().find(|name| !attrs.contains_key(*name)) {
+        return Err(format!("indexed field {name:?} is not in attrs"));
+    }
     let metric: Metric = serde_json::from_value(Value::String(metric.into()))
         .map_err(|_| format!("unknown metric {metric:?}: expected cosine, l2 or dot"))?;
     let mut fields = AttrSchema::new();
@@ -22,7 +27,11 @@ pub(crate) fn from_args(
                  set<string> or set<number>"
             )
         })?;
-        fields = fields.field(name.clone(), ty);
+        fields = if indexed.contains(name) {
+            fields.indexed_field(name.clone(), ty)
+        } else {
+            fields.field(name.clone(), ty)
+        };
     }
     Ok(Schema::new(dim, metric).with_attrs(fields))
 }
@@ -47,7 +56,7 @@ mod tests {
             ("tag".to_string(), "string".to_string()),
             ("labels".to_string(), "set<string>".to_string()),
         ]);
-        let schema = from_args(4, "cosine", &attrs).expect("schema");
+        let schema = from_args(4, "cosine", &attrs, &[]).expect("schema");
         assert_eq!(schema.dim, 4);
         assert_eq!(schema.metric, Metric::Cosine);
         assert_eq!(schema.attrs.get("tag"), Some(AttrType::Text));
@@ -56,7 +65,7 @@ mod tests {
 
     #[test]
     fn no_attrs_is_typed_and_empty() {
-        let schema = from_args(2, "l2", &BTreeMap::new()).expect("schema");
+        let schema = from_args(2, "l2", &BTreeMap::new(), &[]).expect("schema");
         let json: serde_json::Value = serde_json::from_str(&to_json(&schema)).expect("json");
         assert_eq!(json["attrs"], serde_json::json!({}));
     }
@@ -64,11 +73,35 @@ mod tests {
     #[test]
     fn refuses_unknown_names() {
         assert!(
-            from_args(2, "euclid", &BTreeMap::new())
+            from_args(2, "euclid", &BTreeMap::new(), &[])
                 .unwrap_err()
                 .contains("euclid")
         );
         let attrs = BTreeMap::from([("x".to_string(), "int".to_string())]);
-        assert!(from_args(2, "l2", &attrs).unwrap_err().contains("\"x\""));
+        assert!(
+            from_args(2, "l2", &attrs, &[])
+                .unwrap_err()
+                .contains("\"x\"")
+        );
+    }
+
+    #[test]
+    fn indexed_fields_are_written_in_the_object_form() {
+        let attrs = BTreeMap::from([
+            ("sku".to_string(), "string".to_string()),
+            ("note".to_string(), "string".to_string()),
+        ]);
+        let schema = from_args(2, "l2", &attrs, &["sku".to_string()]).expect("schema");
+        let json: serde_json::Value = serde_json::from_str(&to_json(&schema)).expect("json");
+        assert_eq!(
+            json["attrs"],
+            serde_json::json!({"sku": {"type": "string", "indexed": true}, "note": "string"})
+        );
+    }
+
+    #[test]
+    fn an_indexed_field_must_be_declared() {
+        let err = from_args(2, "l2", &BTreeMap::new(), &["nope".to_string()]).unwrap_err();
+        assert!(err.contains("\"nope\""), "{err}");
     }
 }

@@ -51,7 +51,8 @@ pub const MAX_UPDATE_ATTEMPTS: u32 = 32;
 ///   "wal_format": 5,
 ///   "segment_format": 2,
 ///   "indexes": {},
-///   "sparse_indexes": {}
+///   "sparse_indexes": {},
+///   "attr_indexes": {}
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +103,11 @@ pub struct Manifest {
     /// `Namespace::query_sparse`. A manifest without the field has none.
     #[serde(default)]
     pub sparse_indexes: BTreeMap<String, SparseIndexEntry>,
+    /// The attribute index built for each live segment that has one, by
+    /// segment id. A segment not listed here has no attribute index and is
+    /// scanned without pruning. A manifest without the field has none.
+    #[serde(default)]
+    pub attr_indexes: BTreeMap<String, AttrIndexEntry>,
 }
 
 /// Which index object belongs to a segment: the object is
@@ -136,6 +142,21 @@ pub struct SparseIndexEntry {
     pub generation: u32,
 }
 
+/// Which attribute index object belongs to a segment: the object is
+/// `segments/<id>/attr-idx-<generation>.bin`. Like [`SparseIndexEntry`] there
+/// is no `kind`: which fields are indexed comes from the namespace's
+/// `AttrSchema`, not from a per-build choice.
+///
+/// JSON form: `{"gen": 1}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttrIndexEntry {
+    /// Starts at 1 and goes up by one each time the segment's attribute
+    /// index is rebuilt, so a rebuild never overwrites the object a reader
+    /// may be using.
+    #[serde(rename = "gen")]
+    pub generation: u32,
+}
+
 impl Manifest {
     /// A fresh manifest for a new namespace: current format version, no
     /// segments, nothing folded, the newest WAL format this build writes and
@@ -150,6 +171,7 @@ impl Manifest {
             segment_format: segment::DEFAULT_FORMAT,
             indexes: BTreeMap::new(),
             sparse_indexes: BTreeMap::new(),
+            attr_indexes: BTreeMap::new(),
         }
     }
 }
@@ -400,5 +422,41 @@ where
     match outcome {
         Some(manifest) => Ok(manifest),
         None => unreachable!("the closure above always accepts"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_manifest_has_an_empty_attr_indexes_map() {
+        let m = Manifest::new(Schema::new(3, crate::document::Metric::L2));
+        assert!(m.attr_indexes.is_empty());
+    }
+
+    #[test]
+    fn attr_indexes_defaults_when_the_field_is_missing_from_json() {
+        let json = r#"{
+            "format_version": 1,
+            "schema": {"dim": 3, "metric": "l2"},
+            "live_segments": [],
+            "wal_folded_through": 0,
+            "wal_format": 5,
+            "segment_format": 2
+        }"#;
+        let m: Manifest = serde_json::from_str(json).unwrap();
+        assert!(m.attr_indexes.is_empty());
+    }
+
+    #[test]
+    fn attr_indexes_round_trips_with_its_gen_rename() {
+        let mut m = Manifest::new(Schema::new(3, crate::document::Metric::L2));
+        m.attr_indexes
+            .insert("0001-0002".to_string(), AttrIndexEntry { generation: 1 });
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""attr_indexes":{"0001-0002":{"gen":1}}"#));
+        let back: Manifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
     }
 }

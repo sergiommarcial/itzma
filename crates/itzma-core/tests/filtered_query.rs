@@ -662,7 +662,7 @@ async fn a_selective_filter_on_a_partially_probed_clustered_index_still_finds_ev
 fn indexed_typed() -> Schema {
     Schema::new(DIM, Metric::L2).with_attrs(
         AttrSchema::new()
-            .field("price", AttrType::Number)
+            .indexed_field("price", AttrType::Number)
             .field("active", AttrType::Bool)
             .field("filler", AttrType::Text),
     )
@@ -922,4 +922,97 @@ async fn exact_with_a_filter_reads_no_index_object() {
             "{paths:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_filtered_query_through_an_attribute_index_matches_the_naive_answer() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", indexed_typed())
+        .await
+        .unwrap();
+    let mut rng = Lcg(9);
+    let docs: Vec<Document> = (0..300)
+        .map(|i| item(&format!("d{i:04}"), f64::from(i % 10), &mut rng))
+        .collect();
+    ns.upsert(docs.clone()).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.index(&IndexOptions::default().min_rows(0))
+        .await
+        .unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+
+    let predicate = Predicate::number("price", Compare::Eq, 7.0);
+    let matching: Vec<Document> = docs
+        .iter()
+        .filter(|d| d.attrs.as_ref().is_some_and(|a| a["price"] == 7.0))
+        .cloned()
+        .collect();
+    let options = QueryOptions::default().filter(Some(predicate));
+    for seed in [1, 2, 3] {
+        let query = Lcg(seed).vector(DIM);
+        let got = ids(&ns.query_with(&query, 5, &options).await.unwrap());
+        let want = naive_top_k(Metric::L2, &query, &matching, 5);
+        assert_eq!(got, want, "seed {seed}");
+    }
+}
+
+/// The same 2000-document, heavy-attrs namespace over a fresh
+/// `CountingStore`, so a test can measure exactly one call's bytes.
+async fn heavy_attr_indexed_namespace(store: Arc<CountingStore>) -> Namespace {
+    let ns = Namespace::create(
+        store.clone() as Arc<dyn ObjectStore>,
+        "docs",
+        indexed_typed(),
+    )
+    .await
+    .unwrap()
+    .with_fetch_policy(itzma_core::FetchPolicy::local());
+    // Version 2: on version 3 the zone maps do part of the index's work.
+    common::set_segment_format(&*store, 2).await;
+    let mut rng = Lcg(9);
+    let docs: Vec<Document> = (0..2000u32)
+        .map(|i| padded_item(&format!("d{i:04}"), f64::from(i % 10), &mut rng))
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.index(&IndexOptions::default().min_rows(0))
+        .await
+        .unwrap();
+    ns
+}
+
+#[tokio::test]
+async fn a_filtered_query_through_an_attribute_index_reads_fewer_bytes_than_without_it() {
+    let predicate = Predicate::number("price", Compare::Eq, 7.0);
+    let options = QueryOptions::default().filter(Some(predicate));
+    let query = Lcg(1).vector(DIM);
+
+    let without_index = Arc::new(CountingStore::default());
+    let ns = heavy_attr_indexed_namespace(without_index.clone()).await;
+    without_index.reset();
+    let hits = ns.query_with(&query, 5, &options).await.unwrap();
+    assert_eq!(hits.len(), 5);
+    let bytes_without = without_index.bytes();
+
+    let with_index = Arc::new(CountingStore::default());
+    let ns = heavy_attr_indexed_namespace(with_index.clone()).await;
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+    with_index.reset();
+    let hits = ns.query_with(&query, 5, &options).await.unwrap();
+    assert_eq!(hits.len(), 5);
+    for hit in &hits {
+        assert_eq!(hit.attrs.as_ref().unwrap()["price"], 7.0);
+    }
+    let bytes_with = with_index.bytes();
+
+    // Only the attribute fetch shrinks, from every candidate row to the tenth
+    // that match, so the saving is real but modest.
+    assert!(
+        bytes_with < bytes_without * 9 / 10,
+        "with an attribute index: {bytes_with} bytes; without: {bytes_without} bytes"
+    );
 }

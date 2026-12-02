@@ -53,6 +53,7 @@
 //! | [`gc`] | [`GcOptions`], [`GcReport`] and the run behind [`Namespace::gc`] |
 //! | [`indexer`] | [`IndexOptions`], [`IndexReport`] and the run behind [`Namespace::index`] |
 //! | [`sparse`] | [`SparseVector`] storage beside a segment: `sparse.bin` |
+//! | [`attr_indexer`] | [`IndexAttrsOptions`], [`IndexAttrsReport`] and the run behind [`Namespace::index_attrs`] |
 //! | [`sparse_indexer`] | [`IndexSparseOptions`], [`IndexSparseReport`] and the run behind [`Namespace::index_sparse`] |
 //! | [`maintain`] | [`MaintenanceOptions`] and the run behind [`Namespace::maintain`] |
 //! | [`columns`] | [`DocColumns`]: a batch of upserts held as columns, for Arrow input |
@@ -129,6 +130,8 @@ pub struct ReadmeDoctest;
 #[doc = include_str!("../../../README.md")]
 pub struct RootReadmeDoctest;
 
+mod attr_index;
+pub mod attr_indexer;
 pub mod attrs;
 mod bloom;
 mod bound;
@@ -171,6 +174,7 @@ mod view;
 pub mod wal;
 mod wal_codec;
 
+pub use attr_indexer::{IndexAttrsOptions, IndexAttrsReport};
 pub use attrs::{AttrSchema, AttrType};
 pub use budget::DEFAULT_READ_BUDGET;
 pub use cache::{CacheOptions, CacheStore, DEFAULT_RAM_MAX_BYTES, NvmeOptions};
@@ -187,7 +191,7 @@ pub use gc::{GcOptions, GcReport};
 pub use indexer::{IndexKind, IndexOptions, IndexReport};
 pub use lease::{DEFAULT_LEASE_RENEW, DEFAULT_LEASE_TTL, LeaseOptions, MaintenanceLease, Role};
 pub use maintain::{CompactTrigger, MaintenanceOptions, MaintenanceReport};
-pub use manifest::{IndexEntry, Manifest, SparseIndexEntry};
+pub use manifest::{AttrIndexEntry, IndexEntry, Manifest, SparseIndexEntry};
 pub use namespace::Namespace;
 pub use predicate::{AttrValue, Compare, Predicate, TextCompare};
 pub use query::{DEFAULT_RERANK, QueryOptions};

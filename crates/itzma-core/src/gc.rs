@@ -18,8 +18,9 @@
 //! goes only once it and the index that replaced it are at least `min_age` old.
 //! The whole directory of a dead segment goes with the segment. The sparse index
 //! objects (`sparse-idx-<generation>.bin`) follow the same rule against
-//! the manifest's `sparse_indexes`. `sparse.bin` needs none of it: it has one
-//! generation and lives and dies with its segment.
+//! the manifest's `sparse_indexes`, and the attribute index objects
+//! (`attr-idx-<generation>.bin`) against `attr_indexes`. `sparse.bin` needs none
+//! of it: it has one generation and lives and dies with its segment.
 //!
 //! With [`GcOptions::fence_wal`] it also lists `wal/` and replaces WAL objects
 //! that a segment has absorbed with an 8-byte fence at the same key, so that
@@ -41,6 +42,7 @@ use futures::stream::{self, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
+use crate::attr_index;
 use crate::error::{ItzmaError, Result};
 use crate::index;
 use crate::manifest::Manifest;
@@ -145,6 +147,14 @@ pub struct GcReport {
     /// Sparse index objects left for a later run because they, or the index that
     /// replaced them, are younger than `min_age`.
     pub sparse_indexes_too_young: usize,
+    /// Attribute index objects removed from segments that are still live: an
+    /// older generation a rebuild replaced, or an orphan of a build that never
+    /// published. One inside a dead segment's directory goes with the
+    /// segment and is counted there. Their size is part of `bytes_freed`.
+    pub attr_indexes_deleted: usize,
+    /// Attribute index objects left for a later run because they, or the index
+    /// that replaced them, are younger than `min_age`.
+    pub attr_indexes_too_young: usize,
 }
 
 /// One `segments/<id>/` directory, as the listing shows it.
@@ -159,6 +169,8 @@ pub(crate) struct Found {
     pub(crate) indexes: Vec<FoundIndex>,
     /// The sparse index objects among them (`sparse-idx-<generation>.bin`).
     pub(crate) sparse_indexes: Vec<FoundIndex>,
+    /// The attribute index objects among them (`attr-idx-<generation>.bin`).
+    pub(crate) attr_indexes: Vec<FoundIndex>,
 }
 
 /// One index object in a segment directory.
@@ -250,6 +262,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
             objects: Vec::new(),
             indexes: Vec::new(),
             sparse_indexes: Vec::new(),
+            attr_indexes: Vec::new(),
         });
         let modified_ms = meta.last_modified.timestamp_millis();
         entry.modified_ms = entry.modified_ms.max(modified_ms);
@@ -267,6 +280,14 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
             .and_then(sparse_index::generation_of)
         {
             entry.sparse_indexes.push(FoundIndex {
+                generation,
+                path: meta.location.clone(),
+                size: meta.size,
+                modified_ms,
+            });
+        }
+        if let Some(generation) = meta.location.filename().and_then(attr_index::generation_of) {
+            entry.attr_indexes.push(FoundIndex {
                 generation,
                 path: meta.location.clone(),
                 size: meta.size,
@@ -359,6 +380,18 @@ fn plan_sparse_indexes(
                 .map(|entry| entry.generation)
         },
         |dir| &dir.sparse_indexes,
+    )
+}
+
+/// [`plan_indexes`] for the attribute index objects, against the manifest's
+/// `attr_indexes`.
+fn plan_attr_indexes(manifest: &Manifest, found: &BTreeMap<String, Found>, age: Age) -> IndexPlan {
+    plan_generations(
+        manifest,
+        found,
+        age,
+        |id| manifest.attr_indexes.get(id).map(|entry| entry.generation),
+        |dir| &dir.attr_indexes,
     )
 }
 
@@ -470,6 +503,7 @@ pub(crate) async fn run(
     let age = Age::new(now_millis(), options.min_age);
     let indexes = plan_indexes(manifest, &found, age);
     let sparse_indexes = plan_sparse_indexes(manifest, &found, age);
+    let attr_indexes = plan_attr_indexes(manifest, &found, age);
     let Plan { delete, too_young } = plan(manifest, found, &covering, age);
     let hint = if options.fence_wal {
         read_hint(store, namespace).await?
@@ -494,6 +528,7 @@ pub(crate) async fn run(
             .map(|(_, size)| size)
             .chain(indexes.delete.iter().map(|(_, size)| size))
             .chain(sparse_indexes.delete.iter().map(|(_, size)| size))
+            .chain(attr_indexes.delete.iter().map(|(_, size)| size))
             .sum(),
         segments_too_young: too_young,
         wal_objects_fenced: wal_plan.fence.len(),
@@ -507,6 +542,8 @@ pub(crate) async fn run(
         indexes_too_young: indexes.too_young,
         sparse_indexes_deleted: sparse_indexes.delete.len(),
         sparse_indexes_too_young: sparse_indexes.too_young,
+        attr_indexes_deleted: attr_indexes.delete.len(),
+        attr_indexes_too_young: attr_indexes.too_young,
     };
     if !options.dry_run {
         let paths: Vec<Path> = delete
@@ -514,6 +551,7 @@ pub(crate) async fn run(
             .flat_map(|found| found.objects)
             .chain(indexes.delete)
             .chain(sparse_indexes.delete)
+            .chain(attr_indexes.delete)
             .map(|(path, _)| path)
             .collect();
         delete_all(store, paths).await?;
@@ -710,6 +748,7 @@ mod tests {
                 objects: vec![(path, 100)],
                 indexes: Vec::new(),
                 sparse_indexes: Vec::new(),
+                attr_indexes: Vec::new(),
             },
         )
     }

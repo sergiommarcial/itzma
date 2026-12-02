@@ -32,7 +32,7 @@ use object_store::{ObjectMeta, ObjectStore};
 use crate::document::Schema;
 use crate::error::{ItzmaError, Result};
 use crate::gc::{self, Found};
-use crate::manifest::{self, IndexEntry, Manifest, SparseIndexEntry};
+use crate::manifest::{self, AttrIndexEntry, IndexEntry, Manifest, SparseIndexEntry};
 use crate::namespace::validate_id;
 use crate::{schema_object, segment, wal_codec};
 
@@ -106,6 +106,14 @@ pub struct SegmentReport {
     /// does not name, oldest first. [`Namespace::gc`](crate::Namespace::gc)
     /// deletes them of a live segment once they are old enough.
     pub stray_sparse_indexes: Vec<u32>,
+    /// The attribute index the manifest names for this segment, if it names
+    /// one.
+    pub attr_index: Option<AttrIndexInfo>,
+    /// Generations of attribute index objects in the directory that the
+    /// manifest does not name, oldest first.
+    /// [`Namespace::gc`](crate::Namespace::gc) deletes them of a live segment
+    /// once they are old enough.
+    pub stray_attr_indexes: Vec<u32>,
 }
 
 /// An index the manifest names, and whether its object is there.
@@ -124,6 +132,16 @@ pub struct IndexInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparseIndexInfo {
     /// The generation, as `sparse-idx-<generation>.bin`.
+    pub generation: u32,
+    /// The object's stored size, or `None` if it is not in the directory (also
+    /// a problem).
+    pub bytes: Option<u64>,
+}
+
+/// An attribute index the manifest names, and whether its object is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrIndexInfo {
+    /// The generation, as `attr-idx-<generation>.bin`.
     pub generation: u32,
     /// The object's stored size, or `None` if it is not in the directory (also
     /// a problem).
@@ -255,6 +273,7 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                     &live,
                     &manifest.indexes,
                     &manifest.sparse_indexes,
+                    &manifest.attr_indexes,
                 )
             })
             .collect();
@@ -275,6 +294,14 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                     ));
                 }
             }
+            if let Some(index) = &report.attr_index {
+                if index.bytes.is_none() {
+                    problems.push(format!(
+                        "segment {} is listed with attribute index generation {} but has no such object",
+                        report.id, index.generation
+                    ));
+                }
+            }
         }
         for id in manifest.indexes.keys() {
             if !live.contains(id.as_str()) {
@@ -290,6 +317,13 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                 ));
             }
         }
+        for id in manifest.attr_indexes.keys() {
+            if !live.contains(id.as_str()) {
+                problems.push(format!(
+                    "the manifest lists an attribute index for {id}, which is not a live segment"
+                ));
+            }
+        }
     } else {
         segments.extend(found.iter().map(|(id, f)| {
             segment_report(
@@ -297,6 +331,7 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                 f,
                 0,
                 &HashSet::new(),
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
             )
@@ -333,6 +368,7 @@ fn segment_report(
     live: &HashSet<&str>,
     indexes: &BTreeMap<String, IndexEntry>,
     sparse_indexes: &BTreeMap<String, SparseIndexEntry>,
+    attr_indexes: &BTreeMap<String, AttrIndexEntry>,
 ) -> SegmentReport {
     let state = if live.contains(id) {
         SegmentState::Live
@@ -376,6 +412,22 @@ fn segment_report(
         .filter(|generation| Some(*generation) != named_sparse.map(|entry| entry.generation))
         .collect();
     stray_sparse_indexes.sort_unstable();
+    let named_attr = attr_indexes.get(id).filter(|_| state == SegmentState::Live);
+    let attr_index = named_attr.map(|entry| AttrIndexInfo {
+        generation: entry.generation,
+        bytes: found
+            .attr_indexes
+            .iter()
+            .find(|object| object.generation == entry.generation)
+            .map(|object| object.size),
+    });
+    let mut stray_attr_indexes: Vec<u32> = found
+        .attr_indexes
+        .iter()
+        .map(|object| object.generation)
+        .filter(|generation| Some(*generation) != named_attr.map(|entry| entry.generation))
+        .collect();
+    stray_attr_indexes.sort_unstable();
     let has_sparse_data = found
         .objects
         .iter()
@@ -391,6 +443,8 @@ fn segment_report(
         has_sparse_data,
         sparse_index,
         stray_sparse_indexes,
+        attr_index,
+        stray_attr_indexes,
     }
 }
 
@@ -479,6 +533,17 @@ impl fmt::Display for Report {
             }
             if !s.stray_sparse_indexes.is_empty() {
                 write!(f, "  unnamed sparse indexes {:?}", s.stray_sparse_indexes)?;
+            }
+            if let Some(index) = &s.attr_index {
+                match index.bytes {
+                    Some(bytes) => {
+                        write!(f, "  attribute index {} {bytes} bytes", index.generation)?
+                    }
+                    None => write!(f, "  attribute index {} missing", index.generation)?,
+                }
+            }
+            if !s.stray_attr_indexes.is_empty() {
+                write!(f, "  unnamed attribute indexes {:?}", s.stray_attr_indexes)?;
             }
             writeln!(f)?;
         }

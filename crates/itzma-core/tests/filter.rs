@@ -974,3 +974,165 @@ async fn rows_found_through_a_projection_carry_every_attribute() {
         assert_eq!(row.attrs, doc.attrs);
     }
 }
+
+fn indexed_typed() -> Schema {
+    Schema::new(DIM, Metric::L2).with_attrs(
+        AttrSchema::new()
+            .indexed_field("price", AttrType::Number)
+            .field("name", AttrType::Text),
+    )
+}
+
+#[tokio::test]
+async fn filter_through_an_attribute_index_matches_a_full_scan() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", indexed_typed())
+        .await
+        .unwrap();
+    let docs: Vec<Document> = (0..20)
+        .map(|i| {
+            item(
+                &format!("d{i:02}"),
+                json!({"price": f64::from(i), "name": format!("n{i}")}),
+            )
+        })
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&CompactionOptions::default()).await.unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+
+    let predicate = Predicate::number("price", Compare::Ge, 15.0);
+    let page = ns
+        .filter(&predicate, &FilterOptions::default())
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["d15", "d16", "d17", "d18", "d19"]);
+}
+
+#[tokio::test]
+async fn filter_through_an_attribute_index_still_applies_a_non_indexed_conjunct() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", indexed_typed())
+        .await
+        .unwrap();
+    ns.upsert(vec![
+        item("a", json!({"price": 10.0, "name": "keep"})),
+        item("b", json!({"price": 10.0, "name": "drop"})),
+    ])
+    .await
+    .unwrap();
+    ns.compact(&CompactionOptions::default()).await.unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+
+    let predicate = Predicate::and(vec![
+        Predicate::number("price", Compare::Eq, 10.0),
+        Predicate::text("name", itzma_core::TextCompare::Eq, "keep"),
+    ]);
+    let page = ns
+        .filter(&predicate, &FilterOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "a");
+}
+
+#[tokio::test]
+async fn an_indexed_segment_still_shadows_a_now_non_matching_update_in_an_older_segment() {
+    // x has price 5.0 in an older, attribute-indexed segment — a match for
+    // the predicate below. A newer, also attribute-indexed segment updates
+    // it to price 99.0 — still present, just no longer a match. The
+    // attribute index must not let the newer segment's copy of x fall out
+    // of the merge just because it doesn't match the filter: dropping it
+    // (instead of keeping it as a non-matching but present document) would
+    // let the older, stale, matching copy answer instead of being shadowed
+    // away by the newer segment's real, current value.
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", indexed_typed())
+        .await
+        .unwrap();
+    ns.upsert(vec![item("x", json!({"price": 5.0, "name": "old"}))])
+        .await
+        .unwrap();
+    ns.compact(&CompactionOptions::default()).await.unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+    ns.upsert(vec![item("x", json!({"price": 99.0, "name": "new"}))])
+        .await
+        .unwrap();
+    ns.compact(&CompactionOptions::default()).await.unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+
+    let predicate = Predicate::number("price", Compare::Eq, 5.0);
+    let page = ns
+        .filter(&predicate, &FilterOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        page.rows.is_empty(),
+        "the stale, shadowed copy of x (price 5.0) answered: {:?}",
+        page.rows
+    );
+}
+
+/// Builds and compacts the same 5000-document namespace over a fresh
+/// `CountingStore`, so a test can measure exactly one call's bytes.
+async fn priced_namespace(store: Arc<CountingStore>) -> Namespace {
+    let ns = Namespace::create(
+        store.clone() as Arc<dyn ObjectStore>,
+        "docs",
+        indexed_typed(),
+    )
+    .await
+    .unwrap()
+    .with_fetch_policy(itzma_core::FetchPolicy::local());
+    // Version 2: on version 3 the ascending price lets zone maps rule out
+    // every block but one without any index, which beats the index's reads.
+    common::set_segment_format(&*store, 2).await;
+    let docs: Vec<Document> = (0..5000)
+        .map(|i| item(&format!("d{i:04}"), json!({"price": f64::from(i)})))
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&CompactionOptions::default()).await.unwrap();
+    ns
+}
+
+#[tokio::test]
+async fn filter_through_an_attribute_index_reads_fewer_bytes_than_a_full_scan() {
+    let predicate = Predicate::number("price", Compare::Eq, 3.0);
+    let options = FilterOptions::default();
+
+    let without_index = Arc::new(CountingStore::default());
+    let ns = priced_namespace(without_index.clone()).await;
+    without_index.reset();
+    let page = ns.filter(&predicate, &options).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "d0003");
+    let bytes_without = without_index.bytes();
+
+    let with_index = Arc::new(CountingStore::default());
+    let ns = priced_namespace(with_index.clone()).await;
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+    with_index.reset();
+    let page = ns.filter(&predicate, &options).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "d0003");
+    let bytes_with = with_index.bytes();
+
+    assert!(
+        bytes_with < bytes_without,
+        "with an attribute index: {bytes_with} bytes; without: {bytes_without} bytes — \
+         a selective filter should still read less than a full block-by-block scan, \
+         even once every row's id (not just the matching one's) has to be fetched \
+         for correct shadowing"
+    );
+}
