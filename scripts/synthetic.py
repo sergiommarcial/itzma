@@ -185,6 +185,74 @@ def build_bounded_reads(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+COMPACT_DIM = 4
+COMPACT_BATCHES = {"small": 12, "full": 300}
+COMPACT_PER_BATCH = 20
+
+
+def build_compaction_shadowing(directory: Path, size: str, rng: random.Random) -> Built:
+    """Writes whose id ranges overlap, with deletes, so newer data shadows older data.
+
+    One JSON object per line, in write order: `{"op": "upsert", "rows": [...]}` or
+    `{"op": "delete", "ids": [...]}`. Ids come from a pool a third the size of the
+    rows written, and every fourth write deletes some of them.
+    """
+    batches = COMPACT_BATCHES[size]
+    pool = batches * COMPACT_PER_BATCH // 3
+    ops = []
+    for batch in range(batches):
+        if batch % 4 == 3:
+            ids = sorted({f"doc-{rng.randrange(pool):06d}" for _ in range(COMPACT_PER_BATCH // 4)})
+            ops.append({"op": "delete", "batch": batch, "ids": ids})
+            continue
+        rows = [
+            {
+                "id": f"doc-{rng.randrange(pool):06d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(COMPACT_DIM)],
+            }
+            for _ in range(COMPACT_PER_BATCH)
+        ]
+        ops.append({"op": "upsert", "batch": batch, "rows": rows})
+    write_jsonl(directory / "ops.jsonl", ops)
+    return Built(files=("ops.jsonl",), rows=len(ops))
+
+
+FLAT_DIM = 4
+FLAT_ROWS = {"small": 60, "full": 5_000}
+FLAT_QUERIES = {"small": 5, "full": 50}
+
+
+def build_flat_search(directory: Path, size: str, rng: random.Random) -> Built:
+    """Small sets for each metric with the awkward cases: ties, a zero vector, huge and tiny values.
+
+    `rows.jsonl` is shared by every metric. The first rows are the special ones;
+    `queries.jsonl` ends with the zero vector.
+    """
+    special = [
+        ("tie-a", [1.0, 2.0, 3.0, 4.0]),
+        ("tie-b", [1.0, 2.0, 3.0, 4.0]),
+        ("zero", [0.0, 0.0, 0.0, 0.0]),
+        ("huge", [1e18, -1e18, 1e18, -1e18]),
+        ("tiny", [1e-30, -1e-30, 1e-30, 1e-30]),
+    ]
+    rows = [{"id": name, "vector": vector} for name, vector in special]
+    for number in range(FLAT_ROWS[size] - len(rows)):
+        rows.append(
+            {
+                "id": f"vec-{number:07d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FLAT_DIM)],
+            }
+        )
+    queries = [
+        {"id": f"q-{number}", "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FLAT_DIM)]}
+        for number in range(FLAT_QUERIES[size] - 1)
+    ]
+    queries.append({"id": "q-zero", "vector": [0.0] * FLAT_DIM})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -206,6 +274,20 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="A namespace bigger than a low read budget, for bounded reads and read-your-writes",
         build=build_bounded_reads,
         shown_by="py-itzma/demos/bounded_reads.py",
+    ),
+    Dataset(
+        name="compaction-shadowing",
+        since="0.1.0",
+        summary="Writes with overlapping id ranges and deletes, so compaction and merges have newer data shadowing older",
+        build=build_compaction_shadowing,
+        shown_by="py-itzma/demos/compaction_shadowing.py",
+    ),
+    Dataset(
+        name="flat-search",
+        since="0.1.0",
+        summary="Small sets for each metric with ties, a zero vector and huge and near-zero values, for flat search and the kernels",
+        build=build_flat_search,
+        shown_by="py-itzma/demos/flat_search.py",
     ),
     Dataset(
         name="small-batches",
