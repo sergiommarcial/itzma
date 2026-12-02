@@ -463,6 +463,63 @@ def build_attr_indexes(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("docs.jsonl", "predicates.json", "schema.json"), rows=len(rows))
 
 
+PRICE_DIM = 4
+PRICE_ROWS = {"small": 5_000, "full": 20_000}
+PRICE_SCHEMA = {"price": "number"}
+PRICE_CUT = {"align-behind-cache": 20.0, "block-verdicts": 100.0}
+
+
+def _price_rows(rng: random.Random, count: int, prices: list[float]) -> list[dict]:
+    return [
+        {
+            "id": f"item-{number:08d}",
+            "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(PRICE_DIM)],
+            "attrs": {"price": prices[number]},
+        }
+        for number in range(count)
+    ]
+
+
+def _write_price_files(directory: Path, name: str, files: tuple[str, ...], count: int) -> Built:
+    cut = PRICE_CUT[name]
+    predicate = {"Number": {"field": "price", "op": "Lt", "value": cut}}
+    # Prices are 0 .. count - 1, each once, so the filter matches `cut` rows.
+    expected = sum(1 for price in range(count) if price < cut)
+    (directory / "predicate.json").write_text(
+        json.dumps({"predicate": predicate, "expected": expected}, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "schema.json").write_text(json.dumps(PRICE_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(files=(*files, "predicate.json", "schema.json"), rows=count)
+
+
+def build_align_behind_cache(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows whose price is their position, so a selective filter reads a few small blocks.
+
+    Reading them with and without a cache under the handle, at the default
+    fetch policy and with `align` 1, shows where the rounding out of block
+    reads costs bytes and where it does not.
+    """
+    count = PRICE_ROWS[size]
+    write_jsonl(directory / "rows.jsonl", _price_rows(rng, count, [float(n) for n in range(count)]))
+    return _write_price_files(directory, "align-behind-cache", ("rows.jsonl",), count)
+
+
+def build_block_verdicts(directory: Path, size: str, rng: random.Random) -> Built:
+    """The same prices twice, in order and shuffled, behind ids that stay in order.
+
+    In order, a block's zone map says whether any of its rows can match, so a
+    selective filter skips most blocks. Shuffled, every block holds a bit of
+    every price and none can be skipped.
+    """
+    count = PRICE_ROWS[size]
+    ordered = [float(n) for n in range(count)]
+    shuffled = ordered[:]
+    rng.shuffle(shuffled)
+    write_jsonl(directory / "rows.jsonl", _price_rows(rng, count, ordered))
+    write_jsonl(directory / "rows-shuffled.jsonl", _price_rows(rng, count, shuffled))
+    return _write_price_files(directory, "block-verdicts", ("rows.jsonl", "rows-shuffled.jsonl"), count)
+
+
 STREAMED_DIM = 4
 STREAMED_ROWS = {"small": 3_000, "full": 70_000}
 STREAMED_SCHEMA = {"n": "number", "filler": "string"}
@@ -860,13 +917,17 @@ REGISTRY: tuple[Dataset, ...] = (
         name="align-behind-cache",
         since="0.3.1",
         summary="Block reads are rounded out to the fetch policy's align only behind a cache, so an uncached filter reads exact bytes",
-        test_only="bytes asserted in `tests/filter.rs`; the demo (cache on and off) moves to 0.4.0 with the site charts",
+        build=build_align_behind_cache,
+        shown_by="crates/itzma-core/examples/align.rs",
+        readme="Caching and read budgets",
     ),
     Dataset(
         name="block-verdicts",
         since="0.3.1",
         summary="On segment format 3 a filter skips blocks by zone map and evaluates the rest on columns, reading attributes only for matching rows",
-        test_only="bytes asserted in `tests/filter.rs` and `tests/filtered_query.rs`; the demo (sorted against shuffled attributes) moves to 0.4.0 with the site charts",
+        build=build_block_verdicts,
+        shown_by="crates/itzma-core/examples/block_verdicts.rs",
+        readme="Filtering",
     ),
     Dataset(
         name="upload-checksums",
