@@ -97,6 +97,22 @@ def test_a_test_only_entry_has_a_reason_and_no_builder() -> None:
         )
 
 
+def test_a_built_dataset_names_its_demo_and_a_test_only_entry_has_none() -> None:
+    with pytest.raises(synthetic.SyntheticError, match="demo"):
+        synthetic.Dataset(name="x", since="0.3.1", summary="s", build=lambda *_: None)
+    with pytest.raises(synthetic.SyntheticError, match="no demo"):
+        synthetic.Dataset(
+            name="x", since="0.3.1", summary="s", test_only="t.rs", shown_by="demos/x.py"
+        )
+
+
+def test_every_demo_a_dataset_names_exists() -> None:
+    root = Path(__file__).resolve().parent.parent
+    for dataset in synthetic.REGISTRY:
+        if dataset.shown_by:
+            assert (root / dataset.shown_by).is_file(), dataset.name
+
+
 def test_every_test_only_entry_names_the_test_that_covers_it() -> None:
     entries = [d for d in synthetic.REGISTRY if d.test_only]
     assert entries

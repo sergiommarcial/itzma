@@ -212,7 +212,7 @@ py: py-rust py-lint py-test ## Everything CI's python job runs
 
 ##@ Release
 
-release-test: check-uv ## Test scripts/release.py and scripts/synthetic.py (version bumps, changelog, tag checks, deterministic data)
+release-test: check-uv ## Test scripts/release.py, release_json.py and synthetic.py (version bumps, changelog, tag checks, release.json, deterministic data)
 	uv run --no-project --with pytest pytest -q scripts
 
 synthetic: ## Generate the synthetic test and demo data into synthetic/ (gitignored); SIZE=small|full, ONLY="name ..." for some

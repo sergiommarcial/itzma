@@ -215,6 +215,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/release.py notes "$TAG" > notes.md
+          python3 scripts/release_json.py "$TAG" --out dist/release.json
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
