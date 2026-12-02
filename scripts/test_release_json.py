@@ -79,18 +79,20 @@ def test_a_version_with_no_changelog_section_is_refused(repo: Path) -> None:
 def test_only_functionalities_up_to_the_version_are_listed(repo: Path) -> None:
     registry = (
         synthetic.Dataset(
-            name="old", since="0.1.0", summary="s", build=lambda *_: None, shown_by="demos/old.py"
+            name="old", since="0.1.0", summary="s", build=lambda *_: None, shown_by="demos/old.py", readme="Old"
         ),
         synthetic.Dataset(
             name="fix", since="0.2.0", summary="f", test_only="covered by tests/fix.rs"
         ),
         synthetic.Dataset(
-            name="new", since="0.3.0", summary="n", build=lambda *_: None, shown_by="demos/new.py"
+            name="new", since="0.3.0", summary="n", build=lambda *_: None, shown_by="demos/new.py", readme="New"
         ),
     )
     listed = release_json.build(repo, "0.2.0", registry=registry)["functionalities"]
     assert [entry["name"] for entry in listed] == ["old", "fix"]
     assert listed[0]["demo"] == "demos/old.py"
+    assert listed[0]["readme"] == "Old"
+    assert listed[1]["readme"] == ""
     assert listed[0]["reason"] == ""
     assert listed[1]["demo"] == "none"
     assert listed[1]["reason"] == "covered by tests/fix.rs"

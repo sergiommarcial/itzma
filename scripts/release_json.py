@@ -83,6 +83,7 @@ def functionalities(version: str, registry: Sequence[synthetic.Dataset]) -> list
             "since": dataset.since,
             "summary": dataset.summary,
             "demo": dataset.shown_by or "none",
+            "readme": dataset.readme,
             "reason": dataset.test_only,
         }
         for dataset in registry
