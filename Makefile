@@ -20,6 +20,9 @@ PY_LIBDIR = $(shell $(PY_VENV_PYTHON) -c 'import sysconfig; print(sysconfig.get_
 # PyO3 detects the interpreter again only when PYO3_PYTHON changes. The venv
 # path never does, so a cached target/ can keep a libpython directory from
 # another Python. The real path carries the version, and a new one rebuilds.
+# A test that starts an embedded interpreter finds its standard library from
+# the program name, which a test binary does not have. Name the prefix.
+PY_HOME = $(shell $(PY_VENV_PYTHON) -c 'import sys; print(sys.base_prefix)')
 PY_BASE_PYTHON = $(shell $(PY_VENV_PYTHON) -c 'import os, sys; print(os.path.realpath(sys.executable))')
 
 .PHONY: help check-tools check-cargo check-cargo-deny check-cargo-machete check-docker check-uv \
@@ -189,12 +192,12 @@ py-dev: py-env ## Build the extension and install it into py-itzma/.venv (maturi
 	cd $(PY_DIR) && uv run --no-sync maturin develop --uv
 
 py-rust: py-env ## Test and lint the itzma-python crate against the venv's interpreter
-	PYO3_PYTHON=$(PY_BASE_PYTHON) LD_LIBRARY_PATH=$(PY_LIBDIR) DYLD_LIBRARY_PATH=$(PY_LIBDIR) \
+	PYO3_PYTHON=$(PY_BASE_PYTHON) PYTHONHOME=$(PY_HOME) LD_LIBRARY_PATH=$(PY_LIBDIR) DYLD_LIBRARY_PATH=$(PY_LIBDIR) \
 		cargo test --locked -p itzma-python
 	PYO3_PYTHON=$(PY_BASE_PYTHON) cargo clippy --locked -p itzma-python --all-targets -- -D warnings
 
 py-rust-one: py-env ## Run some itzma-python tests: make py-rust-one TESTS=<filter>
-	PYO3_PYTHON=$(PY_BASE_PYTHON) LD_LIBRARY_PATH=$(PY_LIBDIR) DYLD_LIBRARY_PATH=$(PY_LIBDIR) \
+	PYO3_PYTHON=$(PY_BASE_PYTHON) PYTHONHOME=$(PY_HOME) LD_LIBRARY_PATH=$(PY_LIBDIR) DYLD_LIBRARY_PATH=$(PY_LIBDIR) \
 		cargo test --locked -p itzma-python $(TESTS)
 
 py-lint: py-dev ## ruff, mypy --strict and stubtest on the Python package
