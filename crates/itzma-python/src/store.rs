@@ -277,7 +277,35 @@ pub(crate) struct PyStore {
     /// What query reads go through, under any cache: the query gate when the
     /// store has one, else the same store as `inner`.
     query: Arc<dyn ObjectStore>,
+    /// What an NVMe cache directory records as the store it serves
+    /// (`NvmeOptions::owner`).
+    pub(crate) cache_owner: String,
     pid: u32,
+}
+
+/// The name an NVMe cache directory keeps for a store: its URL with the
+/// endpoint and account that pick the service, the same in every process.
+/// A `memory://` store is new with each `Store`, so its name is unique to it.
+fn cache_owner(url: &str, location: &Location, options: &StoreOptions) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MEMORY: AtomicU64 = AtomicU64::new(0);
+    if matches!(location, Location::Memory) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = MEMORY.fetch_add(1, Ordering::Relaxed);
+        return format!("memory://{}-{nanos}-{n}", std::process::id());
+    }
+    let mut owner = url.to_owned();
+    for (name, value) in [
+        ("endpoint", &options.endpoint),
+        ("account", &options.account),
+    ] {
+        if let Some(value) = value {
+            owner.push_str(&format!(" {name}={value}"));
+        }
+    }
+    owner
 }
 
 impl PyStore {
@@ -344,6 +372,7 @@ impl PyStore {
             sas_token,
         };
         check(&location, &options).map_err(error::input)?;
+        let cache_owner = cache_owner(url, &location, &options);
         // Past `check`, a failure is the store's (no credentials, a bad
         // endpoint), not the caller's input.
         let raw = runtime::block_on(py, async move {
@@ -364,6 +393,7 @@ impl PyStore {
         Ok(Self {
             inner,
             query,
+            cache_owner,
             pid: std::process::id(),
         })
     }
@@ -372,6 +402,29 @@ impl PyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_owner_names_the_service_and_a_memory_store_is_its_own() {
+        let options = StoreOptions {
+            endpoint: Some("http://minio:9000".into()),
+            ..StoreOptions::default()
+        };
+        let s3 = parse("s3://bucket/p").unwrap();
+        assert_eq!(
+            cache_owner("s3://bucket/p", &s3, &options),
+            "s3://bucket/p endpoint=http://minio:9000"
+        );
+        assert_ne!(
+            cache_owner("s3://bucket/p", &s3, &StoreOptions::default()),
+            cache_owner("s3://bucket/p", &s3, &options)
+        );
+        let memory = parse("memory://").unwrap();
+        let (a, b) = (
+            cache_owner("memory://", &memory, &options),
+            cache_owner("memory://", &memory, &options),
+        );
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn no_gate_limits_mean_one_ungated_store() {

@@ -532,6 +532,32 @@ def build_public_scan(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("rows.jsonl", "schema.json", "queries.json"), rows=count)
 
 
+OWNER_DIM = 4
+OWNER_ROWS = {"small": 300, "full": 20_000}
+OWNER_SCHEMA = {"n": "number"}
+
+
+def build_cache_owner(directory: Path, size: str, rng: random.Random) -> Built:
+    """The rows of two stores that hold a namespace of one name, to share a cache directory.
+
+    `rows.jsonl` has ids `a-<n>` and `rows-b.jsonl` ids `b-<n>`, the same
+    length, with the same vectors in both, so the two stores' segments have the
+    same layout and a cache entry of one fits the other's path and range.
+    """
+    count = OWNER_ROWS[size]
+    vectors = [[round(rng.gauss(0.0, 1.0), 6) for _ in range(OWNER_DIM)] for _ in range(count)]
+    for name, prefix in (("rows.jsonl", "a"), ("rows-b.jsonl", "b")):
+        write_jsonl(
+            directory / name,
+            [
+                {"id": f"{prefix}-{number:08d}", "vector": vector, "attrs": {"n": number}}
+                for number, vector in enumerate(vectors)
+            ],
+        )
+    (directory / "schema.json").write_text(json.dumps(OWNER_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(files=("rows.jsonl", "rows-b.jsonl", "schema.json"), rows=count)
+
+
 SPARSE_DIM = 4
 SPARSE_ROWS = {"small": 400, "full": 100_000}
 SPARSE_QUERIES = {"small": 10, "full": 100}
@@ -871,6 +897,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_public_scan,
         shown_by="crates/itzma-core/examples/scan.rs",
         readme="Scanning",
+    ),
+    Dataset(
+        name="cache-owner",
+        since="0.4.0",
+        summary="The rows of two stores with a namespace of one name and the same layout, to share one NVMe cache directory with and without an owner",
+        build=build_cache_owner,
+        shown_by="crates/itzma-core/examples/cache_owner.rs",
+        readme="Caching and read budgets",
     ),
 )
 
