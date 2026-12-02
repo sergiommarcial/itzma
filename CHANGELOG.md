@@ -12,6 +12,12 @@ that section into the version's notes.
 
 ### Added
 
+- `align-behind-cache` and `block-verdicts` synthetic datasets, with `align`
+  and `block_verdicts` examples that count requests and bytes at the object
+  store and write `demo-results.json`. The first reads one selective filter
+  with and without a cache and with `align` at its default and at 1; the second
+  reads the same prices in order and shuffled on segment format 3. No library
+  change: both behaviours shipped in 0.3.1.
 - Attribute indexes. A field declared with `indexed_field` (Python:
   `Schema(indexed=...)`) gets an index per segment, built by
   `Namespace::index_attrs` (`index_attrs()` in Python), that `filter`,

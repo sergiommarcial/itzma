@@ -207,6 +207,8 @@ Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Te
 
 A filter on `query_with` is applied after shadowing, and a source short of matches is asked again for more, so the answer is the true filtered top `top_k`, short only when fewer documents match.
 
+On segment format 3 each block carries a zone map, so a filter skips the attributes of blocks whose range cannot match. On the synthetic `block-verdicts` data (20,000 rows, a filter matching 100), the prices in order were read in 85 requests and about 414 KB, the same prices shuffled in 211 requests and about 710 KB, since every shuffled block spans the whole range. Skipped blocks still have their ids read.
+
 ## Scanning
 
 `Namespace::scan(ScanOptions)` reads the whole namespace in id order as a stream of batches. It loads the manifest once, folds the WAL tail once and opens every live segment once, then hands out batches from one merge it keeps between them, so each block is read once however many batches there are. Paging `filter` starts again at every page.
@@ -264,6 +266,8 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 ## Caching and read budgets
 
 **Read cache.** `CacheStore` wraps any store with a RAM tier and an optional NVMe tier, keyed by object and byte range. Give it to a handle with `Namespace::with_cache`; only queries read through it. The manifest is never cached, so a query always sees the latest writes. Objects are immutable once written, so there is no invalidation, only eviction.
+
+**Alignment.** `FetchPolicy::align` rounds block reads out to a grid (64 KiB by default) so neighbouring reads share one cached window. It applies only behind a cache; with none, reads are exact, since nothing would share the extra bytes. On the synthetic `align-behind-cache` data (20,000 rows, a filter matching 20), reads with and without `align` were the same 413,672 bytes uncached; behind a cache the default fetched 474,436 from the origin against 413,672 with `align(1)`, the difference being what later reads share.
 
 **One directory, one store.** Entries on disk are named by object path and byte range, so two stores that hold a namespace of one name and share a cache directory would answer each other's reads. Set `NvmeOptions::owner` to a name for the store (the same in every process that opens it) and the directory keeps it in `.itzma-cache-owner`: a directory with no owner yet has its entries cleared first, since nothing says whose they are, and one that another owner claimed is refused when the `CacheStore` is built. The Python package names the store from its URL, endpoint and account for you, and a `memory://` store is its own owner. On the synthetic `cache-owner` data, with no owner store B's top 10 held ten of store A's ids; with owners the directory refused store B. With no owner set nothing is checked.
 
