@@ -57,12 +57,19 @@ class Dataset:
     # nothing to show. Names the test that covers it, builds no dataset, and
     # shows as "test only" in the index. A new API or feature never takes it.
     test_only: str = ""
+    # The demo (or test) that reads a built dataset, a path from the repo root.
+    # Release metadata and the drift checks point at it.
+    shown_by: str = ""
 
     def __post_init__(self) -> None:
         if (self.build is None) == (not self.test_only):
             raise SyntheticError(
                 f"{self.name}: give either a builder or a test_only reason, not both or neither"
             )
+        if self.build is not None and not self.shown_by:
+            raise SyntheticError(f"{self.name}: a built dataset names the demo that reads it")
+        if self.test_only and self.shown_by:
+            raise SyntheticError(f"{self.name}: a test only entry has no demo")
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -128,12 +135,14 @@ REGISTRY: tuple[Dataset, ...] = (
         since="0.1.0",
         summary="Typed attributes with skewed values for filters: a rare tag, a common tag, a price range",
         build=build_filters,
+        shown_by="py-itzma/demos/filters.py",
     ),
     Dataset(
         name="small-batches",
         since="0.3.0",
         summary="Many small writes, one WAL object each, for the maintenance lease, bounded staleness and the IO gate",
         build=build_small_batches,
+        shown_by="py-itzma/demos/small_batches.py",
     ),
     Dataset(
         name="sparse-score-order",
