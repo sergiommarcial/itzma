@@ -103,10 +103,11 @@ impl fmt::Debug for Hook {
 pub struct FaultyStore {
     inner: Arc<dyn ObjectStore>,
     rules: Mutex<Vec<Rule>>,
-    ops: AtomicUsize,
-    nth: Mutex<Option<(usize, Fault)>>,
+    ops: Arc<AtomicUsize>,
+    nth: Arc<Mutex<Option<(usize, Fault)>>>,
     yields: AtomicBool,
     hooks: Mutex<Vec<Hook>>,
+    put_hooks: Mutex<Vec<Hook>>,
 }
 
 impl FaultyStore {
@@ -114,10 +115,11 @@ impl FaultyStore {
         Arc::new(Self {
             inner,
             rules: Mutex::new(Vec::new()),
-            ops: AtomicUsize::new(0),
-            nth: Mutex::new(None),
+            ops: Arc::new(AtomicUsize::new(0)),
+            nth: Arc::new(Mutex::new(None)),
             yields: AtomicBool::new(false),
             hooks: Mutex::new(Vec::new()),
+            put_hooks: Mutex::new(Vec::new()),
         })
     }
 
@@ -169,6 +171,29 @@ impl FaultyStore {
         });
     }
 
+    /// [`before_get`](Self::before_get) for the first put to a key that
+    /// contains `needle`: the put waits for `action`, so a test can hold one
+    /// in flight.
+    #[allow(dead_code)]
+    pub fn before_put(&self, needle: &str, action: impl Future<Output = ()> + Send + 'static) {
+        self.put_hooks.lock().expect("hooks lock").push(Hook {
+            needle: needle.to_string(),
+            action: action.boxed(),
+        });
+    }
+
+    async fn run_put_hook(&self, location: &Path) {
+        let key: &str = location.as_ref();
+        let hook = {
+            let mut hooks = self.put_hooks.lock().expect("hooks lock");
+            let at = hooks.iter().position(|h| key.contains(&h.needle));
+            at.map(|i| hooks.remove(i))
+        };
+        if let Some(hook) = hook {
+            hook.action.await;
+        }
+    }
+
     async fn run_hook(&self, location: &Path) {
         let key: &str = location.as_ref();
         let hook = {
@@ -185,20 +210,13 @@ impl FaultyStore {
     pub fn clear(&self) {
         self.rules.lock().expect("rules lock").clear();
         self.hooks.lock().expect("hooks lock").clear();
+        self.put_hooks.lock().expect("hooks lock").clear();
         *self.nth.lock().expect("nth lock") = None;
     }
 
     /// Count one operation and say whether the plan fails it.
     fn tick(&self) -> Option<Fault> {
-        let index = self.ops.fetch_add(1, Ordering::SeqCst);
-        let mut nth = self.nth.lock().expect("nth lock");
-        match *nth {
-            Some((n, fault)) if n == index => {
-                *nth = None;
-                Some(fault)
-            }
-            _ => None,
-        }
+        tick(&self.ops, &self.nth)
     }
 
     fn injected(&self, path: &Path, mode: &PutMode) -> Option<Fault> {
@@ -253,6 +271,7 @@ impl ObjectStore for FaultyStore {
         opts: PutOptions,
     ) -> Result<PutResult> {
         self.pause().await;
+        self.run_put_hook(location).await;
         let fault = match self.tick() {
             Some(fault) => Some(fault),
             None => self.injected(location, &opts.mode),
@@ -272,7 +291,18 @@ impl ObjectStore for FaultyStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        // Starting an upload, each part and the completion are each one
+        // counted operation.
+        self.pause().await;
+        if let Some(fault) = self.tick() {
+            return Err(fault.error(location));
+        }
+        Ok(Box::new(FaultyUpload {
+            inner: self.inner.put_multipart_opts(location, opts).await?,
+            ops: self.ops.clone(),
+            nth: self.nth.clone(),
+            path: location.clone(),
+        }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -328,7 +358,80 @@ impl ObjectStore for FaultyStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    /// A copy is one counted operation, faulted like a put (`LostAck`
+    /// copies, then errs), and runs a [`before_put`](Self::before_put) hook
+    /// on its destination.
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        self.pause().await;
+        self.run_put_hook(to).await;
+        match self.tick() {
+            None => self.inner.copy_opts(from, to, options).await,
+            Some(Fault::LostAck) => {
+                self.inner.copy_opts(from, to, options).await?;
+                Err(Fault::LostAck.error(to))
+            }
+            Some(fault) => Err(fault.error(to)),
+        }
+    }
+}
+
+/// Count one operation and say whether the plan `nth` fails it.
+fn tick(ops: &AtomicUsize, nth: &Mutex<Option<(usize, Fault)>>) -> Option<Fault> {
+    let index = ops.fetch_add(1, Ordering::SeqCst);
+    let mut nth = nth.lock().expect("nth lock");
+    match *nth {
+        Some((n, fault)) if n == index => {
+            *nth = None;
+            Some(fault)
+        }
+        _ => None,
+    }
+}
+
+/// A multipart upload whose parts and completion are counted and faulted
+/// like any other operation of its store (a lost acknowledgement applies
+/// first). Aborting is not counted: it is the clean-up after a fault.
+#[derive(Debug)]
+struct FaultyUpload {
+    inner: Box<dyn MultipartUpload>,
+    ops: Arc<AtomicUsize>,
+    nth: Arc<Mutex<Option<(usize, Fault)>>>,
+    path: Path,
+}
+
+#[async_trait]
+impl MultipartUpload for FaultyUpload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        match tick(&self.ops, &self.nth) {
+            None => self.inner.put_part(data),
+            Some(Fault::LostAck) => {
+                let applied = self.inner.put_part(data);
+                let path = self.path.clone();
+                async move {
+                    applied.await?;
+                    Err(Fault::LostAck.error(&path))
+                }
+                .boxed()
+            }
+            Some(fault) => {
+                let path = self.path.clone();
+                async move { Err(fault.error(&path)) }.boxed()
+            }
+        }
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        match tick(&self.ops, &self.nth) {
+            None => self.inner.complete().await,
+            Some(Fault::LostAck) => {
+                self.inner.complete().await?;
+                Err(Fault::LostAck.error(&self.path))
+            }
+            Some(fault) => Err(fault.error(&self.path)),
+        }
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.inner.abort().await
     }
 }
