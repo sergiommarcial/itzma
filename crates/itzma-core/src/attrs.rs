@@ -68,6 +68,64 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
+/// One field's declaration: its type, and whether it is indexed for fast
+/// filtering (`Namespace::filter` and a query's `filter` option prune
+/// through `Namespace::index_attrs`'s derived index instead of scanning
+/// every row). Serializes as a bare type name when not indexed (`"number"`,
+/// the exact bytes this crate has always written) and as an object when it
+/// is (`{"type": "number", "indexed": true}`), so a schema with no indexed
+/// field round-trips through exactly the bytes it always has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FieldDecl {
+    ty: AttrType,
+    indexed: bool,
+}
+
+impl Serialize for FieldDecl {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if !self.indexed {
+            return self.ty.serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct Detailed {
+            #[serde(rename = "type")]
+            ty: AttrType,
+            indexed: bool,
+        }
+        Detailed {
+            ty: self.ty,
+            indexed: true,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldDecl {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Bare(AttrType),
+            Detailed {
+                #[serde(rename = "type")]
+                ty: AttrType,
+                #[serde(default)]
+                indexed: bool,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Bare(ty) => FieldDecl { ty, indexed: false },
+            Wire::Detailed { ty, indexed } => FieldDecl { ty, indexed },
+        })
+    }
+}
+
 /// The attribute fields of a namespace and their types.
 ///
 /// Built once, at [`Namespace::create`](crate::Namespace::create), and as
@@ -94,7 +152,7 @@ fn kind_of(value: &Value) -> &'static str {
 #[serde(transparent)]
 pub struct AttrSchema {
     /// `None` is the schemaless state.
-    fields: Option<BTreeMap<String, AttrType>>,
+    fields: Option<BTreeMap<String, FieldDecl>>,
 }
 
 impl AttrSchema {
@@ -115,13 +173,47 @@ impl AttrSchema {
     pub fn field(mut self, name: impl Into<String>, ty: AttrType) -> Self {
         self.fields
             .get_or_insert_with(BTreeMap::new)
-            .insert(name.into(), ty);
+            .insert(name.into(), FieldDecl { ty, indexed: false });
+        self
+    }
+
+    /// Declare a field that is indexed for fast filtering:
+    /// [`Namespace::filter`](crate::Namespace::filter) and a query's
+    /// `filter` option can prune to matching rows through the derived index
+    /// [`Namespace::index_attrs`](crate::Namespace::index_attrs) builds,
+    /// instead of scanning every row. Set once at `create`, like every other
+    /// field declaration: there is no way to index a field after the fact.
+    #[must_use]
+    pub fn indexed_field(mut self, name: impl Into<String>, ty: AttrType) -> Self {
+        self.fields
+            .get_or_insert_with(BTreeMap::new)
+            .insert(name.into(), FieldDecl { ty, indexed: true });
         self
     }
 
     /// The declared type of `name`, if it is declared.
     pub fn get(&self, name: &str) -> Option<AttrType> {
-        self.fields.as_ref()?.get(name).copied()
+        self.fields.as_ref()?.get(name).map(|decl| decl.ty)
+    }
+
+    /// Whether `name` is declared and marked indexed. Test-only: production
+    /// code asks [`indexed_field_names`](Self::indexed_field_names) for the
+    /// whole set instead of one name at a time.
+    #[cfg(test)]
+    pub(crate) fn is_indexed(&self, name: &str) -> bool {
+        self.fields
+            .as_ref()
+            .and_then(|f| f.get(name))
+            .is_some_and(|decl| decl.indexed)
+    }
+
+    /// Every indexed field's name, in name order.
+    pub(crate) fn indexed_field_names(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .flatten()
+            .filter(|(_, decl)| decl.indexed)
+            .map(|(name, _)| name.as_str())
     }
 
     /// Every declared field and its type, in name order.
@@ -129,7 +221,7 @@ impl AttrSchema {
         self.fields
             .iter()
             .flatten()
-            .map(|(name, ty)| (name.as_str(), *ty))
+            .map(|(name, decl)| (name.as_str(), decl.ty))
     }
 
     /// The schemaless state: no declared fields, attributes
@@ -191,10 +283,10 @@ impl AttrSchema {
             return Err(ItzmaError::InvalidAttrs("attrs must be a JSON object"));
         };
         for (name, value) in map {
-            let ty = fields.get(name).ok_or_else(|| ItzmaError::UnknownAttr {
+            let decl = fields.get(name).ok_or_else(|| ItzmaError::UnknownAttr {
                 field: name.clone(),
             })?;
-            check_value(name, *ty, value)?;
+            check_value(name, decl.ty, value)?;
         }
         Ok(())
     }
@@ -381,15 +473,57 @@ mod tests {
     }
 
     #[test]
-    fn a_field_declared_as_an_object_is_refused() {
-        let parsed: std::result::Result<AttrSchema, _> =
-            serde_json::from_str(r#"{"price":{"type":"number","indexed":true}}"#);
-        assert!(parsed.is_err());
+    fn indexed_field_is_reported_by_is_indexed_and_listed_by_name() {
+        let s = AttrSchema::new()
+            .field("name", AttrType::Text)
+            .indexed_field("price", AttrType::Number);
+        assert!(s.is_indexed("price"));
+        assert!(!s.is_indexed("name"));
+        assert!(!s.is_indexed("nope"));
+        assert_eq!(s.indexed_field_names().collect::<Vec<_>>(), vec!["price"]);
     }
 
     #[test]
-    fn a_bare_type_name_parses() {
+    fn indexed_field_keeps_its_type_through_get_and_fields() {
+        let s = AttrSchema::new().indexed_field("price", AttrType::Number);
+        assert_eq!(s.get("price"), Some(AttrType::Number));
+        assert_eq!(
+            s.fields().collect::<Vec<_>>(),
+            vec![("price", AttrType::Number)]
+        );
+    }
+
+    #[test]
+    fn a_schema_with_no_indexed_field_serializes_byte_identical_to_before() {
+        let s = AttrSchema::new()
+            .field("price", AttrType::Number)
+            .field("tags", AttrType::TextSet);
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"price":"number","tags":"set<string>"}"#
+        );
+    }
+
+    #[test]
+    fn an_indexed_field_serializes_as_an_object_and_round_trips() {
+        let s = AttrSchema::new().indexed_field("price", AttrType::Number);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"price":{"type":"number","indexed":true}}"#);
+        let back: AttrSchema = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn the_bare_string_wire_form_from_before_indexing_existed_still_parses() {
         let back: AttrSchema = serde_json::from_str(r#"{"price":"number"}"#).unwrap();
+        assert!(!back.is_indexed("price"));
         assert_eq!(back.get("price"), Some(AttrType::Number));
+    }
+
+    #[test]
+    fn a_detailed_field_with_indexed_false_parses_as_not_indexed() {
+        let back: AttrSchema =
+            serde_json::from_str(r#"{"price":{"type":"number","indexed":false}}"#).unwrap();
+        assert!(!back.is_indexed("price"));
     }
 }

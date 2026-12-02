@@ -443,6 +443,8 @@ pub(crate) async fn run(
                 m.indexes.retain(|id, _| live_set.contains(id.as_str()));
                 m.sparse_indexes
                     .retain(|id, _| live_set.contains(id.as_str()));
+                m.attr_indexes
+                    .retain(|id, _| live_set.contains(id.as_str()));
                 true
             })
             .await?;

@@ -10,6 +10,25 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Added
+
+- Attribute indexes. A field declared with `indexed_field` (Python:
+  `Schema(indexed=...)`) gets an index per segment, built by
+  `Namespace::index_attrs` (`index_attrs()` in Python), that `filter`,
+  `query_with` and `query_sparse` read to skip the attribute reads of rows that
+  cannot match. The answer is the same with or without it. It helps when a
+  filter matches few rows and costs extra reads when it matches many. New
+  object `attr-idx-<n>.bin` (magic `ITZT`), `GcReport` and `inspect` fields for
+  it, and `ItzmaError::CorruptAttrIndex`. No format level changes.
+- `attr-indexes` synthetic dataset and an `attr_index` example that counts
+  requests and bytes with and without the index and writes `demo-results.json`.
+
+### Compatibility
+
+- A namespace created with an indexed field cannot be opened by 0.3.x, which
+  refuses an object-form field in `schema.json`. A namespace with no indexed
+  field is unchanged and opens in every release.
+
 ## [0.3.1] - 2026-11-28
 
 ### Fixed

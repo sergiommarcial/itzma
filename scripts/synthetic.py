@@ -369,6 +369,95 @@ def build_segment_format_3(directory: Path, size: str, rng: random.Random) -> Bu
     )
 
 
+ATTR_INDEX_DIM = 4
+ATTR_INDEX_ROWS = {"small": 2_000, "full": 50_000}
+ATTR_INDEX_VALUES = 1_000
+ATTR_INDEX_SCHEMA = {
+    "unique": {"type": "string", "indexed": True},
+    "by1000": {"type": "string", "indexed": True},
+    "by10": {"type": "string", "indexed": True},
+    "price": {"type": "number", "indexed": True},
+    "filler": "string",
+}
+
+
+def build_attr_indexes(directory: Path, size: str, rng: random.Random) -> Built:
+    """Rows whose indexed attributes have cardinality 1:1, 1,000 and 10, and a price range.
+
+    Every value is assigned from a shuffle, so no attribute follows the id
+    order and a block's zone map cannot rule it out. `filler` is incompressible
+    and not indexed, which makes reading a row's attributes cost real bytes.
+    `predicates.json` lists one filter per attribute with the count it must
+    return, worked out here without the filter.
+    """
+    count = ATTR_INDEX_ROWS[size]
+    slots = list(range(count))
+    rng.shuffle(slots)
+    prices = [round(rng.uniform(0.0, 1000.0), 2) for _ in range(count)]
+    rows = []
+    for number in range(count):
+        slot = slots[number]
+        rows.append(
+            {
+                "id": f"item-{number:08d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(ATTR_INDEX_DIM)],
+                "attrs": {
+                    "unique": f"u-{slot:08d}",
+                    "by1000": f"k-{slot % ATTR_INDEX_VALUES:04d}",
+                    "by10": f"t-{slot % 10}",
+                    "price": prices[number],
+                    "filler": "".join(f"{rng.randrange(65536):04x}" for _ in range(60)),
+                },
+            }
+        )
+    write_jsonl(directory / "docs.jsonl", rows)
+
+    def equals(field: str, value: str) -> dict:
+        return {"Text": {"field": field, "op": "Eq", "value": value}}
+
+    def matching(test: Callable[[dict], bool]) -> int:
+        return sum(1 for row in rows if test(row["attrs"]))
+
+    cut = 50.0
+    predicates = [
+        {
+            "name": "unique-eq",
+            "field": "unique",
+            "cardinality": count,
+            "predicate": equals("unique", f"u-{count // 2:08d}"),
+            "expected": matching(lambda a: a["unique"] == f"u-{count // 2:08d}"),
+        },
+        {
+            "name": "by1000-eq",
+            "field": "by1000",
+            "cardinality": ATTR_INDEX_VALUES,
+            "predicate": equals("by1000", "k-0007"),
+            "expected": matching(lambda a: a["by1000"] == "k-0007"),
+        },
+        {
+            "name": "by10-eq",
+            "field": "by10",
+            "cardinality": 10,
+            "predicate": equals("by10", "t-3"),
+            "expected": matching(lambda a: a["by10"] == "t-3"),
+        },
+        {
+            "name": "price-range",
+            "field": "price",
+            "cardinality": None,
+            "predicate": {"Number": {"field": "price", "op": "Lt", "value": cut}},
+            "expected": matching(lambda a: a["price"] < cut),
+        },
+    ]
+    (directory / "predicates.json").write_text(
+        json.dumps(predicates, indent=2, sort_keys=True) + "\n"
+    )
+    (directory / "schema.json").write_text(
+        json.dumps(ATTR_INDEX_SCHEMA, indent=2, sort_keys=True) + "\n"
+    )
+    return Built(files=("docs.jsonl", "predicates.json", "schema.json"), rows=len(rows))
+
+
 SPARSE_DIM = 4
 SPARSE_ROWS = {"small": 400, "full": 100_000}
 SPARSE_QUERIES = {"small": 10, "full": 100}
@@ -671,6 +760,13 @@ REGISTRY: tuple[Dataset, ...] = (
         since="0.3.1",
         summary="A widening HNSW query resumes its walk instead of starting a fresh search",
         test_only="same rows as a fresh search, speedup not measured; unit tests in `src/index/hnsw.rs`",
+    ),
+    Dataset(
+        name="attr-indexes",
+        since="0.4.0",
+        summary="Rows whose indexed attributes have 1:1, 1,000 and 10 distinct values and a price range, with the count each filter must return, for attribute indexes",
+        build=build_attr_indexes,
+        shown_by="crates/itzma-core/examples/attr_index.rs",
     ),
 )
 

@@ -336,6 +336,7 @@ async fn a_new_manifest_has_exactly_the_known_fields() {
     assert_eq!(
         keys,
         [
+            "attr_indexes",
             "format_version",
             "indexes",
             "live_segments",

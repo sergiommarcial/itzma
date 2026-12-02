@@ -24,7 +24,7 @@
 //! `top_k` live rows are in hand, so an unshadowed query reads about `top_k`
 //! ids, not one per matching row.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -33,6 +33,8 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
+use crate::attr_index;
+use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
@@ -120,12 +122,29 @@ pub(crate) struct Query<'a> {
     /// Parsed structures kept between queries, if the handle has a
     /// decoded cache.
     pub(crate) decoded: Option<&'a DecodedRef>,
+    /// The namespace's attribute schema, to know which fields are indexed.
+    pub(crate) attrs: &'a AttrSchema,
+}
+
+impl Query<'_> {
+    /// The filter, but only when an attribute index could narrow it, decided
+    /// from field names alone with no I/O.
+    fn resolvable_filter(&self) -> Option<&Predicate> {
+        let predicate = self.filter?;
+        let indexed: BTreeSet<&str> = self.attrs.indexed_field_names().collect();
+        attr_index::could_resolve(predicate, &indexed).then_some(predicate)
+    }
 }
 
 /// What the manifest's live segments turn into.
 enum Step<'a> {
     /// A segment with a sparse index.
-    Indexed { id: &'a str, generation: u32 },
+    Indexed {
+        id: &'a str,
+        generation: u32,
+        /// The generation of the segment's attribute index, if it has one.
+        attr_generation: Option<u32>,
+    },
     /// A run of consecutive segments without one.
     Flat(&'a [String]),
 }
@@ -142,6 +161,10 @@ struct Indexed<'a> {
     segment: RangedSegment<'a>,
     index_path: Path,
     dir: Arc<TermDirectory>,
+    /// The predicate's superset of matching rows in this segment, resolved
+    /// once when the source opens. `None` when there is no filter, no
+    /// attribute index for this segment, or the predicate did not resolve.
+    attr_candidates: Option<Vec<u32>>,
 }
 
 /// Where a hit's attributes are: already in memory, or in the data object.
@@ -174,6 +197,7 @@ fn plan<'a>(manifest: &'a Manifest) -> Vec<Step<'a>> {
             steps.push(Step::Indexed {
                 id,
                 generation: entry.generation,
+                attr_generation: manifest.attr_indexes.get(id).map(|e| e.generation),
             });
             run_start = at + 1;
         }
@@ -236,7 +260,11 @@ async fn open_sources<'a>(q: &Query<'a>, steps: Vec<Step<'a>>) -> Result<Vec<Sou
 
 async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Source<'a>> {
     match *step {
-        Step::Indexed { id, generation } => {
+        Step::Indexed {
+            id,
+            generation,
+            attr_generation,
+        } => {
             let segment = RangedSegment::open(
                 q.store,
                 q.namespace,
@@ -263,10 +291,20 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Source<'a>> {
                 }
                 None => Arc::new(load().await?.0),
             };
+            let attr_candidates = match (attr_generation, q.resolvable_filter()) {
+                (Some(attr_gen), Some(predicate)) => {
+                    let path = attr_index::attr_index_path(q.namespace, id, attr_gen);
+                    let idx =
+                        attr_index::open(q.store, q.budget, &path, segment.doc_count()).await?;
+                    attr_index::index_candidates(predicate, &idx)
+                }
+                _ => None,
+            };
             Ok(Source::Indexed(Box::new(Indexed {
                 segment,
                 index_path,
                 dir,
+                attr_candidates,
             })))
         }
         Step::Flat(ids) => Ok(Source::Flat(Arc::new(
@@ -358,6 +396,18 @@ async fn evaluate_indexed(
             .zip(live)
             .filter_map(|(((row, score), id), live)| live.then_some((*row, *score, id)))
             .collect();
+        // An attribute index's superset drops rows that cannot match before
+        // any attribute is read.
+        let survivors: Vec<(u32, f32, String)> = match &source.attr_candidates {
+            Some(candidates) => {
+                let allowed: std::collections::HashSet<u32> = candidates.iter().copied().collect();
+                survivors
+                    .into_iter()
+                    .filter(|(row, _, _)| allowed.contains(row))
+                    .collect()
+            }
+            None => survivors,
+        };
         // The attributes are fetched once per chunk for the live rows only, and
         // stay on the hit so `finish` does not fetch them again.
         let rows: Vec<u32> = survivors.iter().map(|(row, _, _)| *row).collect();

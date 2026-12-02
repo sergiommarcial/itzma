@@ -604,3 +604,120 @@ async fn an_indexed_query_scores_in_a_fixed_order_and_matches_the_flat_bits() {
         assert_eq!(indexed, flat, "run {run}");
     }
 }
+
+fn indexed_schema() -> itzma_core::Schema {
+    schema(1, Metric::L2).with_attrs(
+        itzma_core::AttrSchema::new()
+            .indexed_field("price", itzma_core::AttrType::Number)
+            .field("filler", itzma_core::AttrType::Text),
+    )
+}
+
+/// Like `sdoc`, but with `price` (indexed) and a large non-indexed `filler`
+/// field, and a term every document shares (at a weight scrambled by `rng`,
+/// so the ranking's row order is decorrelated from insertion order the way
+/// a real corpus's term weights are, not tied and broken by row number)
+/// so a sparse query over the whole segment always has candidates to filter.
+fn priced_sdoc(id: &str, price: f64, rng: &mut Lcg) -> Document {
+    let weight = 1.0 + rng.next_f32().abs();
+    Document {
+        id: id.into(),
+        vector: vec![1.0],
+        attrs: Some(serde_json::json!({"price": price, "filler": "x".repeat(1000)})),
+        sparse: Some(vec![(1, weight)]),
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_sparse_query_through_an_attribute_index_matches_the_naive_answer() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", indexed_schema())
+        .await
+        .unwrap();
+    let mut rng = Lcg(3);
+    let docs: Vec<Document> = (0..300)
+        .map(|i| priced_sdoc(&format!("d{i:04}"), f64::from(i % 10), &mut rng))
+        .collect();
+    ns.upsert(docs.clone()).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.index_sparse(&IndexSparseOptions::default())
+        .await
+        .unwrap();
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+
+    let mut matching: Vec<String> = docs
+        .iter()
+        .filter(|d| d.attrs.as_ref().is_some_and(|a| a["price"] == 7.0))
+        .map(|d| d.id.clone())
+        .collect();
+    matching.sort();
+    let predicate = itzma_core::Predicate::number("price", itzma_core::Compare::Eq, 7.0);
+    let options = SparseQueryOptions::default().filter(Some(predicate));
+    let mut got = ns
+        .query_sparse(&vec![(1, 1.0)], 100, &options)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.id)
+        .collect::<Vec<_>>();
+    got.sort();
+    assert_eq!(got, matching);
+}
+
+/// Builds and compacts the same 2000-document, heavy-attrs, sparse-indexed
+/// namespace over a fresh `CountingStore`, so a test can measure exactly one
+/// call's bytes.
+async fn heavy_indexed_namespace(store: Arc<CountingStore>) -> Namespace {
+    let ns = Namespace::create(store as Arc<dyn ObjectStore>, "docs", indexed_schema())
+        .await
+        .unwrap()
+        .with_fetch_policy(itzma_core::FetchPolicy::local());
+    let mut rng = Lcg(9);
+    let docs: Vec<Document> = (0..2000)
+        .map(|i| priced_sdoc(&format!("d{i:04}"), f64::from(i % 100), &mut rng))
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.index_sparse(&IndexSparseOptions::default())
+        .await
+        .unwrap();
+    ns
+}
+
+#[tokio::test]
+async fn a_filtered_sparse_query_through_an_attribute_index_reads_fewer_bytes_than_without_it() {
+    let predicate = itzma_core::Predicate::number("price", itzma_core::Compare::Eq, 7.0);
+    let options = SparseQueryOptions::default().filter(Some(predicate));
+    let query = vec![(1, 1.0)];
+
+    let without_index = Arc::new(CountingStore::default());
+    let ns = heavy_indexed_namespace(without_index.clone()).await;
+    without_index.reset();
+    let hits = ns.query_sparse(&query, 5, &options).await.unwrap();
+    assert_eq!(hits.len(), 5);
+    let bytes_without = without_index.bytes();
+
+    let with_index = Arc::new(CountingStore::default());
+    let ns = heavy_indexed_namespace(with_index.clone()).await;
+    ns.index_attrs(&itzma_core::IndexAttrsOptions::default())
+        .await
+        .unwrap();
+    with_index.reset();
+    let hits = ns.query_sparse(&query, 5, &options).await.unwrap();
+    assert_eq!(hits.len(), 5);
+    for hit in &hits {
+        assert_eq!(hit.attrs.as_ref().unwrap()["price"], 7.0);
+    }
+    let bytes_with = with_index.bytes();
+
+    // Every document shares term 1, so the ranking walks far down (in
+    // growing chunks) before finding 5 that also match `price` (1/100 of
+    // the rows). `ids_of`/unshadowing cost is unaffected by pruning and
+    // dominates, so the saving is real but modest: only `attrs_of` shrinks.
+    assert!(
+        bytes_with < bytes_without * 9 / 10,
+        "with an attribute index: {bytes_with} bytes; without: {bytes_without} bytes"
+    );
+}
