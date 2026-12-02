@@ -53,7 +53,7 @@ Rust: add `itzma-core` from crates.io. Python: `pip install itzma` (wheels for m
 
 ```toml
 [dependencies]
-itzma-core = "0.3"
+itzma-core = "0.4"
 object_store = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
