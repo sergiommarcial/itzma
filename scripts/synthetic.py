@@ -60,6 +60,9 @@ class Dataset:
     # The demo (or test) that reads a built dataset, a path from the repo root.
     # Release metadata and the drift checks point at it.
     shown_by: str = ""
+    # The README section that describes the functionality, checked by
+    # `readme_check.py`. A test only entry has none.
+    readme: str = ""
 
     def __post_init__(self) -> None:
         if (self.build is None) == (not self.test_only):
@@ -70,6 +73,8 @@ class Dataset:
             raise SyntheticError(f"{self.name}: a built dataset names the demo that reads it")
         if self.test_only and self.shown_by:
             raise SyntheticError(f"{self.name}: a test only entry has no demo")
+        if self.build is not None and not self.readme:
+            raise SyntheticError(f"{self.name}: a built dataset names the README section for it")
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -551,6 +556,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Typed attributes with skewed values for filters: a rare tag, a common tag, a price range",
         build=build_filters,
         shown_by="py-itzma/demos/filters.py",
+        readme="Filtering",
     ),
     Dataset(
         name="wal-keys",
@@ -558,6 +564,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Keyed writes with repeated ids, retried keys and ids of 1 and 512 bytes, for the WAL, idempotency keys and fences",
         build=build_wal_keys,
         shown_by="py-itzma/demos/wal_keys.py",
+        readme="Writing",
     ),
     Dataset(
         name="bounded-reads",
@@ -565,6 +572,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="A namespace bigger than a low read budget, for bounded reads and read-your-writes",
         build=build_bounded_reads,
         shown_by="py-itzma/demos/bounded_reads.py",
+        readme="Caching and read budgets",
     ),
     Dataset(
         name="compaction-shadowing",
@@ -572,6 +580,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Writes with overlapping id ranges and deletes, so compaction and merges have newer data shadowing older",
         build=build_compaction_shadowing,
         shown_by="py-itzma/demos/compaction_shadowing.py",
+        readme="Compaction, garbage collection and maintenance",
     ),
     Dataset(
         name="lifecycle",
@@ -579,6 +588,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Overlapping writes and deletes for a namespace's whole life: compaction, GC, a lost manifest, recovery and inspect",
         build=build_lifecycle,
         shown_by="crates/itzma-core/examples/lifecycle.rs",
+        readme="Compaction, garbage collection and maintenance",
     ),
     Dataset(
         name="columnar-ingest",
@@ -586,6 +596,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="The same rows as dicts, numpy columns, an Arrow table and a streamed Arrow reader, for columnar ingest and the Python bridge's input",
         build=build_columnar_ingest,
         shown_by="py-itzma/demos/columnar_ingest.py",
+        readme="Writing",
     ),
     Dataset(
         name="segment-format-3",
@@ -593,6 +604,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Every attribute type with missing values, sorted by price and shuffled, with the count each filter must return, for typed columns and zone maps",
         build=build_segment_format_3,
         shown_by="crates/itzma-core/examples/segment_format.rs",
+        readme="Storage layout and formats",
     ),
     Dataset(
         name="sparse-vectors",
@@ -600,6 +612,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows with a sparse vector whose terms follow a Zipf law, so a few terms overlap almost everywhere, and sparse queries",
         build=build_sparse_vectors,
         shown_by="py-itzma/demos/sparse_vectors.py",
+        readme="Sparse vectors",
     ),
     Dataset(
         name="ann-clusters",
@@ -607,6 +620,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Gaussian clusters in 128 dimensions with each query's true nearest neighbours, to measure the recall of SQ8 and HNSW",
         build=build_ann_clusters,
         shown_by="py-itzma/demos/ann_recall.py",
+        readme="Indexing",
     ),
     Dataset(
         name="zipf-queries",
@@ -614,6 +628,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows and a Zipf query log, where a few queries repeat all the time, for the fetch planner, the RAM cache, the decoded cache and the compute pool",
         build=build_zipf_queries,
         shown_by="crates/itzma-core/examples/caches.rs",
+        readme="Caching and read budgets",
     ),
     Dataset(
         name="flat-search",
@@ -621,6 +636,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Small sets for each metric with ties, a zero vector and huge and near-zero values, for flat search and the kernels",
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
+        readme="Querying",
     ),
     Dataset(
         name="store-blobs",
@@ -628,6 +644,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Blobs sized on the edges of a multipart part and of two parts, with ranged and suffix reads on those edges, for the store adapters and the conformance suite",
         build=build_store_blobs,
         shown_by="crates/itzma-core/examples/store_blobs.rs",
+        readme="Storage backends",
     ),
     Dataset(
         name="small-batches",
@@ -635,6 +652,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Many small writes, one WAL object each, for the maintenance lease, bounded staleness and the IO gate",
         build=build_small_batches,
         shown_by="py-itzma/demos/small_batches.py",
+        readme="Compaction, garbage collection and maintenance",
     ),
     Dataset(
         name="sparse-score-order",
