@@ -13,8 +13,9 @@
 //! needs it, and the vector matrix is never read. A run of version 1 segments
 //! has no blocks and is decoded whole.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use futures::future::try_join_all;
@@ -25,37 +26,83 @@ use serde_json::Value;
 use crate::attr_index;
 use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
-use crate::columnar::Bitmap;
+use crate::columnar::{Bitmap, IdColumn};
 use crate::decoded::DecodedRef;
 use crate::error::Result;
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::{Layer, NewestWins};
 use crate::manifest::AttrIndexEntry;
 use crate::predicate::{Passes, Predicate, Tri};
-use crate::segment::{BLOCK_ROWS, RangedSegment};
+use crate::segment::BLOCK_ROWS;
+use crate::segment::{RangedSegment, Stored, WindowAttrs};
+use crate::sparse::SparseRows;
+use crate::wal;
 
-/// Requests in flight at once when the segments are opened.
-const FETCH_CONCURRENCY: usize = 16;
+/// The most stored bytes of ids and attributes one forward source reads at a
+/// time.
+pub(crate) const SCAN_WINDOW_MAX: u64 = 1 << 20;
+
+/// Bytes of ids and attributes each of `sources` forward sources reads at a
+/// time under a `budget`: a quarter of it split between them, leaving room
+/// for each source's document window and tombstone window together with the
+/// slice of winners and vectors charged to the same budget, and at most
+/// [`SCAN_WINDOW_MAX`]. A source always reads at least one block, whatever
+/// this says. The fetch planner may round a window's reads up to its
+/// alignment (`object_store()`: 64 KiB per section), which this does not
+/// count.
+pub(crate) fn window_bytes(budget: u64, sources: usize) -> u64 {
+    let sources = u64::try_from(sources.max(1)).unwrap_or(u64::MAX);
+    (budget / sources.saturating_mul(4)).min(SCAN_WINDOW_MAX)
+}
+
+/// How a segment source reads its blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// One block at a time, through the decoded cache when the handle has
+    /// one, attributes parsed as read: a `filter` page.
+    Page,
+    /// Windows of about `window_bytes` of ids and attributes, nothing kept,
+    /// attributes left as stored until a row wins: a scan.
+    Forward { window_bytes: u64 },
+}
+
+/// A document's attributes, parsed or still as stored.
+pub(crate) enum Attrs {
+    Parsed(Option<Value>),
+    /// As stored, a view of the fetched window: JSON or a row of a column
+    /// block. Rebuilt only if the row wins.
+    Stored(Stored),
+}
 
 /// What one source holds for one id.
 pub(crate) enum Body {
-    Doc(Option<Value>),
-    /// A row the scan's predicate cannot match, known from its block's zone
-    /// map or its columns: its id is read so it still shadows an older
-    /// source's copy, and its attributes are not.
-    NonMatchingDoc,
+    Doc(Attrs),
     Tombstone,
+    /// A document this source holds, proven by [`attr_index::index_candidates`]'s
+    /// superset guarantee not to match the predicate, without its
+    /// attributes ever having been fetched. Occupies the id in the merge —
+    /// so a newer source's real, current value still shadows an older
+    /// source's stale match — but is never itself a winner.
+    NonMatchingDoc,
 }
 
 pub(crate) struct Entry {
     pub(crate) id: String,
     pub(crate) body: Body,
+    /// The row of a document in its version 2 or 3 segment, where its vector and
+    /// sparse vector are; `None` for a tombstone or a layer's document.
+    pub(crate) row: Option<u32>,
 }
 
 /// A live document the merge decided on: the newest copy of its id.
 pub(crate) struct Winner {
+    /// The source it came from, oldest first.
+    pub(crate) source: usize,
     pub(crate) id: String,
-    pub(crate) attrs: Option<Value>,
+    pub(crate) attrs: Attrs,
+    /// Its row in that source's segment, if the source is one.
+    pub(crate) row: Option<u32>,
 }
 
 /// What a merge reads, against one manifest.
@@ -65,24 +112,30 @@ pub(crate) struct Open<'a> {
     pub(crate) dim: usize,
     pub(crate) budget: &'a ReadBudget,
     pub(crate) policy: &'a FetchPolicy,
+    /// Each segment's attribute index generation, by id, if the manifest
+    /// names one.
+    pub(crate) attr_indexes: &'a BTreeMap<String, AttrIndexEntry>,
+    pub(crate) attrs: &'a AttrSchema,
     /// Parsed structures kept between queries, if the handle has a
     /// decoded cache.
     pub(crate) decoded: Option<&'a DecodedRef>,
-    pub(crate) after: Option<&'a str>,
-    /// The predicate a filter page applies, if any. With one, a version 3
-    /// segment's blocks are judged by their zone maps before any attribute is
-    /// read.
+    /// Only for attribute-index pruning; the merge never tests it itself.
     pub(crate) predicate: Option<&'a Predicate>,
-    /// The manifest's attribute indexes, by segment id.
-    pub(crate) attr_indexes: &'a std::collections::BTreeMap<String, AttrIndexEntry>,
-    /// The namespace's attribute schema, to know which fields are indexed.
-    pub(crate) attrs: &'a AttrSchema,
+    pub(crate) after: Option<&'a str>,
+    /// The merge ends at the first id past this one, reading nothing for
+    /// what lies beyond.
+    pub(crate) until: Option<&'a str>,
+    pub(crate) mode: Mode,
+    /// Open each segment's `sparse.bin`, for a scan that returns sparse
+    /// vectors.
+    pub(crate) with_sparse: bool,
 }
 
 impl Open<'_> {
-    /// The predicate, if an attribute index could narrow it: checked from
-    /// field names alone, so a predicate touching no indexed field never pays
-    /// for an index fetch.
+    /// The predicate, but only when it could possibly resolve through an
+    /// attribute index (`attr_index::could_resolve`, checked from field
+    /// names alone, no I/O) — the precheck that keeps a predicate touching
+    /// no indexed field from ever paying for an attr-idx fetch and decode.
     fn resolvable_predicate(&self) -> Option<&Predicate> {
         let predicate = self.predicate?;
         let indexed: BTreeSet<&str> = self.attrs.indexed_field_names().collect();
@@ -92,10 +145,25 @@ impl Open<'_> {
 
 /// A source of entries in strictly ascending id order.
 pub(crate) enum Source<'a> {
-    /// A version 2 or 3 segment, read a block at a time.
+    /// A version 2 or 3 segment, read a block (or a window) at a time.
     Segment(Box<SegmentSource<'a>>),
-    /// A version 1 run or the tail, in memory.
-    Layer { entries: VecDeque<Entry> },
+    /// A version 1 run or the tail, in memory. The layer is kept for the
+    /// winners' vectors and sparse vectors.
+    Layer {
+        layer: Arc<Layer>,
+        entries: VecDeque<Entry>,
+        /// The path errors about it name: the run's first segment's data
+        /// object, or the WAL prefix for the tail.
+        label: String,
+    },
+}
+
+/// Where a winner's vector and sparse vector are read from.
+pub(crate) enum Origin<'s, 'a> {
+    /// A version 2 or 3 segment and its `sparse.bin`, if the scan opened one.
+    Segment(&'s RangedSegment<'a>, Option<&'s SparseRows<'a>>),
+    /// A version 1 run or the tail, and the path errors about it name.
+    Layer(&'s Layer, &'s str),
 }
 
 /// One side of a segment (its documents, or its tombstones): the next block to
@@ -103,7 +171,7 @@ pub(crate) enum Source<'a> {
 pub(crate) struct Side {
     next_block: usize,
     blocks: usize,
-    buffer: VecDeque<Entry>,
+    buffer: Buffer,
     /// The last id this side produced, to check the segment really is sorted.
     last: Option<String>,
 }
@@ -115,27 +183,95 @@ impl Side {
     }
 }
 
+/// What one side holds from its last read.
+enum Buffer {
+    /// Entries one at a time: a page's block.
+    Entries(VecDeque<Entry>),
+    /// A forward window, held as read and turned into an entry only when it
+    /// is popped, so a source holds its window's bytes and not an `Entry`
+    /// per row.
+    Window(Window),
+}
+
+/// A forward window and the next row of it to hand out.
+struct Window {
+    ids: IdColumn,
+    /// The documents' attributes; `None` for a tombstone window.
+    attrs: Option<WindowAttrs>,
+    /// The segment row of the window's first row.
+    first_row: u32,
+    next: usize,
+}
+
+impl Buffer {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Entries(entries) => entries.is_empty(),
+            Self::Window(w) => w.next >= w.ids.len(),
+        }
+    }
+
+    fn front_id(&self) -> Option<&str> {
+        match self {
+            Self::Entries(entries) => entries.front().map(|e| e.id.as_str()),
+            Self::Window(w) => (w.next < w.ids.len()).then(|| w.ids.get(w.next)),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Entry> {
+        match self {
+            Self::Entries(entries) => entries.pop_front(),
+            Self::Window(w) => {
+                let at = w.next;
+                if at >= w.ids.len() {
+                    return None;
+                }
+                w.next += 1;
+                let id = w.ids.get(at).to_owned();
+                Some(match &w.attrs {
+                    Some(attrs) => Entry {
+                        id,
+                        body: Body::Doc(Attrs::Stored(attrs.get(at))),
+                        row: Some(
+                            w.first_row
+                                .saturating_add(u32::try_from(at).unwrap_or(u32::MAX)),
+                        ),
+                    },
+                    None => Entry {
+                        id,
+                        body: Body::Tombstone,
+                        row: None,
+                    },
+                })
+            }
+        }
+    }
+}
+
 pub(crate) struct SegmentSource<'a> {
     segment: RangedSegment<'a>,
+    sparse: Option<SparseRows<'a>>,
     docs: Side,
     tombstones: Side,
     after: Option<String>,
-    /// What the segment's zone maps say of the predicate for each block, on a
-    /// version 3 segment. A `Never` block is read for its ids only.
-    verdicts: Option<Vec<Tri>>,
-    /// The rows an attribute index says may match, ascending. Every row still
-    /// takes its place in the merge, so a newer copy of an id shadows an older
-    /// source's stale match, but only these rows' attributes are read; the
-    /// others are `NonMatchingDoc`.
+    mode: Mode,
+    /// The rows an attribute index says may match, ascending, on a page
+    /// only. Every row still takes its place in the merge, so a newer copy
+    /// of an id shadows an older source's stale match, but only these rows'
+    /// attributes are read; the others are `NonMatchingDoc`.
     candidates: Option<Vec<u32>>,
-    /// The predicate and the positions of the columns it reads, on a version 3
-    /// segment: a `Maybe` block is evaluated on those columns alone and only
-    /// the rows that match have their attributes read.
+    /// What the segment's zone maps say of the predicate for each block, on a
+    /// page of a version 3 segment. A `Never` block is read for its ids only,
+    /// like a row outside `candidates`.
+    verdicts: Option<Vec<Tri>>,
+    /// The predicate and the positions of the columns it reads, on a page of a
+    /// version 3 segment: a `Maybe` block is evaluated on those columns
+    /// alone and only the rows that match have their attributes read.
     evaluate: Option<Evaluate<'a>>,
 }
 
-/// What evaluating a `Maybe` block needs: the predicate, the positions of the
-/// columns it reads, and the scan's one planner for its `And`.
+/// What evaluating a `Maybe` block needs: the predicate, the positions of
+/// the columns it reads, and the scan's one planner for its `And`.
 struct Evaluate<'a> {
     predicate: &'a Predicate,
     fields: Vec<usize>,
@@ -147,7 +283,7 @@ impl Source<'_> {
     fn front_id(&self) -> Option<&str> {
         match self {
             Self::Layer { entries, .. } => entries.front().map(|e| e.id.as_str()),
-            Self::Segment(s) => match (front_id(&s.docs), front_id(&s.tombstones)) {
+            Self::Segment(s) => match (s.docs.buffer.front_id(), s.tombstones.buffer.front_id()) {
                 (Some(d), Some(t)) => Some(d.min(t)),
                 (d, t) => d.or(t),
             },
@@ -158,7 +294,7 @@ impl Source<'_> {
         match self {
             Self::Layer { entries, .. } => entries.pop_front(),
             Self::Segment(s) => {
-                let doc_first = match (front_id(&s.docs), front_id(&s.tombstones)) {
+                let doc_first = match (s.docs.buffer.front_id(), s.tombstones.buffer.front_id()) {
                     (Some(d), Some(t)) => d <= t,
                     (Some(_), None) => true,
                     (None, _) => false,
@@ -168,55 +304,100 @@ impl Source<'_> {
                 } else {
                     &mut s.tombstones
                 };
-                side.buffer.pop_front()
+                side.buffer.pop()
             }
         }
     }
 
-    /// Fetch the next block of any side that ran dry and still has blocks.
-    /// Nothing is fetched ahead.
+    /// Fetch the next block, or forward window, of any side that ran dry
+    /// and still has blocks. Nothing is fetched ahead: a read the merge
+    /// started and then stopped polling would hold its `GatedStore` permits
+    /// while the batch waits on the same gate for its vectors.
     async fn fill(&mut self) -> Result<()> {
         let Self::Segment(s) = self else {
             return Ok(());
         };
         let after = s.after.clone();
         while s.docs.ran_dry() {
-            let block = s.docs.next_block;
-            s.docs.next_block += 1;
-            let verdict = s.verdicts.as_ref().and_then(|v| v.get(block)).copied();
-            let entries = match (&s.candidates, verdict, &s.evaluate) {
-                (_, Some(Tri::Never), _) => non_matching_block(&s.segment, block).await?,
-                (candidates, Some(Tri::Maybe), Some(evaluate)) => {
-                    evaluated_block(&s.segment, evaluate, candidates.as_deref(), block).await?
+            match s.mode {
+                Mode::Page => {
+                    let block = s.docs.next_block;
+                    s.docs.next_block += 1;
+                    let verdict = s.verdicts.as_ref().and_then(|v| v.get(block)).copied();
+                    let entries = match (&s.candidates, verdict, &s.evaluate) {
+                        (_, Some(Tri::Never), _) => pruned_block(&s.segment, &[], block).await?,
+                        (candidates, Some(Tri::Maybe), Some(evaluate)) => {
+                            evaluated_block(&s.segment, evaluate, candidates.as_deref(), block)
+                                .await?
+                        }
+                        (None, ..) => s
+                            .segment
+                            .doc_block(block)
+                            .await?
+                            .into_iter()
+                            .zip(first_row(block)..)
+                            .map(|((id, attrs), row)| Entry {
+                                id,
+                                body: Body::Doc(Attrs::Parsed(attrs)),
+                                row: Some(row),
+                            })
+                            .collect::<Vec<_>>(),
+                        (Some(candidates), ..) => {
+                            pruned_block(&s.segment, candidates, block).await?
+                        }
+                    };
+                    push_sorted(
+                        &s.segment,
+                        &mut s.docs,
+                        entries.into_iter(),
+                        after.as_deref(),
+                    )?;
                 }
-                (None, ..) => s
-                    .segment
-                    .doc_block(block)
-                    .await?
-                    .into_iter()
-                    .map(|(id, attrs)| Entry {
-                        id,
-                        body: Body::Doc(attrs),
-                    })
-                    .collect(),
-                (Some(candidates), ..) => pruned_block(&s.segment, candidates, block).await?,
-            };
-            push_sorted(
-                &s.segment,
-                &mut s.docs,
-                entries.into_iter(),
-                after.as_deref(),
-            )?;
+                Mode::Forward { window_bytes } => {
+                    let segment = &s.segment;
+                    let blocks = window(&s.docs, window_bytes, |b| segment.id_attr_bytes(b));
+                    s.docs.next_block = blocks.end;
+                    let first = first_row(blocks.start);
+                    let read = s.segment.id_attr_window(blocks).await?;
+                    let window = Window {
+                        ids: read.ids,
+                        attrs: Some(read.attrs),
+                        first_row: first,
+                        next: 0,
+                    };
+                    push_window(&s.segment, &mut s.docs, window, after.as_deref())?;
+                }
+            }
         }
         while s.tombstones.ran_dry() {
-            let block = s.tombstones.next_block;
-            s.tombstones.next_block += 1;
-            let ids = s.segment.tombstone_block(block).await?;
-            let entries = ids.into_iter().map(|id| Entry {
-                id,
-                body: Body::Tombstone,
-            });
-            push_sorted(&s.segment, &mut s.tombstones, entries, after.as_deref())?;
+            match s.mode {
+                Mode::Page => {
+                    let block = s.tombstones.next_block;
+                    s.tombstones.next_block += 1;
+                    let ids = s.segment.tombstone_block(block).await?;
+                    let entries = ids.into_iter().map(|id| Entry {
+                        id,
+                        body: Body::Tombstone,
+                        row: None,
+                    });
+                    push_sorted(&s.segment, &mut s.tombstones, entries, after.as_deref())?;
+                }
+                Mode::Forward { window_bytes } => {
+                    let segment = &s.segment;
+                    let blocks = window(&s.tombstones, window_bytes, |b| {
+                        segment.tombstone_window_bytes(b)
+                    });
+                    s.tombstones.next_block = blocks.end;
+                    let ids = s.segment.tombstone_column(blocks).await?;
+                    let window = Window {
+                        ids,
+                        attrs: None,
+                        first_row: 0,
+                        next: 0,
+                    };
+                    push_window(&s.segment, &mut s.tombstones, window, after.as_deref())?;
+                }
+            }
         }
         Ok(())
     }
@@ -229,11 +410,32 @@ impl Source<'_> {
             Self::Layer { .. } => false,
         }
     }
+
+    /// The path errors about this source name.
+    fn label(&self) -> String {
+        match self {
+            Self::Segment(s) => s.segment.label(),
+            Self::Layer { label, .. } => label.clone(),
+        }
+    }
 }
 
-/// The id at the front of a side's buffer.
-fn front_id(side: &Side) -> Option<&str> {
-    side.buffer.front().map(|e| e.id.as_str())
+/// The row number of the first row of id block `block`.
+fn first_row(block: usize) -> u32 {
+    u32::try_from(block.saturating_mul(BLOCK_ROWS)).unwrap_or(u32::MAX)
+}
+
+/// The blocks of `side`'s next window: from its next block, as many as fit in
+/// `window_bytes` by `cost`, and always at least one.
+fn window(side: &Side, window_bytes: u64, cost: impl Fn(usize) -> u64) -> Range<usize> {
+    let start = side.next_block;
+    let mut end = start + 1;
+    let mut bytes = cost(start);
+    while end < side.blocks && bytes.saturating_add(cost(end)) <= window_bytes {
+        bytes += cost(end);
+        end += 1;
+    }
+    start..end
 }
 
 /// Buffer `entries` (one block, in order) that come after the cursor, checking
@@ -255,9 +457,42 @@ fn push_sorted(
         }
         side.last = Some(entry.id.clone());
         if after.is_none_or(|after| entry.id.as_str() > after) {
-            side.buffer.push_back(entry);
+            let Buffer::Entries(entries) = &mut side.buffer else {
+                return Err(segment.corrupt("a page read into a forward buffer"));
+            };
+            entries.push_back(entry);
         }
     }
+    Ok(())
+}
+
+/// Buffer a forward `window` (strictly ascending, which the window's read
+/// checked), after checking it continues past the side's last id and
+/// skipping its ids at or below the cursor: `push_sorted`'s rules, once per
+/// window instead of once per entry.
+fn push_window(
+    segment: &RangedSegment<'_>,
+    side: &mut Side,
+    mut window: Window,
+    after: Option<&str>,
+) -> Result<()> {
+    let len = window.ids.len();
+    if len == 0 {
+        side.buffer = Buffer::Window(window);
+        return Ok(());
+    }
+    if side
+        .last
+        .as_deref()
+        .is_some_and(|last| window.ids.get(0) <= last)
+    {
+        return Err(segment.corrupt("ids are not in ascending order"));
+    }
+    side.last = Some(window.ids.get(len - 1).to_owned());
+    if let Some(after) = after {
+        window.next = window.ids.partition_point(|id| id <= after);
+    }
+    side.buffer = Buffer::Window(window);
     Ok(())
 }
 
@@ -265,6 +500,7 @@ fn push_sorted(
 pub(crate) struct Merge<'a> {
     sources: Vec<Source<'a>>,
     heads: NewestWins<String>,
+    until: Option<String>,
 }
 
 impl<'a> Merge<'a> {
@@ -284,13 +520,18 @@ impl<'a> Merge<'a> {
         let (mut sources, tail) = futures::try_join!(open_sources(open, ids), tail)?;
         if !tail.is_empty() {
             let entries = layer_entries(&tail, open.after);
-            sources.push(Source::Layer { entries });
+            sources.push(Source::Layer {
+                layer: tail,
+                entries,
+                label: wal::wal_prefix(open.namespace).to_string(),
+            });
         }
-        // Every source's first block is read at the same time.
+        // Every source's first block or window is read at the same time.
         try_join_all(sources.iter_mut().map(Source::fill)).await?;
         let mut merge = Self {
             heads: NewestWins::with_capacity(sources.len()),
             sources,
+            until: open.until.map(str::to_owned),
         };
         merge.push_heads();
         Ok(merge)
@@ -302,9 +543,21 @@ impl<'a> Merge<'a> {
         let mut merge = Self {
             heads: NewestWins::with_capacity(sources.len()),
             sources,
+            until: None,
         };
         merge.push_heads();
         merge
+    }
+
+    /// A merge over one in-memory layer, its errors naming `label`.
+    #[cfg(test)]
+    pub(crate) fn of_layer(layer: Layer, label: &str) -> Self {
+        let entries = layer_entries(&layer, None);
+        Self::from_sources(vec![Source::Layer {
+            layer: Arc::new(layer),
+            entries,
+            label: label.to_string(),
+        }])
     }
 
     fn push_heads(&mut self) {
@@ -332,6 +585,9 @@ impl<'a> Merge<'a> {
             let Some((id, winner)) = self.heads.pop() else {
                 return Ok(None);
             };
+            if self.past_until(&id) {
+                return Ok(None);
+            }
             let entry = self.take(winner).await?;
             while let Some(older) = self.heads.pop_older(&id) {
                 self.take(older).await?;
@@ -339,10 +595,15 @@ impl<'a> Merge<'a> {
             if let Some(Entry {
                 id,
                 body: Body::Doc(attrs),
-                ..
+                row,
             }) = entry
             {
-                return Ok(Some(Winner { id, attrs }));
+                return Ok(Some(Winner {
+                    source: winner,
+                    id,
+                    attrs,
+                    row,
+                }));
             }
         }
     }
@@ -353,18 +614,60 @@ impl<'a> Merge<'a> {
     /// clone per row are most of what the merge costs there.
     async fn next_alone(&mut self) -> Result<Option<Winner>> {
         loop {
+            if self.sources[0]
+                .front_id()
+                .is_none_or(|id| self.past_until(id))
+            {
+                return Ok(None);
+            }
             let Some(entry) = self.sources[0].pop() else {
                 return Ok(None);
             };
             if self.sources[0].ran_dry() {
                 self.sources[0].fill().await?;
             }
-            if let Body::Doc(attrs) = entry.body {
-                return Ok(Some(Winner {
-                    id: entry.id,
-                    attrs,
-                }));
+            match entry.body {
+                Body::Doc(attrs) => {
+                    return Ok(Some(Winner {
+                        source: 0,
+                        id: entry.id,
+                        attrs,
+                        row: entry.row,
+                    }));
+                }
+                Body::NonMatchingDoc | Body::Tombstone => {}
             }
+        }
+    }
+
+    fn past_until(&self, id: &str) -> bool {
+        self.until.as_deref().is_some_and(|until| id > until)
+    }
+
+    /// Where source `at`'s winners' vectors and sparse vectors are.
+    pub(crate) fn origin(&self, at: usize) -> Origin<'_, 'a> {
+        match &self.sources[at] {
+            Source::Segment(s) => Origin::Segment(&s.segment, s.sparse.as_ref()),
+            Source::Layer { layer, label, .. } => Origin::Layer(layer, label),
+        }
+    }
+
+    /// Each source's label, by source number, for errors about stored
+    /// attributes parsed off the merge.
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.sources.iter().map(Source::label).collect()
+    }
+
+    /// A winner's attributes, parsed if they were left as stored.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::CorruptSegment`](crate::ItzmaError::CorruptSegment) for
+    /// stored attributes that are not JSON.
+    pub(crate) fn parse(&self, source: usize, attrs: Attrs) -> Result<Option<Value>> {
+        match attrs {
+            Attrs::Parsed(attrs) => Ok(attrs),
+            Attrs::Stored(stored) => stored.value(&self.sources[source].label()),
         }
     }
 
@@ -386,37 +689,175 @@ impl<'a> Merge<'a> {
     }
 }
 
-/// The first row of document block `block`.
-fn first_row(block: usize) -> u32 {
-    u32::try_from(block * BLOCK_ROWS).unwrap_or(u32::MAX)
+/// Every live segment as a source, in order, opened in parallel.
+async fn open_sources<'a>(open: &Open<'a>, ids: &'a [String]) -> Result<Vec<Source<'a>>> {
+    // Indexed by position, not mapped over borrowed values: see
+    // `query::open_sources` for why a closure whose parameter borrows is not
+    // provably `Send`.
+    let opened: Vec<Opened<'a>> = stream::iter(0..ids.len())
+        .map(|at| open_one(open, &ids[at]))
+        .buffered(FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    // One planner for the whole scan, so every segment's blocks teach the
+    // next block which conjunct rejects most.
+    let passes = Arc::new(
+        open.predicate
+            .map_or_else(|| Mutex::new(Passes::new(0)), Predicate::passes),
+    );
+    let mut sources = Vec::with_capacity(opened.len() + 1);
+    for (at, (segment, sparse)) in opened.into_iter().enumerate() {
+        // Only a page prunes: pruning resolves the segment's candidate rows
+        // up front, which a scan of the whole namespace has no use for, since
+        // it tests the predicate on every winner anyway.
+        let resolvable = match open.mode {
+            Mode::Page => open.resolvable_predicate(),
+            Mode::Forward { .. } => None,
+        };
+        let pruned = match (resolvable, open.attr_indexes.get(&ids[at])) {
+            (Some(predicate), Some(entry)) => {
+                let path = attr_index::attr_index_path(open.namespace, &ids[at], entry.generation);
+                let index =
+                    attr_index::open(open.store, open.budget, &path, segment.doc_count()).await?;
+                attr_index::index_candidates(predicate, &index)
+            }
+            _ => None,
+        };
+        let candidates = pruned.map(|mut rows| {
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        });
+        let verdicts = match (open.mode, open.predicate) {
+            (Mode::Page, Some(predicate)) => segment.block_verdicts(predicate).await?,
+            _ => None,
+        };
+        let evaluate = open
+            .predicate
+            .filter(|_| verdicts.is_some())
+            .and_then(|predicate| {
+                let mut names = BTreeSet::new();
+                predicate.fields_into(&mut names);
+                segment.field_positions(names).map(|fields| Evaluate {
+                    predicate,
+                    fields,
+                    passes: Arc::clone(&passes),
+                })
+            });
+        sources.push(segment_source(
+            segment,
+            sparse,
+            open.after,
+            open.until,
+            open.mode,
+            Pruning {
+                candidates,
+                verdicts,
+                evaluate,
+            },
+        ));
+    }
+    Ok(sources)
 }
 
-/// Document block `block` of a segment whose zone map rules the predicate out
-/// for every row: the ids alone, each `NonMatchingDoc`, so every row still
-/// shadows an older source's copy and none costs an attribute read.
-async fn non_matching_block(segment: &RangedSegment<'_>, block: usize) -> Result<Vec<Entry>> {
-    Ok(segment
-        .id_block(block)
-        .await?
-        .into_iter()
-        .map(|id| Entry {
+/// A segment and, for a scan that returns sparse vectors, its
+/// `sparse.bin`.
+type Opened<'a> = (RangedSegment<'a>, Option<SparseRows<'a>>);
+
+/// Segment `id` opened for ranged reads.
+async fn open_one<'a>(open: &Open<'a>, id: &str) -> Result<Opened<'a>> {
+    let segment = RangedSegment::open(
+        open.store,
+        open.namespace,
+        id,
+        open.dim,
+        open.budget,
+        open.policy,
+        open.decoded,
+    )
+    .await?;
+    let sparse = if open.with_sparse {
+        SparseRows::open(
+            open.store,
+            open.namespace,
             id,
-            body: Body::NonMatchingDoc,
+            segment.doc_count(),
+            open.budget,
+        )
+        .await?
+    } else {
+        None
+    };
+    Ok((segment, sparse))
+}
+
+/// Document block `block` of a pruned segment: every row's id, so each row
+/// keeps its place in the merge, and the attributes of the rows in
+/// `candidates` (ascending) only; the other rows are `NonMatchingDoc`,
+/// which an index's superset guarantee rules out. A block holding
+/// no candidate costs its id block alone; one holding some sends
+/// the id block and the attribute block together, as `doc_block` does.
+pub(crate) async fn pruned_block(
+    segment: &RangedSegment<'_>,
+    candidates: &[u32],
+    block: usize,
+) -> Result<Vec<Entry>> {
+    let first = first_row(block);
+    let end = u32::try_from(segment.doc_count())
+        .unwrap_or(u32::MAX)
+        .min(first.saturating_add(u32::try_from(BLOCK_ROWS).unwrap_or(u32::MAX)));
+    let wanted = &candidates
+        [candidates.partition_point(|&r| r < first)..candidates.partition_point(|&r| r < end)];
+    let (ids, attrs) = futures::try_join!(segment.id_block(block), async {
+        if wanted.is_empty() {
+            Ok(Vec::new())
+        } else {
+            segment.attrs_of(wanted).await
+        }
+    })?;
+    Ok(entries_of(ids, first, wanted, attrs))
+}
+
+/// Every row of a block as an entry: the rows in `wanted` (ascending, with
+/// their `attrs`) are documents, the others `NonMatchingDoc`.
+fn entries_of(
+    ids: Vec<String>,
+    first: u32,
+    wanted: &[u32],
+    attrs: Vec<Option<Value>>,
+) -> Vec<Entry> {
+    let mut matched = wanted.iter().copied().zip(attrs).peekable();
+    ids.into_iter()
+        .zip(first..)
+        .map(|(id, row)| {
+            let body = match matched.next_if(|(r, _)| *r == row) {
+                Some((_, attrs)) => Body::Doc(Attrs::Parsed(attrs)),
+                None => Body::NonMatchingDoc,
+            };
+            Entry {
+                id,
+                body,
+                row: Some(row),
+            }
         })
-        .collect())
+        .collect()
 }
 
 /// Document block `block` of a version 3 segment whose zone maps could not
-/// decide the predicate: its ids and only the columns the predicate reads are
-/// fetched, the rows that match get their attributes read, and every other row
-/// is `NonMatchingDoc`. A block no row of which matches costs its ids and those
-/// columns, not its attribute block.
+/// decide `predicate`: its ids
+/// and only the columns the predicate reads are fetched, the rows of those
+/// that match (among `candidates`, if an index narrowed them) get their
+/// attributes read whole, and every other row is `NonMatchingDoc`. A block no
+/// row of which matches costs its ids and those columns, not its attribute
+/// block.
 async fn evaluated_block(
     segment: &RangedSegment<'_>,
     evaluate: &Evaluate<'_>,
     candidates: Option<&[u32]>,
     block: usize,
 ) -> Result<Vec<Entry>> {
+    let first = first_row(block);
     let (ids, columns) = futures::try_join!(
         segment.id_block(block),
         segment.columns_of(block, &evaluate.fields)
@@ -424,7 +865,6 @@ async fn evaluated_block(
     if ids.len() != columns.rows() {
         return Err(segment.corrupt("an id block and its attribute block differ in length"));
     }
-    let first = first_row(block);
     let within = match candidates {
         None => Bitmap::full(ids.len()),
         Some(candidates) => {
@@ -449,134 +889,35 @@ async fn evaluated_block(
     } else {
         segment.attrs_of(&wanted).await?
     };
-    let mut matched = wanted.iter().copied().zip(attrs).peekable();
-    Ok(ids
-        .into_iter()
-        .zip(first..)
-        .map(|(id, row)| {
-            let body = match matched.next_if(|(r, _)| *r == row) {
-                Some((_, attrs)) => Body::Doc(attrs),
-                None => Body::NonMatchingDoc,
-            };
-            Entry { id, body }
-        })
-        .collect())
+    Ok(entries_of(ids, first, &wanted, attrs))
 }
 
-/// Document block `block` of a pruned segment: every row's id, so each row
-/// keeps its place in the merge, and the attributes of the rows in
-/// `candidates` (ascending) only; the other rows are `NonMatchingDoc`, which an
-/// index's superset guarantee rules out. A block holding no candidate costs its
-/// id block alone.
-async fn pruned_block(
-    segment: &RangedSegment<'_>,
-    candidates: &[u32],
-    block: usize,
-) -> Result<Vec<Entry>> {
-    let first = first_row(block);
-    let end = u32::try_from(segment.doc_count())
-        .unwrap_or(u32::MAX)
-        .min(first.saturating_add(u32::try_from(BLOCK_ROWS).unwrap_or(u32::MAX)));
-    let wanted = &candidates
-        [candidates.partition_point(|&r| r < first)..candidates.partition_point(|&r| r < end)];
-    let (ids, attrs) = futures::try_join!(segment.id_block(block), async {
-        if wanted.is_empty() {
-            Ok(Vec::new())
-        } else {
-            segment.attrs_of(wanted).await
-        }
-    })?;
-    let mut matched = wanted.iter().copied().zip(attrs).peekable();
-    Ok(ids
-        .into_iter()
-        .zip(first..)
-        .map(|(id, row)| {
-            let body = match matched.next_if(|(r, _)| *r == row) {
-                Some((_, attrs)) => Body::Doc(attrs),
-                None => Body::NonMatchingDoc,
-            };
-            Entry { id, body }
-        })
-        .collect())
+/// What narrows a page of one segment before its attributes are read.
+struct Pruning<'a> {
+    /// The rows an attribute index allows.
+    candidates: Option<Vec<u32>>,
+    /// The zone maps' verdict per block.
+    verdicts: Option<Vec<Tri>>,
+    /// The predicate and its columns, for evaluating a `Maybe` block.
+    evaluate: Option<Evaluate<'a>>,
 }
 
-/// Every live segment as a source, in order, opened in parallel.
-async fn open_sources<'a>(open: &Open<'a>, ids: &'a [String]) -> Result<Vec<Source<'a>>> {
-    // Indexed by position, not mapped over borrowed values: see
-    // `query::open_sources` for why a closure whose parameter borrows is not
-    // provably `Send`.
-    let opened: Vec<RangedSegment<'a>> = stream::iter(0..ids.len())
-        .map(|at| open_one(open, &ids[at]))
-        .buffered(FETCH_CONCURRENCY)
-        .try_collect()
-        .await?;
-    // One planner for the whole scan, so every segment's blocks teach the next
-    // block which conjunct rejects most.
-    let passes = Arc::new(
-        open.predicate
-            .map_or_else(|| Mutex::new(Passes::new(0)), Predicate::passes),
-    );
-    let mut sources = Vec::with_capacity(opened.len());
-    for (at, segment) in opened.into_iter().enumerate() {
-        let pruned = match (open.resolvable_predicate(), open.attr_indexes.get(&ids[at])) {
-            (Some(predicate), Some(entry)) => {
-                let path = attr_index::attr_index_path(open.namespace, &ids[at], entry.generation);
-                let index =
-                    attr_index::open(open.store, open.budget, &path, segment.doc_count()).await?;
-                attr_index::index_candidates(predicate, &index)
-            }
-            _ => None,
-        };
-        let candidates = pruned.map(|mut rows| {
-            rows.sort_unstable();
-            rows.dedup();
-            rows
-        });
-        let verdicts = match open.predicate {
-            Some(predicate) => segment.block_verdicts(predicate).await?,
-            None => None,
-        };
-        let evaluate = open
-            .predicate
-            .filter(|_| verdicts.is_some())
-            .and_then(|predicate| {
-                let mut names = BTreeSet::new();
-                predicate.fields_into(&mut names);
-                segment.field_positions(names).map(|fields| Evaluate {
-                    predicate,
-                    fields,
-                    passes: Arc::clone(&passes),
-                })
-            });
-        sources.push(segment_source(
-            segment, open.after, candidates, verdicts, evaluate,
-        ));
-    }
-    Ok(sources)
-}
-
-/// Segment `id` opened for ranged reads.
-async fn open_one<'a>(open: &Open<'a>, id: &str) -> Result<RangedSegment<'a>> {
-    RangedSegment::open(
-        open.store,
-        open.namespace,
-        id,
-        open.dim,
-        open.budget,
-        open.policy,
-        open.decoded,
-    )
-    .await
-}
-
-/// A version 2 or 3 segment read from its first block past `after`.
+/// A version 2 or 3 segment read from its first block past `after` up to its
+/// last block that can hold an id at or below `until`: a range scan never
+/// reads, nor holds, a window of a segment its range does not reach.
 fn segment_source<'a>(
     segment: RangedSegment<'a>,
+    sparse: Option<SparseRows<'a>>,
     after: Option<&str>,
-    candidates: Option<Vec<u32>>,
-    verdicts: Option<Vec<Tri>>,
-    evaluate: Option<Evaluate<'a>>,
+    until: Option<&str>,
+    mode: Mode,
+    pruning: Pruning<'a>,
 ) -> Source<'a> {
+    let Pruning {
+        candidates,
+        verdicts,
+        evaluate,
+    } = pruning;
     let (doc_start, tombstone_start) = match after {
         Some(after) => (
             segment.first_doc_block_after(after),
@@ -584,23 +925,41 @@ fn segment_source<'a>(
         ),
         None => (0, 0),
     };
+    let (doc_end, tombstone_end) = match until {
+        Some(until) => (
+            segment.doc_blocks_through(until),
+            segment.tombstone_blocks_through(until),
+        ),
+        None => (segment.doc_block_count(), segment.tombstone_block_count()),
+    };
+    let buffer = || match mode {
+        Mode::Page => Buffer::Entries(VecDeque::new()),
+        Mode::Forward { .. } => Buffer::Window(Window {
+            ids: IdColumn::default(),
+            attrs: None,
+            first_row: 0,
+            next: 0,
+        }),
+    };
     let docs = Side {
         next_block: doc_start,
-        blocks: segment.doc_block_count(),
-        buffer: VecDeque::new(),
+        blocks: doc_end,
+        buffer: buffer(),
         last: None,
     };
     let tombstones = Side {
         next_block: tombstone_start,
-        blocks: segment.tombstone_block_count(),
-        buffer: VecDeque::new(),
+        blocks: tombstone_end,
+        buffer: buffer(),
         last: None,
     };
     Source::Segment(Box::new(SegmentSource {
         segment,
+        sparse,
         docs,
         tombstones,
         after: after.map(str::to_owned),
+        mode,
         candidates,
         verdicts,
         evaluate,
@@ -632,13 +991,15 @@ fn layer_entries(layer: &Layer, after: Option<&str>) -> VecDeque<Entry> {
             if let Some(d) = docs.next() {
                 entries.push_back(Entry {
                     id: d.id.clone(),
-                    body: Body::Doc(d.attrs.clone()),
+                    body: Body::Doc(Attrs::Parsed(d.attrs.clone())),
+                    row: None,
                 });
             }
         } else if let Some(id) = tombstones.next() {
             entries.push_back(Entry {
                 id: id.to_owned(),
                 body: Body::Tombstone,
+                row: None,
             });
         }
     }
@@ -702,10 +1063,12 @@ mod tests {
                 ids.dedup();
                 ids.into_iter()
                     .map(|n| Entry {
+                        row: None,
                         id: format!("k{n:03}"),
                         body: match next(4) {
                             0 => Body::Tombstone,
-                            _ => Body::Doc(Some(serde_json::json!({ "n": n }))),
+                            1 => Body::NonMatchingDoc,
+                            _ => Body::Doc(Attrs::Parsed(Some(serde_json::json!({ "n": n })))),
                         },
                     })
                     .collect()
@@ -717,11 +1080,13 @@ mod tests {
         entries
             .iter()
             .map(|e| Entry {
+                row: e.row,
                 id: e.id.clone(),
                 body: match &e.body {
-                    Body::Doc(attrs) => Body::Doc(attrs.clone()),
-                    Body::NonMatchingDoc => Body::NonMatchingDoc,
+                    Body::Doc(Attrs::Parsed(attrs)) => Body::Doc(Attrs::Parsed(attrs.clone())),
+                    Body::Doc(Attrs::Stored(stored)) => Body::Doc(Attrs::Stored(stored.clone())),
                     Body::Tombstone => Body::Tombstone,
+                    Body::NonMatchingDoc => Body::NonMatchingDoc,
                 },
             })
             .collect()
@@ -735,7 +1100,11 @@ mod tests {
             let mut merge = Merge::from_sources(
                 sources
                     .into_iter()
-                    .map(|entries| Source::Layer { entries })
+                    .map(|entries| Source::Layer {
+                        layer: Arc::new(Layer::new()),
+                        entries,
+                        label: String::new(),
+                    })
                     .collect(),
             );
             let mut got = Vec::new();
@@ -746,7 +1115,7 @@ mod tests {
         }
     }
 
-    fn sample_layer(docs: usize, tombstones: usize) -> Layer {
+    fn forward_layer(docs: usize, tombstones: usize) -> Layer {
         let mut layer = Layer::new();
         for i in 0..docs {
             layer.apply(WalOp::Upsert(Document {
@@ -762,23 +1131,30 @@ mod tests {
         layer
     }
 
-    /// Every winner of a merge over one stored segment.
-    async fn winners(store: &InMemory, after: Option<&str>) -> Vec<(String, Option<Value>)> {
+    /// Every winner of a merge over one stored segment, attributes parsed.
+    async fn winners(
+        store: &InMemory,
+        mode: Mode,
+        after: Option<&str>,
+    ) -> Vec<(String, Option<Value>)> {
         let budget = ReadBudget::unlimited();
         let policy = FetchPolicy::local();
-        let indexes = std::collections::BTreeMap::new();
-        let schema = AttrSchema::new();
+        let attr_indexes = BTreeMap::new();
+        let attrs = AttrSchema::new();
         let open = Open {
             store,
             namespace: "ns",
             dim: 2,
             budget: &budget,
             policy: &policy,
+            attr_indexes: &attr_indexes,
+            attrs: &attrs,
             decoded: None,
-            after,
             predicate: None,
-            attr_indexes: &indexes,
-            attrs: &schema,
+            after,
+            until: None,
+            mode,
+            with_sparse: false,
         };
         let ids = vec!["seg".to_string()];
         let mut merge = Merge::open(&open, &ids, async { Ok(Arc::new(Layer::new())) })
@@ -786,28 +1162,33 @@ mod tests {
             .expect("open");
         let mut out = Vec::new();
         while let Some(winner) = merge.next().await.expect("next") {
-            out.push((winner.id, winner.attrs));
+            let attrs = merge.parse(winner.source, winner.attrs).expect("attrs");
+            out.push((winner.id, attrs));
         }
         out
     }
 
     #[tokio::test]
-    async fn page_blocks_read_every_document_past_the_cursor() {
+    async fn forward_windows_read_what_page_blocks_read() {
         let store = InMemory::new();
-        let layer = sample_layer(1000, 50);
-        let bytes = segment::encode_as(&layer, 2, 2).expect("encode");
+        let bytes = segment::encode_as(&forward_layer(1000, 50), 2, 2).expect("encode");
         store
             .put(&segment::segment_path("ns", "seg"), bytes.into())
             .await
             .expect("put");
         for after in [None, Some("d00600"), Some("d00999"), Some("e")] {
-            let want: Vec<(String, Option<Value>)> = layer
-                .sorted_docs()
-                .into_iter()
-                .filter(|d| after.is_none_or(|after| d.id.as_str() > after))
-                .map(|d| (d.id.clone(), d.attrs.clone()))
-                .collect();
-            assert_eq!(winners(&store, after).await, want, "after {after:?}");
+            let page = winners(&store, Mode::Page, after).await;
+            for window_bytes in [0, 1, 4_000, SCAN_WINDOW_MAX] {
+                let forward = winners(&store, Mode::Forward { window_bytes }, after).await;
+                assert_eq!(forward, page, "after {after:?}, window {window_bytes}");
+            }
         }
+    }
+
+    #[test]
+    fn window_bytes_clamps() {
+        assert_eq!(window_bytes(1 << 30, 1), SCAN_WINDOW_MAX);
+        assert_eq!(window_bytes(4_000, 10), 100);
+        assert_eq!(window_bytes(0, 0), 0);
     }
 }

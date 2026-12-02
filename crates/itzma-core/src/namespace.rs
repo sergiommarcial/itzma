@@ -37,6 +37,7 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::scan::{self, ScanOptions, ScanRange, ScanStream};
 use crate::schema_object;
 use crate::search::Hit;
 use crate::segment;
@@ -2035,6 +2036,108 @@ impl Namespace {
                 done => return done,
             }
         }
+    }
+
+    /// Read the whole namespace in id order, as a stream of batches of ids
+    /// and, as `options.columns` asks, attributes.
+    ///
+    /// The manifest is loaded once, the WAL tail folded once and every live
+    /// segment opened once; batches then come from one merge kept between
+    /// them, so a scan reads each block once however many batches it hands
+    /// out. The handle's read budget is renewed for every slice of up to
+    /// 1,024 rows a batch draws, so a namespace of any size can be scanned,
+    /// even under a filter that matches almost nothing, but a batch whose
+    /// vectors need more than the budget fails with
+    /// [`ItzmaError::ReadBudgetExceeded`]: lower `batch_rows`.
+    ///
+    /// The contract:
+    /// - Batches come in ascending id order, and no batch is empty.
+    /// - A scan is not a snapshot. If a segment it reads is collected under it
+    ///   (a merge and a [`gc`](Self::gc) ran), it reloads the manifest and
+    ///   carries on after the last id it handed out, so later rows can come
+    ///   from a newer state than earlier ones, as with paging
+    ///   [`filter`](Self::filter).
+    /// - Work advances only while the stream is polled; nothing runs in the
+    ///   background. Dropping the stream stops it.
+    /// - It reads through the store the handle was opened with, never the
+    ///   query store set by [`with_cache`](Self::with_cache) or the decoded
+    ///   cache, so a bulk read does not push out what queries keep warm. Its
+    ///   CPU work runs on the maintenance pool.
+    ///
+    /// # Errors
+    ///
+    /// Before any storage call: [`ItzmaError::InvalidQuery`] for a
+    /// `batch_rows` outside 1 to [`MAX_SCAN_BATCH_ROWS`](crate::scan::MAX_SCAN_BATCH_ROWS),
+    /// or a filter or [`AttrColumns::Fields`](crate::scan::AttrColumns::Fields)
+    /// on a namespace without an attribute schema; [`ItzmaError::UnknownAttr`]
+    /// and [`ItzmaError::AttrTypeMismatch`] for a filter or a field the schema
+    /// does not have. As stream items, ending the stream: the errors of
+    /// reading segments and the WAL, and [`ItzmaError::ReadBudgetExceeded`].
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() -> itzma_core::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use itzma_core::scan::ScanOptions;
+    /// use itzma_core::{Document, Metric, Namespace, Schema};
+    /// use futures::TryStreamExt;
+    /// use object_store::memory::InMemory;
+    ///
+    /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2)).await?;
+    /// let doc = |id: &str| Document { id: id.into(), vector: vec![0.0], attrs: None, sparse: None };
+    /// ns.upsert(vec![doc("b"), doc("a")]).await?;
+    ///
+    /// let batches: Vec<_> = ns.scan(ScanOptions::default())?.try_collect().await?;
+    /// assert_eq!(batches[0].ids, ["a", "b"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scan(&self, options: ScanOptions) -> Result<ScanStream> {
+        scan::validate(&options, &self.schema)?;
+        self.check_filter(&options.filter)?;
+        Ok(scan::start(scan::Owned {
+            store: Arc::clone(&self.store),
+            namespace: self.id.clone(),
+            schema: self.schema.clone(),
+            // A scan reads the store itself, never a cache, so alignment only
+            // widens its reads.
+            policy: self.fetch_policy.align(1),
+            read_budget: self.read_budget,
+            options,
+        }))
+    }
+
+    /// Up to `n` contiguous id ranges that together cover the namespace,
+    /// each holding about the same number of documents, to scan at the same
+    /// time: pass each to [`ScanOptions::range`] and run one
+    /// [`scan`](Self::scan) per range.
+    ///
+    /// The cuts come from the first id of each block in the live version 2
+    /// segments' directories, so this reads one header and one directory per
+    /// segment and no data. Version 1 segments and the WAL tail add no cuts,
+    /// and a namespace with fewer blocks than `n` gets fewer ranges; an empty
+    /// one gets a single unbounded range. Each range's scan loads its own
+    /// manifest, so the set is not a snapshot, as one scan is not.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidQuery`] for an `n` outside 1 to
+    /// [`MAX_SCAN_SPLITS`](crate::scan::MAX_SCAN_SPLITS), before any storage
+    /// call; the errors of loading the manifest and opening segments; and
+    /// [`ItzmaError::ReadBudgetExceeded`] if the headers and directories do not
+    /// fit the handle's read budget.
+    pub async fn scan_splits(&self, n: usize) -> Result<Vec<ScanRange>> {
+        let budget = ReadBudget::new(self.read_budget);
+        scan::split::splits(
+            &*self.store,
+            &self.id,
+            self.schema.dim,
+            &budget,
+            &self.read_policy,
+            n,
+        )
+        .await
     }
 
     /// Refuse a filter that cannot run, before any storage call.

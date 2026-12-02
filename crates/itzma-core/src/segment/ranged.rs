@@ -42,7 +42,7 @@ use super::zone::{ZoneEntry, decode_zone};
 use super::{MAGIC, Matrix, Reader, missing, segment_path};
 use crate::bloom::Bloom;
 use crate::budget::ReadBudget;
-use crate::columnar::Bitmap;
+use crate::columnar::{Bitmap, IdColumn};
 use crate::decoded::{DecodedRef, What};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::{self, FetchPolicy};
@@ -208,6 +208,39 @@ fn first_block_after(firsts: &[String], after: &str) -> usize {
     firsts
         .partition_point(|first| first.as_str() <= after)
         .saturating_sub(1)
+}
+
+/// Write `bytes`, little-endian `f32`s that start `offset` bytes into
+/// `dest`, into `dest`. A float a chunk boundary cuts in two is written a
+/// byte at a time, so the two halves may arrive in separate calls.
+fn put_le_f32(dest: &mut [f32], offset: usize, bytes: &[u8]) {
+    let mut at = offset;
+    let mut rest = bytes;
+    while !rest.is_empty() && !at.is_multiple_of(4) {
+        put_byte(dest, at, rest[0]);
+        at += 1;
+        rest = &rest[1..];
+    }
+    let whole = rest.len() / 4 * 4;
+    for (value, raw) in dest[at / 4..].iter_mut().zip(rest[..whole].chunks_exact(4)) {
+        *value = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    }
+    at += whole;
+    for &byte in &rest[whole..] {
+        put_byte(dest, at, byte);
+        at += 1;
+    }
+}
+
+/// Set byte `at % 4` of float `at / 4` of `dest`, bit for bit.
+fn put_byte(dest: &mut [f32], at: usize, byte: u8) {
+    let mut le = dest[at / 4].to_bits().to_le_bytes();
+    le[at % 4] = byte;
+    dest[at / 4] = f32::from_bits(u32::from_le_bytes(le));
+}
+
+fn blocks_through(firsts: &[String], until: &str) -> usize {
+    firsts.partition_point(|first| first.as_str() <= until)
 }
 
 impl<'a> RangedSegment<'a> {
@@ -397,6 +430,11 @@ impl<'a> RangedSegment<'a> {
 
     fn name(&self) -> String {
         self.path.to_string()
+    }
+
+    /// The segment's path, as errors about it name it.
+    pub(crate) fn label(&self) -> String {
+        self.name()
     }
 
     /// `fetch::execute` has no domain-specific "missing" error of its own
@@ -743,6 +781,16 @@ impl<'a> RangedSegment<'a> {
         blocks(self.tombstone_count)
     }
 
+    /// Each id block's first id and its number of rows, in block order: what
+    /// a range scan splits on, from the directory, no fetch.
+    pub(crate) fn block_firsts(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
+        self.directory
+            .id_firsts
+            .iter()
+            .enumerate()
+            .map(|(block, id)| (id.as_str(), Self::rows_in(self.doc_count, block)))
+    }
+
     /// The first id block that can hold an id above `after`. Blocks before it
     /// are all at or below `after`.
     pub(crate) fn first_doc_block_after(&self, after: &str) -> usize {
@@ -752,6 +800,17 @@ impl<'a> RangedSegment<'a> {
     /// The same for the tombstone blocks.
     pub(crate) fn first_tombstone_block_after(&self, after: &str) -> usize {
         first_block_after(&self.directory.tombstone_firsts, after)
+    }
+
+    /// How many id blocks, from the first, can hold an id at or below
+    /// `until`. Blocks from there on hold only ids above it.
+    pub(crate) fn doc_blocks_through(&self, until: &str) -> usize {
+        blocks_through(&self.directory.id_firsts, until)
+    }
+
+    /// The same for the tombstone blocks.
+    pub(crate) fn tombstone_blocks_through(&self, until: &str) -> usize {
+        blocks_through(&self.directory.tombstone_firsts, until)
     }
 
     /// The ids of the documents of one block, in id order. One request, and
@@ -905,6 +964,51 @@ impl<'a> RangedSegment<'a> {
                 start..start + row_len
             })
             .collect()
+    }
+
+    /// The exact vectors of `rows` written into `out`, a row-major matrix of
+    /// this segment's dimension: row `rows[i]` into `out`'s row `slots[i]`.
+    /// Decoded as the bytes arrive, so nothing but `out` and one response
+    /// chunk is held: a scan batch's vectors are not fetched into one buffer
+    /// and then copied into another. `out` is behind a lock so the sources of
+    /// one batch can fill it at the same time. The scan's path; the rerank
+    /// uses [`vectors_of`](Self::vectors_of).
+    ///
+    /// # Errors
+    ///
+    /// As for [`vectors_of`](Self::vectors_of); a slot past `out` is
+    /// [`ItzmaError::CorruptSegment`].
+    pub(crate) async fn vectors_into(
+        &self,
+        rows: &[u32],
+        slots: &[usize],
+        out: &StdMutex<&mut [f32]>,
+    ) -> Result<()> {
+        self.check_rows(rows)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let dim = self.dim;
+        {
+            let out = out.lock().unwrap_or_else(PoisonError::into_inner);
+            if slots.len() != rows.len() || slots.iter().any(|&s| (s + 1) * dim > out.len()) {
+                return Err(corrupt(&self.name(), "a vector slot is out of range"));
+            }
+        }
+        let planned = fetch::plan(self.policy, &self.vector_ranges(rows), self.data_size);
+        fetch::execute_into(
+            self.store,
+            self.budget,
+            &self.path,
+            planned,
+            |at, offset, bytes| {
+                let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                let slot = slots[at] * dim;
+                put_le_f32(&mut out[slot..slot + dim], offset, bytes);
+            },
+        )
+        .await
+        .map_err(|e| self.translate_missing(e))
     }
 
     /// Whether the segment holds `id` as a document, as a tombstone, or not at
@@ -1244,6 +1348,17 @@ pub(crate) struct DocWindow {
     pub(crate) vectors: Matrix,
 }
 
+/// The ids and attributes of a run of id blocks, read forward by a scan
+/// without the vector rows, and never kept by the segment. Held
+/// compactly, since a scan keeps one per source it reads: the ids in one
+/// [`IdColumn`], each row's attributes a span of its fetched block, so a row
+/// costs its id's bytes and twelve more, not a `String` and a `Bytes`.
+#[derive(Debug, Default)]
+pub(crate) struct IdAttrWindow {
+    pub(crate) ids: IdColumn,
+    pub(crate) attrs: WindowAttrs,
+}
+
 /// The attributes of a window's rows: its attribute blocks as read, one per
 /// id block, JSON rows as views of the fetched bytes or decoded columns.
 #[derive(Debug, Default)]
@@ -1318,6 +1433,13 @@ impl RangedSegment<'_> {
         span(&self.directory.tombstone_offsets, block)
     }
 
+    /// Stored bytes of id block `block` and its attribute block: what
+    /// [`id_attr_window`](Self::id_attr_window) reads for it.
+    pub(crate) fn id_attr_bytes(&self, block: usize) -> u64 {
+        let d = &self.directory;
+        span(&d.id_offsets, block) + span(&d.attr_offsets, block)
+    }
+
     /// Id blocks `blocks`, their attribute blocks and their vector rows,
     /// fetched together through the planner and charged to the budget. Unlike
     /// every other read here nothing is kept, by the segment or the decoded
@@ -1340,6 +1462,21 @@ impl RangedSegment<'_> {
             attrs,
             vectors,
         })
+    }
+
+    /// [`doc_window`](Self::doc_window) without the vector rows: id and
+    /// attribute blocks only, each section planned on its own, charged, and
+    /// never kept.
+    ///
+    /// # Errors
+    ///
+    /// As for [`doc_window`](Self::doc_window).
+    pub(crate) async fn id_attr_window(&self, blocks: Range<usize>) -> Result<IdAttrWindow> {
+        if blocks.is_empty() {
+            return Ok(IdAttrWindow::default());
+        }
+        let sections = self.window_sections(&blocks, false).await?;
+        self.decode_id_attr_window(blocks, sections)
     }
 
     /// The fetched bytes of id blocks `blocks`, their attribute blocks and,
@@ -1451,6 +1588,54 @@ impl RangedSegment<'_> {
         Ok((ids, attrs, Some(matrix)))
     }
 
+    /// [`id_attr_window`](Self::id_attr_window)'s compact decode: the ids
+    /// into one [`IdColumn`], the attributes as spans of their fetched blocks.
+    fn decode_id_attr_window(
+        &self,
+        blocks: Range<usize>,
+        sections: WindowSections,
+    ) -> Result<IdAttrWindow> {
+        let name = self.name();
+        // The id blocks' bytes bound the ids' text from above (they also hold
+        // each block's offsets), so the column never grows by doubling.
+        let text: usize = sections.ids.iter().map(Bytes::len).sum();
+        let mut ids = IdColumn::with_capacity(text, sections.rows);
+        let mut attr_blocks = Vec::with_capacity(blocks.len());
+        let mut rows = Vec::with_capacity(BLOCK_ROWS);
+        for (i, block) in blocks.enumerate() {
+            let expected = Self::rows_in(self.doc_count, block) as usize;
+            rows.clear();
+            read_block(
+                &name,
+                &sections.ids[i],
+                expected,
+                &format!("id block {block}"),
+                &mut rows,
+            )?;
+            for row in &rows {
+                let id = std::str::from_utf8(row)
+                    .map_err(|_| corrupt(&name, "id is not valid UTF-8"))?;
+                ids.push(id);
+            }
+            attr_blocks.push(AttrRows::parse(
+                &name,
+                &self.directory.attrs,
+                sections.attrs[i].clone(),
+                expected,
+                &format!("attribute block {block}"),
+            )?);
+        }
+        if !ids.is_strictly_ascending() {
+            return Err(corrupt(&name, "ids are not in strictly ascending order"));
+        }
+        Ok(IdAttrWindow {
+            ids,
+            attrs: WindowAttrs {
+                blocks: attr_blocks,
+            },
+        })
+    }
+
     /// `wanted`, through the planner, charged, in the order given.
     async fn fetch_planned(&self, wanted: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let planned = fetch::plan(self.policy, wanted, self.data_size);
@@ -1485,6 +1670,61 @@ impl RangedSegment<'_> {
             .map(|row| decode_id(&name, row))
             .collect::<Result<Vec<_>>>()?;
         check_ascending(&name, &ids, "tombstones")?;
+        Ok(ids)
+    }
+
+    /// [`tombstone_window`](Self::tombstone_window) as one [`IdColumn`], for
+    /// a scan that holds the window while it merges. The fetched blocks are
+    /// parsed straight into the column, as
+    /// [`id_attr_window`](Self::id_attr_window)'s ids are, with no buffer per
+    /// row on the way.
+    ///
+    /// # Errors
+    ///
+    /// As for [`doc_window`](Self::doc_window).
+    pub(crate) async fn tombstone_column(&self, blocks: Range<usize>) -> Result<IdColumn> {
+        if blocks.is_empty() {
+            return Ok(IdColumn::default());
+        }
+        let name = self.name();
+        if blocks.end > self.tombstone_block_count() {
+            return Err(corrupt(
+                &name,
+                format!("tombstone block {} does not exist", blocks.end - 1),
+            ));
+        }
+        let offsets = &self.directory.tombstone_offsets;
+        let wanted: Vec<Range<u64>> = blocks.clone().map(|b| offsets[b]..offsets[b + 1]).collect();
+        let fetched = self.fetch_planned(&wanted).await?;
+        let first_row = blocks.start as u64 * BLOCK_ROWS as u64;
+        let end_row = (blocks.end as u64 * BLOCK_ROWS as u64).min(self.tombstone_count);
+        // The blocks' bytes bound the ids' text from above, as in
+        // `decode_id_attr_window`, so the column never grows by doubling.
+        let text: usize = fetched.iter().map(Bytes::len).sum();
+        let mut ids = IdColumn::with_capacity(text, (end_row - first_row) as usize);
+        let mut rows = Vec::with_capacity(BLOCK_ROWS);
+        for (bytes, block) in fetched.iter().zip(blocks) {
+            rows.clear();
+            read_block(
+                &name,
+                bytes,
+                Self::rows_in(self.tombstone_count, block) as usize,
+                &format!("tombstone block {block}"),
+                &mut rows,
+            )?;
+            for row in &rows {
+                ids.push(
+                    std::str::from_utf8(row)
+                        .map_err(|_| corrupt(&name, "id is not valid UTF-8"))?,
+                );
+            }
+        }
+        if !ids.is_strictly_ascending() {
+            return Err(corrupt(
+                &name,
+                "tombstones are not in strictly ascending order",
+            ));
+        }
         Ok(ids)
     }
 
@@ -1697,6 +1937,59 @@ mod tests {
         match err {
             ItzmaError::CorruptSegment { reason, .. } => reason.clone(),
             other => format!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vectors_decode_the_same_whatever_the_chunks() {
+        let dim = 3;
+        let (plain, bytes) = setup(300, 0, dim).await;
+        let budget = ReadBudget::unlimited();
+        let local = FetchPolicy::local();
+        let seg = open(&plain, dim, &budget, &local).await.expect("open");
+        let rows: Vec<u32> = (0..300).rev().chain([5, 5, 299, 0]).collect();
+        let want = seg.vectors_of(&rows).await.expect("vectors");
+        for chunk in [1, 2, 3, 5, 7, 12, 4096] {
+            for policy in [FetchPolicy::local(), FetchPolicy::object_store()] {
+                let store = CountingStore {
+                    chunk: Some(chunk),
+                    ..CountingStore::default()
+                };
+                store
+                    .put(&segment_path(NS, ID), bytes.clone().into())
+                    .await
+                    .expect("put");
+                let seg = open(&store, dim, &budget, &policy).await.expect("open");
+                let got = seg.vectors_of(&rows).await.expect("vectors");
+                assert_eq!(got, want, "chunks of {chunk}");
+                // Streamed into a matrix, each row at its own slot, in
+                // reverse: the same values as the whole fetch.
+                let mut values = vec![0.0f32; rows.len() * dim];
+                let slots: Vec<usize> = (0..rows.len()).rev().collect();
+                seg.vectors_into(&rows, &slots, &StdMutex::new(values.as_mut_slice()))
+                    .await
+                    .expect("vectors into");
+                let streamed: Vec<f32> =
+                    values.chunks_exact(dim).rev().flatten().copied().collect();
+                assert_eq!(streamed, want.values, "streamed, chunks of {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_float_cut_by_a_chunk_is_put_back_bit_for_bit() {
+        let values = [1.5f32, f32::NAN, -0.0, f32::from_bits(0x7fa0_0001), 3.25];
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for cut in 1..raw.len() {
+            for second in cut..raw.len() {
+                let mut dest = [0.0f32; 5];
+                put_le_f32(&mut dest, 0, &raw[..cut]);
+                put_le_f32(&mut dest, cut, &raw[cut..second]);
+                put_le_f32(&mut dest, second, &raw[second..]);
+                let bits: Vec<u32> = dest.iter().map(|v| v.to_bits()).collect();
+                let want: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(bits, want, "cut at {cut} and {second}");
+            }
         }
     }
 
@@ -2342,6 +2635,9 @@ mod tests {
         for start in (0..seg.tombstone_block_count()).step_by(per) {
             let end = (start + per).min(seg.tombstone_block_count());
             let window = seg.tombstone_window(start..end).await.expect("tombstones");
+            let column = seg.tombstone_column(start..end).await.expect("column");
+            let column: Vec<&str> = (0..column.len()).map(|i| column.get(i)).collect();
+            assert_eq!(column, window, "{start}..{end}");
             dead.extend(window);
         }
         (ids, attrs, vectors, dead)
@@ -2415,6 +2711,41 @@ mod tests {
         assert!(err.is_ok(), "an empty window reads nothing");
     }
 
+    #[tokio::test]
+    async fn an_id_attr_window_is_a_doc_window_without_the_vectors() {
+        let dim = 4;
+        let (store, _) = setup(1000, 300, dim).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, dim, &budget, &policy).await.expect("open");
+        for blocks in [0..1, 1..3, 0..4] {
+            let full = seg.doc_window(blocks.clone()).await.expect("doc window");
+            let before = budget.used();
+            store.reset();
+            let lite = seg
+                .id_attr_window(blocks.clone())
+                .await
+                .expect("id and attribute window");
+            let ids: Vec<&str> = (0..lite.ids.len()).map(|i| lite.ids.get(i)).collect();
+            assert_eq!(ids, full.ids, "{blocks:?}");
+            let values = |attrs: &WindowAttrs| -> Vec<Option<serde_json::Value>> {
+                (0..lite.ids.len())
+                    .map(|i| attrs.get(i).value("t").expect("attributes"))
+                    .collect()
+            };
+            assert_eq!(values(&lite.attrs), values(&full.attrs), "{blocks:?}");
+            let covered: u64 = blocks.clone().map(|b| seg.id_attr_bytes(b)).sum();
+            assert_eq!(
+                budget.used() - before,
+                covered,
+                "{blocks:?}: no vector bytes"
+            );
+            assert_eq!(store.requests(), 2, "{blocks:?}: ids and attributes only");
+        }
+        assert!(seg.id_attr_window(0..0).await.expect("empty").ids.len() == 0);
+        assert_eq!(seg.held_blocks(), 0, "a window is never kept");
+    }
+
     fn typed_schema() -> crate::document::Schema {
         crate::document::Schema::new(4, crate::Metric::L2).with_attrs(
             crate::attrs::AttrSchema::new()
@@ -2474,6 +2805,20 @@ mod tests {
                 assert_eq!(window.attrs.get(i).value("t").expect("value"), doc.attrs);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_v3_id_attr_window_rebuilds_only_rows_asked_for() {
+        let (store, layer) = stored_typed(600, 0, 3).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        let window = seg.id_attr_window(0..3).await.expect("window");
+        // A row's attributes stay a reference into its column block until
+        // asked for.
+        assert!(matches!(window.attrs.get(300), Stored::Column(_, 44)));
+        let want = &layer.sorted_docs()[300];
+        assert_eq!(window.attrs.get(300).value("t").expect("value"), want.attrs);
     }
 
     #[tokio::test]

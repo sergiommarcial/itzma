@@ -16,7 +16,7 @@ use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
-use crate::scan::merge::{Merge, Open};
+use crate::scan::merge::{Merge, Mode, Open};
 
 /// The page size when none is asked for.
 pub const DEFAULT_FILTER_LIMIT: usize = 100;
@@ -125,6 +125,9 @@ impl<'a> Scan<'a> {
             decoded: self.decoded,
             after: self.after,
             predicate: Some(self.predicate),
+            until: None,
+            mode: Mode::Page,
+            with_sparse: false,
             attr_indexes: self.attr_indexes,
             attrs: self.attrs,
         }
@@ -146,7 +149,7 @@ pub(crate) async fn run<'a>(
     let mut merge = Merge::open(&scan.open(), &manifest.live_segments, tail).await?;
     let mut rows: Vec<Row> = Vec::new();
     while let Some(winner) = merge.next().await? {
-        let attrs = winner.attrs;
+        let attrs = merge.parse(winner.source, winner.attrs)?;
         if scan.predicate.matches(attrs.as_ref()) {
             rows.push(Row {
                 id: winner.id,

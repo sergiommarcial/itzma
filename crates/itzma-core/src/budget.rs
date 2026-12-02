@@ -34,6 +34,12 @@ impl ReadBudget {
         Self::new(u64::MAX)
     }
 
+    /// Start over with nothing used: a scan gives each batch the whole budget.
+    /// A fetch is charged to the batch that issued it.
+    pub(crate) fn renew(&self) {
+        self.used.store(0, Ordering::Relaxed);
+    }
+
     /// Bytes charged so far.
     #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {

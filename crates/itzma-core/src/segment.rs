@@ -28,10 +28,11 @@ mod view;
 mod writer;
 mod zone;
 
+pub(crate) use attr_rows::Stored;
 pub(crate) use columns::{Column, ColumnBlock, Field, Values};
 #[cfg(test)]
 pub(crate) use columns::{Texts, fields_of};
-pub(crate) use ranged::{DocWindow, Held, RangedSegment};
+pub(crate) use ranged::{DocWindow, Held, RangedSegment, WindowAttrs};
 pub(crate) use v2::BLOCK_ROWS;
 pub(crate) use view::SegmentView;
 pub(crate) use writer::{AttrIn, Chunks, SegmentWriter, attr_json, encode_attr_block};

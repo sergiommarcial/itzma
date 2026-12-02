@@ -47,6 +47,14 @@ impl Stored {
             Self::Column(block, row) => Ok(block.row(*row as usize)),
         }
     }
+
+    /// About what rebuilding the row costs, for `cpu::run`'s estimate.
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            Self::Json(raw) => raw.len(),
+            Self::Column(..) => COLUMN_ROW_COST,
+        }
+    }
 }
 
 impl AttrRows {

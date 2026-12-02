@@ -162,7 +162,7 @@ mod put;
 pub mod quant;
 mod query;
 pub mod recover;
-mod scan;
+pub mod scan;
 pub mod schema_object;
 pub mod search;
 pub mod segment;
