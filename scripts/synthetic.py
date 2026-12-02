@@ -814,6 +814,7 @@ REGISTRY: tuple[Dataset, ...] = (
         summary="Rows whose indexed attributes have 1:1, 1,000 and 10 distinct values and a price range, with the count each filter must return, for attribute indexes",
         build=build_attr_indexes,
         shown_by="crates/itzma-core/examples/attr_index.rs",
+        readme="Attribute indexes",
     ),
     Dataset(
         name="streamed-uploads",
