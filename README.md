@@ -197,6 +197,24 @@ Each segment with an index proposes candidates through it; segments without one 
 
 Distances: L2 is squared Euclidean, cosine is `1 - cos`, dot product is negated, so lower is closer for all three. Distances are comparable only within one query.
 
+## Search with snapshots and tracing
+
+Use `Namespace::search(&SearchRequest)` in Rust or `Namespace.search` in Python
+to search a dense or sparse source with an optional filter. Every response
+carries the manifest generation and the last WAL sequence it read. Ties break
+by ID. Exhaustive search reads every live record within the handle's budget
+and gives you a reference answer for comparison with indexed search.
+
+```python
+from itzma import Dense
+
+response = ns.search(Dense(vector), top_k=10, exhaustive=True, trace="counts")
+print(response.snapshot, response.trace)
+```
+
+Use `trace="ids"` to include a bounded list of candidate IDs alongside the
+counts. `AsyncNamespace.search` takes the same arguments.
+
 ## Filtering
 
 Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Text`, `TextSet` or `NumberSet`. Writes are checked against the schema: an undeclared field is `UnknownAttr`, a wrong type `AttrTypeMismatch`. `null` is allowed for any field.

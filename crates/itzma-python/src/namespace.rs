@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use itzma_core::{
     CompactionOptions, FilterOptions, GcOptions, IndexAttrsOptions, IndexOptions,
-    IndexSparseOptions, MaintenanceOptions, QueryOptions, SparseQueryOptions, StreamOptions,
-    WriteKey,
+    IndexSparseOptions, MaintenanceOptions, QueryOptions, SearchRequest, SparseQueryOptions,
+    StreamOptions, WriteKey,
 };
 
 use crate::convert::arrow::PyArrowStream;
@@ -661,6 +661,18 @@ impl PyNamespace {
         )
     }
 
+    fn search(&self, py: Python<'_>, request: &str) -> PyResult<String> {
+        let ns = self.handle()?;
+        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        runtime::block_on(py, search_call(ns, request))
+    }
+
+    fn search_async<'py>(&self, py: Python<'py>, request: &str) -> PyResult<Bound<'py, PyAny>> {
+        let ns = self.handle()?;
+        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        runtime::spawn(py, search_call(ns, request))
+    }
+
     fn filter(&self, py: Python<'_>, predicate: &str, options: &str) -> PyResult<PyRows> {
         let ns = self.handle()?;
         let predicate = predicate::parse(predicate).map_err(error::input)?;
@@ -814,6 +826,11 @@ async fn gc_call(ns: Arc<Namespace>, o: GcOptions) -> PyResult<String> {
 async fn maintain_call(ns: Arc<Namespace>, o: MaintenanceOptions) -> PyResult<String> {
     let r = ns.maintain(&o).await.map_err(error::to_py)?;
     Ok(reports::maintenance(&r).to_string())
+}
+
+async fn search_call(ns: Arc<Namespace>, request: SearchRequest) -> PyResult<String> {
+    let response = ns.search(&request).await.map_err(error::to_py)?;
+    serde_json::to_string(&response).map_err(|e| error::input(e.to_string()))
 }
 
 async fn query_call(

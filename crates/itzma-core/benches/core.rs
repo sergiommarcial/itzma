@@ -33,7 +33,8 @@ use itzma_core::{
     AttrColumn, AttrSchema, AttrType, CompactionOptions, Compare, DEFAULT_STREAM_TARGET_BYTES,
     DecodedCache, DecodedCacheOptions, DocColumns, Document, FilterOptions, GateOptions,
     GatedStore, IndexKind, IndexOptions, IndexSparseOptions, Metric, Namespace, Predicate,
-    QueryOptions, Schema, SparseQueryOptions, SparseVector, StreamOptions,
+    QueryOptions, Schema, SearchRequest, SparseQueryOptions, SparseVector, StreamOptions,
+    TraceLevel,
 };
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
@@ -1224,12 +1225,44 @@ fn gate(c: &mut Criterion, rt: &Runtime) {
     group.finish();
 }
 
+fn search(c: &mut Criterion, rt: &Runtime) {
+    let probe = Rng(7).vector();
+    let mut group = c.benchmark_group("search");
+    let ns = OnceCell::new();
+    for (name, request) in [
+        (
+            "exhaustive",
+            SearchRequest::dense(probe.clone(), 10).exhaustive(true),
+        ),
+        (
+            "trace_counts",
+            SearchRequest::dense(probe.clone(), 10).trace(TraceLevel::Counts),
+        ),
+    ] {
+        group.bench_function(name, |b| {
+            let ns = ns.get_or_init(|| {
+                rt.block_on(async {
+                    let ns = with_tail(10).await;
+                    ns.compact(&CompactionOptions::default())
+                        .await
+                        .expect("compact");
+                    ns
+                })
+            });
+            b.to_async(rt)
+                .iter(|| async { black_box(ns.search(&request).await.expect("search")) });
+        });
+    }
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
     kernels(c);
     cpu(c);
     let rt = Runtime::new().expect("runtime");
     upsert(c, &rt);
     query(c, &rt);
+    search(c, &rt);
     compact(c, &rt);
     sparse(c, &rt);
     filter(c, &rt);

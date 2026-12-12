@@ -10,6 +10,12 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Added
+
+- `Namespace::search` and its Python equivalent return ranked hits and a
+  snapshot for a dense or sparse source. Exhaustive mode scans live records
+  within the read budget, and an optional trace reports candidate decisions.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

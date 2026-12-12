@@ -30,6 +30,7 @@ use crate::filter::{self, FilterOptions, FilterPage};
 use crate::gc::{self, GcOptions, GcReport};
 use crate::index;
 use crate::indexer::{self, IndexOptions, IndexReport, MIN_SEGMENT_FORMAT, Outcome};
+use crate::layer::Layer;
 use crate::lease::{LeaseOptions, MaintenanceLease};
 use crate::maintain::{self, MaintenanceOptions, MaintenanceReport};
 use crate::manifest::{self, Manifest};
@@ -37,6 +38,11 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::retrieval::tally_store::{PathTally, TallyStore};
+use crate::retrieval::trace::Recorder;
+use crate::retrieval::{
+    SearchHit, SearchRequest, SearchResponse, Snapshot, SourceSpec, TraceLevel, exhaustive,
+};
 use crate::scan::{self, ScanOptions, ScanRange, ScanStream};
 use crate::schema_object;
 use crate::search::Hit;
@@ -1776,7 +1782,13 @@ impl Namespace {
         let mut attempt = 1;
         loop {
             let outcome = self
-                .query_once(vector, top_k, options, &plan, &budget)
+                .query_once(
+                    vector,
+                    top_k,
+                    options,
+                    &SearchRead::new(self, &plan, &budget, None),
+                    self.views.tail(&self.reader(&budget), &plan),
+                )
                 .await;
             match outcome {
                 Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
@@ -1797,28 +1809,26 @@ impl Namespace {
         vector: &[f32],
         top_k: usize,
         options: &QueryOptions,
-        plan: &view::Plan,
-        budget: &ReadBudget,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
     ) -> Result<Vec<Hit>> {
-        let manifest = &*plan.manifest;
-        let reader = self.reader(budget);
-        let tail = self.views.tail(&reader, plan);
         let decoded = self.decoded();
         let q = query::Query {
-            store: &*self.query_store,
+            store: read.store,
             namespace: &self.id,
             dim: self.schema.dim,
             metric: self.schema.metric,
             vector,
             top_k,
             options,
-            budget,
+            budget: read.budget,
             policy: &self.read_policy,
             registry: &Builtin,
             decoded: decoded.as_ref(),
             attrs: &self.schema.attrs,
+            trace: read.recorder,
         };
-        query::run(&q, manifest, tail).await
+        query::run(&q, read.manifest, tail).await
     }
 
     /// Find the `top_k` documents whose sparse vectors score highest against
@@ -1900,29 +1910,193 @@ impl Namespace {
         let mut budget = ReadBudget::new(self.read_budget);
         let mut plan = self.views.plan(&self.reader(&budget)).await?;
         let mut attempt = 1;
-        let decoded = self.decoded();
         loop {
-            let q = sparse_query::Query {
-                store: &*self.query_store,
-                namespace: &self.id,
-                dim: self.schema.dim,
-                query,
-                top_k,
-                filter: options.filter.as_ref(),
-                budget: &budget,
-                policy: &self.read_policy,
-                decoded: decoded.as_ref(),
-                attrs: &self.schema.attrs,
-            };
-            let reader = self.reader(&budget);
-            let tail = self.views.tail(&reader, &plan);
-            match sparse_query::run(&q, &plan.manifest, tail).await {
+            let read = SearchRead::new(self, &plan, &budget, None);
+            match self
+                .sparse_once(
+                    query,
+                    top_k,
+                    options,
+                    &read,
+                    self.views.tail(&self.reader(&budget), &plan),
+                )
+                .await
+            {
                 Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
                     budget = ReadBudget::new(self.read_budget);
                     plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
                     attempt += 1;
                 }
                 done => return done,
+            }
+        }
+    }
+
+    async fn sparse_once(
+        &self,
+        query: &SparseVector,
+        top_k: usize,
+        options: &SparseQueryOptions,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<Hit>> {
+        let decoded = self.decoded();
+        let q = sparse_query::Query {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            query,
+            top_k,
+            filter: options.filter.as_ref(),
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            attrs: &self.schema.attrs,
+            trace: read.recorder,
+        };
+        sparse_query::run(&q, read.manifest, tail).await
+    }
+
+    /// Search one dense or sparse source and report the state that answered.
+    ///
+    /// The exhaustive mode scans every live record within the read budget.
+    /// Optional tracing reports how the search handled candidates.
+    ///
+    /// # Errors
+    ///
+    /// Input validation errors and errors reading the namespace, including
+    /// [`ItzmaError::ReadBudgetExceeded`].
+    ///
+    /// ```
+    /// # async fn example(ns: &itzma_core::Namespace) -> itzma_core::Result<()> {
+    /// use itzma_core::SearchRequest;
+    /// let response = ns.search(&SearchRequest::dense(vec![0.0], 1)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        request.check(&self.schema)?;
+        let [source] = request.sources.as_slice() else {
+            return Err(ItzmaError::InvalidQuery("search takes one source"));
+        };
+        let tracing = (request.trace != TraceLevel::Off).then(|| {
+            let paths = Arc::new(PathTally::default());
+            let store = TallyStore::new(Arc::clone(&self.query_store), Arc::clone(&paths));
+            (paths, store, Recorder::new(request.trace))
+        });
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        let mut attempts = 1;
+        let (hits, snapshot) = loop {
+            if let Some((paths, _, _)) = &tracing {
+                paths.reset();
+            }
+            let traced = tracing
+                .as_ref()
+                .map(|(_, store, recorder)| (store as &dyn ObjectStore, recorder));
+            let read = SearchRead::new(self, &plan, &budget, traced);
+            let mut reader = self.reader(&budget);
+            reader.query_store = read.store;
+            let seq = AtomicU64::new(0);
+            let tail = async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok::<_, ItzmaError>(state.layer.clone())
+            };
+            let result = if request.top_k == 0 {
+                tail.await.map(|_| Vec::new())
+            } else {
+                self.search_once(request, source, &read, tail).await
+            };
+            match result {
+                Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
+                    attempts += 1;
+                }
+                result => {
+                    break (
+                        result?,
+                        Snapshot {
+                            generation: plan.manifest.generation,
+                            seq: seq.load(Ordering::Relaxed),
+                        },
+                    );
+                }
+            }
+        };
+        let trace = tracing.map(|(paths, _, recorder)| {
+            recorder.finish(request.top_k, &hits, snapshot, attempts, &paths, &self.id)
+        });
+        Ok(SearchResponse {
+            hits: hits.into_iter().map(SearchHit::from).collect(),
+            snapshot,
+            trace,
+        })
+    }
+
+    async fn search_once(
+        &self,
+        request: &SearchRequest,
+        source: &SourceSpec,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<Hit>> {
+        if request.exhaustive {
+            let scorer = Arc::new(match source {
+                SourceSpec::Dense(source) => exhaustive::Scorer::Dense {
+                    metric: self.schema.metric,
+                    vector: source.vector.clone().into(),
+                },
+                SourceSpec::Sparse(source) => {
+                    exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&source.vector)))
+                }
+            });
+            let open = scan::merge::Open {
+                store: read.store,
+                namespace: &self.id,
+                dim: self.schema.dim,
+                budget: read.budget,
+                policy: &self.read_policy,
+                attr_indexes: &read.manifest.attr_indexes,
+                attrs: &self.schema.attrs,
+                decoded: None,
+                predicate: None,
+                after: None,
+                until: None,
+                mode: scan::merge::Mode::Forward {
+                    window_bytes: scan::merge::window_bytes(
+                        self.read_budget,
+                        read.manifest.live_segments.len() + 1,
+                    ),
+                },
+                with_sparse: matches!(*scorer, exhaustive::Scorer::Sparse(_)),
+            };
+            return exhaustive::run(
+                &open,
+                read.manifest,
+                tail,
+                request.filter.clone(),
+                scorer,
+                request.top_k,
+                read.recorder,
+            )
+            .await;
+        }
+        match source {
+            SourceSpec::Dense(source) => {
+                let options = QueryOptions::default()
+                    .rerank(source.rerank)
+                    .nprobe(source.nprobe)
+                    .exact(source.exact)
+                    .filter(request.filter.clone());
+                self.query_once(&source.vector, request.top_k, &options, read, tail)
+                    .await
+            }
+            SourceSpec::Sparse(source) => {
+                let options = SparseQueryOptions::default().filter(request.filter.clone());
+                self.sparse_once(&source.vector, request.top_k, &options, read, tail)
+                    .await
             }
         }
     }
@@ -2202,6 +2376,30 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
 fn has_sparse(ops: &[WalOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()))
+}
+
+/// Storage and tracing borrowed by one read attempt.
+struct SearchRead<'a> {
+    manifest: &'a Manifest,
+    budget: &'a ReadBudget,
+    store: &'a dyn ObjectStore,
+    recorder: Option<&'a Recorder>,
+}
+
+impl<'a> SearchRead<'a> {
+    fn new(
+        namespace: &'a Namespace,
+        plan: &'a view::Plan,
+        budget: &'a ReadBudget,
+        traced: Option<(&'a dyn ObjectStore, &'a Recorder)>,
+    ) -> Self {
+        Self {
+            manifest: &plan.manifest,
+            budget,
+            store: traced.map_or(&*namespace.query_store, |(store, _)| store),
+            recorder: traced.map(|(_, recorder)| recorder),
+        }
+    }
 }
 
 #[cfg(test)]

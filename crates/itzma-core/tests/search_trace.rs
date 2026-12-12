@@ -1,0 +1,406 @@
+//! Search tracing: every proposed candidate accounted for, the same
+//! trace on every run, and no answer changed by asking for one.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::counting::CountingStore;
+use common::latency::Latency;
+use common::{Lcg, cas_backends};
+use itzma_core::compaction::DEFAULT_MAX_SEGMENT_BYTES;
+use itzma_core::predicate::TextCompare;
+use itzma_core::{
+    AttrSchema, AttrType, CompactionOptions, Document, DropReason, IndexAttrsOptions, IndexOptions,
+    IndexSparseOptions, Metric, Namespace, Predicate, Schema, SearchRequest, SearchResponse,
+    SourceLabel, Stage, Trace, TraceLevel,
+};
+use object_store::ObjectStore;
+
+const DIM: usize = 8;
+const ROOMY: CompactionOptions = CompactionOptions {
+    max_segments: 64,
+    max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+};
+
+fn schema() -> Schema {
+    Schema::new(DIM, Metric::L2).with_attrs(AttrSchema::new().indexed_field("tag", AttrType::Text))
+}
+
+fn docs(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
+    (0..n)
+        .map(|i| Document {
+            id: format!("{prefix}-{i:04}"),
+            vector: rng.vector(DIM),
+            attrs: Some(serde_json::json!({ "tag": if i % 10 == 0 { "rare" } else { "common" } })),
+            sparse: Some(vec![((i % 7) as u32, 1.0), (7 + (i % 5) as u32, 0.5)]),
+        })
+        .collect()
+}
+
+fn rare() -> Option<Predicate> {
+    Some(Predicate::Text {
+        field: "tag".into(),
+        op: TextCompare::Eq,
+        value: "rare".into(),
+    })
+}
+
+/// Four indexed segments, an unindexed one, 50 overwrites of the first
+/// segment's ids in the tail, and an attribute index on `tag`.
+async fn populated(store: Arc<dyn ObjectStore>) -> Namespace {
+    let ns = Namespace::create(store, "docs", schema()).await.unwrap();
+    let mut rng = Lcg(21);
+    for prefix in ["a", "b", "c", "d"] {
+        ns.upsert(docs(&mut rng, prefix, 300)).await.unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+    }
+    ns.index(&IndexOptions::default().min_rows(0).nlist(Some(4)))
+        .await
+        .unwrap();
+    ns.index_sparse(&IndexSparseOptions::default())
+        .await
+        .unwrap();
+    ns.index_attrs(&IndexAttrsOptions::default()).await.unwrap();
+    ns.upsert(docs(&mut rng, "e", 40)).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.upsert(docs(&mut rng, "a", 50)).await.unwrap();
+    ns
+}
+
+fn requests() -> Vec<SearchRequest> {
+    let query = vec![0.1; DIM];
+    let sparse = vec![(3, 1.0), (8, 2.0)];
+    vec![
+        SearchRequest::dense(query.clone(), 10),
+        SearchRequest::dense(query, 10).filter(rare()),
+        SearchRequest::sparse(sparse.clone(), 10),
+        SearchRequest::sparse(sparse, 10).filter(rare()),
+    ]
+}
+
+async fn traced(
+    ns: &Namespace,
+    request: &SearchRequest,
+    level: TraceLevel,
+) -> (SearchResponse, Trace) {
+    let response = ns.search(&request.clone().trace(level)).await.unwrap();
+    let trace = response.trace.clone().expect("a trace when asked");
+    (response, trace)
+}
+
+fn dropped(map: &std::collections::BTreeMap<DropReason, u64>, reason: DropReason) -> u64 {
+    map.get(&reason).copied().unwrap_or(0)
+}
+
+#[tokio::test]
+async fn trace_off_returns_none() {
+    let ns = populated(common::memory()).await;
+    for request in requests() {
+        assert!(ns.search(&request).await.unwrap().trace.is_none());
+    }
+}
+
+#[tokio::test]
+async fn every_proposed_row_is_kept_or_dropped() {
+    for backend in cas_backends() {
+        let ns = populated(backend.store.clone()).await;
+        for request in requests() {
+            for exhaustive in [false, true] {
+                let request = request.clone().exhaustive(exhaustive);
+                let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+                for source in &trace.sources {
+                    let accounted = source.kept
+                        + dropped(&source.dropped, DropReason::Shadowed)
+                        + dropped(&source.dropped, DropReason::Ineligible)
+                        + dropped(&source.dropped, DropReason::Pruned);
+                    assert_eq!(source.proposed, accounted, "{}: {source:?}", backend.name);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn shadowing_is_traced() {
+    let ns = populated(common::memory()).await;
+    let (_, trace) = traced(
+        &ns,
+        &SearchRequest::dense(vec![0.1; DIM], 300),
+        TraceLevel::ids(),
+    )
+    .await;
+    let shadowed: Vec<&str> = trace
+        .sources
+        .iter()
+        .flat_map(|s| s.ids.iter().flat_map(|ids| ids.ids.iter()))
+        .filter(|id| id.reason == Some(DropReason::Shadowed))
+        .map(|id| id.id.as_str())
+        .collect();
+    assert!(!shadowed.is_empty());
+    for id in shadowed {
+        let n: usize = id
+            .strip_prefix("a-")
+            .expect("only a- ids are overwritten")
+            .parse()
+            .unwrap();
+        assert!(n < 50, "{id} was not overwritten");
+    }
+}
+
+#[tokio::test]
+async fn a_filter_is_traced_as_ineligible() {
+    let ns = populated(common::memory()).await;
+    let request = SearchRequest::dense(vec![0.1; DIM], 10).filter(rare());
+    let (response, trace) = traced(&ns, &request, TraceLevel::ids()).await;
+    let ineligible: u64 = trace
+        .sources
+        .iter()
+        .map(|s| {
+            dropped(&s.dropped, DropReason::Ineligible) + dropped(&s.dropped, DropReason::Pruned)
+        })
+        .sum();
+    assert!(ineligible > 0);
+    let kept: Vec<&str> = trace
+        .sources
+        .iter()
+        .flat_map(|s| s.ids.iter().flat_map(|ids| ids.ids.iter()))
+        .filter(|id| id.reason.is_none())
+        .map(|id| id.id.as_str())
+        .collect();
+    for hit in &response.hits {
+        assert!(
+            kept.contains(&hit.id.as_str()),
+            "{} is not a kept candidate",
+            hit.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn pruning_is_traced() {
+    let ns = populated(common::memory()).await;
+    let request = SearchRequest::dense(vec![0.1; DIM], 10).filter(rare());
+    let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+    let pruned: u64 = trace
+        .sources
+        .iter()
+        .map(|s| dropped(&s.dropped, DropReason::Pruned))
+        .sum();
+    assert!(pruned > 0, "{trace:?}");
+}
+
+#[tokio::test]
+async fn the_page_is_traced() {
+    let ns = populated(common::memory()).await;
+    for request in requests() {
+        let (response, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+        let kept: u64 = trace.sources.iter().map(|s| s.kept).sum();
+        let hits = response.hits.len() as u64;
+        assert_eq!(trace.stages.len(), 2, "{trace:?}");
+        let page = &trace.stages[0];
+        assert_eq!(
+            (page.stage, page.input, page.output),
+            (Stage::Page, kept, hits)
+        );
+        assert_eq!(dropped(&page.dropped, DropReason::OutsidePage), kept - hits);
+        let hydrate = &trace.stages[1];
+        assert_eq!(
+            (hydrate.stage, hydrate.input, hydrate.output),
+            (Stage::Hydrate, hits, hits)
+        );
+        assert_eq!(trace.snapshot, response.snapshot);
+        assert_eq!(trace.attempts, 1);
+    }
+}
+
+#[tokio::test]
+async fn requests_and_bytes_match_a_counting_store() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = populated(counting.clone() as Arc<dyn ObjectStore>).await;
+    for request in requests() {
+        counting.reset();
+        let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+        let paths = counting.paths();
+        let counted = paths
+            .iter()
+            .filter(|p| p.contains("/segments/") || p.contains("/wal/"))
+            .count();
+        let requests: u64 = trace.sources.iter().map(|s| s.requests).sum();
+        assert_eq!(requests as usize, counted, "{paths:?}");
+        assert!(trace.sources.iter().map(|s| s.bytes).sum::<u64>() > 0);
+    }
+}
+
+#[tokio::test]
+async fn an_exhaustive_trace_has_one_source() {
+    let ns = populated(common::memory()).await;
+    let request = SearchRequest::dense(vec![0.1; DIM], 10).exhaustive(true);
+    let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+    assert_eq!(trace.sources.len(), 1);
+    assert_eq!(trace.sources[0].source, SourceLabel::Exhaustive);
+    // 4 x 300 + 40 live documents; the tail overwrites ids that already exist.
+    assert_eq!(trace.sources[0].proposed, 1_240);
+}
+
+/// `n` documents around `centre` in every dimension.
+fn around(rng: &mut Lcg, prefix: &str, n: usize, centre: f32, rare_every: usize) -> Vec<Document> {
+    (0..n)
+        .map(|i| Document {
+            id: format!("{prefix}-{i:04}"),
+            vector: (0..DIM).map(|_| centre + rng.next_f32() * 0.5).collect(),
+            attrs: Some(serde_json::json!({
+                "tag": if i % rare_every == 0 { "rare" } else { "common" }
+            })),
+            sparse: Some(vec![(1, 1.0)]),
+        })
+        .collect()
+}
+
+/// One indexed segment near the origin, all `rare`, and three far from it
+/// with one `rare` row in 100, a far unindexed one and a near tail. Filtered
+/// on `rare`, a far source is short of matches after its first batch, so
+/// whether it stops on the shared bound or reads on depends on whether the
+/// near one has offered to the bound yet, which is timing.
+async fn near_and_far(store: Arc<dyn ObjectStore>) -> Namespace {
+    let ns = Namespace::create(store, "docs", schema()).await.unwrap();
+    let mut rng = Lcg(31);
+    for (prefix, centre, rare_every) in [
+        ("near", 0.0, 1),
+        ("far1", 10.0, 100),
+        ("far2", 12.0, 100),
+        ("far3", 14.0, 100),
+    ] {
+        ns.upsert(around(&mut rng, prefix, 300, centre, rare_every))
+            .await
+            .unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+    }
+    ns.index(&IndexOptions::default().min_rows(0).nlist(Some(4)))
+        .await
+        .unwrap();
+    ns.upsert(around(&mut rng, "far4", 40, 16.0, 100))
+        .await
+        .unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.upsert(around(&mut rng, "tail", 5, 0.0, 1))
+        .await
+        .unwrap();
+    ns
+}
+
+#[tokio::test]
+async fn a_trace_is_the_same_on_every_run() {
+    // Built on the plain store, then queried through one whose reads each
+    // wait a random few milliseconds, so the sources of one query really
+    // finish in a different order from run to run.
+    let base = common::memory();
+    near_and_far(base.clone()).await;
+    let jittered = Latency::jittered(base, std::time::Duration::from_millis(3), 7);
+    let ns = Arc::new(
+        Namespace::open(jittered as Arc<dyn ObjectStore>, "docs")
+            .await
+            .unwrap(),
+    );
+    let query = vec![0.0; DIM];
+    let cases = [
+        SearchRequest::dense(query.clone(), 10),
+        SearchRequest::dense(query, 10).filter(rare()),
+    ];
+    for request in cases {
+        let request = request.trace(TraceLevel::ids());
+        let mut first: Option<Trace> = None;
+        for concurrent in 1..=8 {
+            let runs = (0..concurrent).map(|_| {
+                let (ns, request) = (Arc::clone(&ns), request.clone());
+                tokio::spawn(async move { ns.search(&request).await.unwrap() })
+            });
+            for run in futures::future::join_all(runs).await {
+                let mut trace = run.unwrap().trace.unwrap();
+                for source in &mut trace.sources {
+                    source.requests = 0;
+                    source.bytes = 0;
+                }
+                match &first {
+                    None => first = Some(trace),
+                    Some(first) => assert_eq!(&trace, first, "{request:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_trace_changes_no_answer() {
+    let ns = populated(common::memory()).await;
+    for request in requests() {
+        for exhaustive in [false, true] {
+            let request = request.clone().exhaustive(exhaustive);
+            let plain = ns.search(&request).await.unwrap();
+            let traced = ns
+                .search(&request.clone().trace(TraceLevel::ids()))
+                .await
+                .unwrap();
+            assert_eq!(traced.hits, plain.hits, "{request:?}");
+            assert_eq!(traced.snapshot, plain.snapshot, "{request:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ids_are_capped_and_counted() {
+    let ns = populated(common::memory()).await;
+    let request = SearchRequest::dense(vec![0.1; DIM], 10)
+        .exhaustive(true)
+        .trace(TraceLevel::Ids { max_per_stage: 7 });
+    let trace = ns.search(&request).await.unwrap().trace.unwrap();
+    let ids = trace.sources[0].ids.as_ref().unwrap();
+    assert_eq!(ids.ids.len(), 7);
+    assert_eq!(ids.omitted, trace.sources[0].proposed - 7);
+}
+
+/// A flat run labels both segment versions, and the tail keeps its own label.
+#[tokio::test]
+async fn labels_follow_their_sources_over_mixed_versions() {
+    for backend in cas_backends() {
+        let store = backend.store.clone();
+        let ns = Namespace::create(store.clone(), "docs", schema())
+            .await
+            .unwrap();
+        let mut rng = Lcg(41);
+        ns.upsert(around(&mut rng, "old", 20, 5.0, 1))
+            .await
+            .unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+        common::set_segment_format(&*store, 3).await;
+        let ns = {
+            drop(ns);
+            Namespace::open(store.clone(), "docs").await.unwrap()
+        };
+        ns.upsert(around(&mut rng, "new", 20, 5.0, 1))
+            .await
+            .unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+        ns.upsert(around(&mut rng, "tail", 2, 0.0, 1))
+            .await
+            .unwrap();
+        assert_eq!(common::live_segment_versions(&*store).await, vec![2, 3]);
+
+        let request = SearchRequest::dense(vec![0.0; DIM], 2);
+        let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+        let labels: Vec<&SourceLabel> = trace.sources.iter().map(|s| &s.source).collect();
+        assert_eq!(labels.len(), 2, "{}: {labels:?}", backend.name);
+        assert!(matches!(labels[0], SourceLabel::Run { segments } if segments.len() == 2));
+        assert_eq!(labels[1], &SourceLabel::Tail, "{}", backend.name);
+        assert_eq!(
+            trace.sources[1].kept, 2,
+            "{}: the tail holds both hits",
+            backend.name
+        );
+        assert!(
+            trace.sources[1].requests > 0,
+            "{}: the tail's reads",
+            backend.name
+        );
+    }
+}

@@ -28,6 +28,7 @@ from itzma.reports import (
 from itzma.results import FilterPage, Hits
 from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
+from itzma.search import Dense, SearchResponse, SearchTrace, Sparse, _request_json
 from itzma.store import Cache, FetchPolicy, Store
 
 
@@ -424,6 +425,19 @@ class Namespace(_Handle):
         options = _query_options(filter, rerank, nprobe, exact)
         return Hits(self._handle().query(_input.as_vector(vector), _top_k(top_k), options))
 
+    def search(
+        self,
+        source: Dense | Sparse,
+        top_k: int = 10,
+        *,
+        filter: Expr | None = None,
+        exhaustive: bool = False,
+        trace: SearchTrace = "off",
+    ) -> SearchResponse:
+        """Search one source and return its hits, snapshot, and optional trace."""
+        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace)
+        return SearchResponse._from_json(self._handle().search(request))
+
     def query_sparse(
         self, terms: _input.SparseLike, top_k: int = 10, *, filter: Expr | None = None
     ) -> Hits:
@@ -671,6 +685,19 @@ class AsyncNamespace(_Handle):
         return Hits(
             await self._handle().query_async(_input.as_vector(vector), _top_k(top_k), options)
         )
+
+    async def search(
+        self,
+        source: Dense | Sparse,
+        top_k: int = 10,
+        *,
+        filter: Expr | None = None,
+        exhaustive: bool = False,
+        trace: SearchTrace = "off",
+    ) -> SearchResponse:
+        """Search one source and return its hits, snapshot, and optional trace."""
+        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace)
+        return SearchResponse._from_json(await self._handle().search_async(request))
 
     async def query_sparse(
         self, terms: _input.SparseLike, top_k: int = 10, *, filter: Expr | None = None

@@ -153,6 +153,15 @@ async fn manifest_of(store: &dyn ObjectStore) -> Manifest {
     manifest::load(store, "docs").await.unwrap().0
 }
 
+async fn assert_rebuilt_manifest(store: &dyn ObjectStore, before: &Manifest) {
+    // Recovery rebuilds the state from stored rows and starts a new counter.
+    let expected = Manifest {
+        generation: 1,
+        ..before.clone()
+    };
+    assert_eq!(manifest_of(store).await, expected);
+}
+
 async fn lose_manifest(store: &dyn ObjectStore) {
     store
         .delete(&manifest::manifest_path("docs"))
@@ -200,7 +209,7 @@ async fn a_lost_manifest_is_rebuilt_at_every_stage() {
             assert!(matches!(err, Some(ItzmaError::NamespaceNotFound(_))));
 
             let (recovered, report) = Namespace::recover(b.store.clone(), "docs").await.unwrap();
-            assert_eq!(manifest_of(&*b.store).await, before);
+            assert_rebuilt_manifest(&*b.store, &before).await;
             assert_eq!(report.live_segments, before.live_segments);
             assert_eq!(report.folded_through, before.wal_folded_through);
             let wal_len = wal_listing(&*b.store).await.len() as u64;
@@ -501,7 +510,7 @@ async fn a_segment_directory_without_data_is_ignored() {
             .unwrap();
 
         let (recovered, _) = Namespace::recover(b.store.clone(), "docs").await.unwrap();
-        assert_eq!(manifest_of(&*b.store).await, before);
+        assert_rebuilt_manifest(&*b.store, &before).await;
         assert_eq!(hits(&recovered).await, expected);
     }
 }
@@ -551,7 +560,7 @@ async fn two_recoveries_at_once_write_one_manifest() {
                 .any(|r| matches!(r, Err(ItzmaError::ManifestExists(_))))
         );
 
-        assert_eq!(manifest_of(&*b.store).await, before);
+        assert_rebuilt_manifest(&*b.store, &before).await;
         let fresh = Namespace::open(b.store.clone(), "docs").await.unwrap();
         assert_eq!(hits(&fresh).await, expected);
     }
@@ -596,7 +605,7 @@ async fn a_stopped_recovery_ends_with_the_same_manifest() {
                     Err(other) => panic!("{other:?}"),
                 }
 
-                assert_eq!(manifest_of(&*store).await, before);
+                assert_rebuilt_manifest(&*store, &before).await;
                 let fresh = Namespace::open(dynamic(&store), "docs").await.unwrap();
                 assert_eq!(hits(&fresh).await, expected);
                 assert_consistent(dynamic(&store), DIM, L2).await;
@@ -636,7 +645,7 @@ async fn a_namespace_at_level_3_is_recovered_at_level_3() {
         lose_manifest(&*b.store).await;
 
         let (recovered, _) = Namespace::recover(b.store.clone(), "docs").await.unwrap();
-        assert_eq!(manifest_of(&*b.store).await, before);
+        assert_rebuilt_manifest(&*b.store, &before).await;
         assert_eq!(manifest_of(&*b.store).await.segment_format, 3);
         recovered.upsert(vec![doc("c", &[3.0, 0.0])]).await.unwrap();
         recovered.compact(&ROOMY).await.unwrap();

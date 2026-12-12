@@ -32,6 +32,7 @@ from itzma.reports import (
 from itzma.results import FilterPage, Hit, Hits, Row
 from itzma.scan import AsyncScanReader, ScanReader
 from itzma.schema import AttrType, Metric, Schema
+from itzma.search import Dense, SearchHit, SearchResponse, SearchTrace, Snapshot, Sparse
 from itzma.store import Cache, FetchPolicy, Gate, Store
 
 __all__ = [
@@ -75,6 +76,12 @@ __all__ = [
     "NamespaceNotFound",
     "ReadBudgetExceeded",
     "StoreError",
+    "Dense",
+    "SearchHit",
+    "SearchResponse",
+    "SearchTrace",
+    "Snapshot",
+    "Sparse",
     "__version__",
     "attr",
     "configure",

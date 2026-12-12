@@ -26,6 +26,23 @@ async fn create_then_load_roundtrips() {
 }
 
 #[tokio::test]
+async fn a_legacy_manifest_starts_counting_on_its_next_publish() {
+    let store = InMemory::new();
+    let mut legacy = serde_json::to_value(new_manifest()).unwrap();
+    legacy.as_object_mut().unwrap().remove("generation");
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    store
+        .put(&manifest::manifest_path("legacy"), bytes.into())
+        .await
+        .unwrap();
+
+    let (loaded, _) = manifest::load(&store, "legacy").await.unwrap();
+    assert_eq!(loaded.generation, 0);
+    let updated = manifest::update(&store, "legacy", |_| {}).await.unwrap();
+    assert_eq!(updated.generation, 1);
+}
+
+#[tokio::test]
 async fn create_twice_is_namespace_exists() {
     for b in common::backends() {
         eprintln!("backend: {}", b.name);
@@ -88,6 +105,7 @@ async fn concurrent_updates_are_not_lost() {
         }
         let (loaded, _) = manifest::load(&*b.store, "scratch").await.unwrap();
         assert_eq!(loaded.wal_folded_through, K);
+        assert_eq!(loaded.generation, K + 1);
     }
 }
 

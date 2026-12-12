@@ -185,6 +185,24 @@ pub enum Predicate {
     IsEmpty(String),
 }
 
+/// Check an optional filter against a namespace's schema: refused on a
+/// free-form namespace, else [`Predicate::check`]. One copy for every query
+/// kind that takes a filter.
+pub(crate) fn check_filter(
+    schema: &crate::document::Schema,
+    filter: &Option<Predicate>,
+) -> Result<()> {
+    let Some(predicate) = filter else {
+        return Ok(());
+    };
+    if schema.attrs.is_free_form() {
+        return Err(ItzmaError::InvalidQuery(
+            "this namespace has no attribute schema, so there is nothing to filter on",
+        ));
+    }
+    predicate.check(&schema.attrs)
+}
+
 impl Predicate {
     /// A `bool` field is `true`.
     pub fn is_true(field: impl Into<String>) -> Self {

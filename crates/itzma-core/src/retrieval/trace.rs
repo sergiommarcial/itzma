@@ -1,0 +1,552 @@
+//! What a traced search reports about its candidates.
+//!
+//! Each source records its batches as it reads them. The dense engine's
+//! sources share a top-k bound, so how far one reads before it
+//! stops depends on when the others offered to the bound. The trace does not
+//! report that: it replays each source's batches against the final bound,
+//! the `top_k`-th distance of the answer, and reports where that replay
+//! stops, which is the same on every run. The live bound is never tighter
+//! than the final one, so a source always read at least as far as its replay.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+use super::request::{Snapshot, TraceLevel};
+use super::tally_store::PathTally;
+use crate::search::Hit;
+
+/// How a search found its answer, when [`TraceLevel`] asks for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Trace {
+    /// The state the answering attempt read; the response's own snapshot.
+    pub snapshot: Snapshot,
+    /// How many plans the search made: 1, plus one per stale read that sent
+    /// it back to plan again (a segment collected or a WAL object fenced
+    /// under it). The rest of the trace describes the last one.
+    pub attempts: u32,
+    /// One per candidate source, oldest first.
+    pub sources: Vec<SourceTrace>,
+    /// One per pipeline stage that ran after the sources, in order.
+    pub stages: Vec<StageTrace>,
+}
+
+/// What one candidate source proposed and what became of it.
+///
+/// `proposed == kept + Shadowed + Ineligible + Pruned`. Every count except
+/// `requests` and `bytes` is the same on every run against the same state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SourceTrace {
+    /// Which source.
+    pub source: SourceLabel,
+    /// Rows the source considered: those it ranked, plus those it dropped
+    /// before ranking (a flat source tests the predicate first).
+    pub proposed: u64,
+    /// Rows dropped, by reason.
+    pub dropped: BTreeMap<DropReason, u64>,
+    /// Rows that survived shadowing, pruning and the predicate: the source's
+    /// candidates for the answer.
+    pub kept: u64,
+    /// Why the source stopped.
+    pub stop: SourceStop,
+    /// Requests the engine sent for this source's objects. A
+    /// [`CacheStore`](crate::CacheStore) hit counts; a decoded-cache hit
+    /// sends nothing and counts nothing. Not part of the
+    /// determinism promise: cache state changes it.
+    pub requests: u64,
+    /// Bytes those requests returned. Like `requests`, it can vary.
+    pub bytes: u64,
+    /// With [`TraceLevel::Ids`], the rows themselves.
+    pub ids: Option<TracedIds>,
+}
+
+/// Which part of the namespace a source is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SourceLabel {
+    /// One segment read through its index.
+    Segment {
+        /// The segment id.
+        id: String,
+        /// The index kind's name and generation.
+        index: IndexLabel,
+    },
+    /// Consecutive segments read flat, oldest first.
+    Run {
+        /// The segment ids.
+        segments: Vec<String>,
+    },
+    /// The WAL past the manifest's fold point.
+    Tail,
+    /// The exhaustive reference: every live record of the snapshot.
+    Exhaustive,
+}
+
+impl SourceLabel {
+    pub(crate) fn segment(id: &str, kind: &str, generation: u32) -> Self {
+        Self::Segment {
+            id: id.to_owned(),
+            index: IndexLabel {
+                kind: kind.to_owned(),
+                generation,
+            },
+        }
+    }
+}
+
+/// An index a source read through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct IndexLabel {
+    /// Its kind's name (`sq8`, `hnsw`, `sparse`).
+    pub kind: String,
+    /// Its generation.
+    pub generation: u32,
+}
+
+/// Why a candidate left the search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DropReason {
+    /// A newer source holds the id as a document or a tombstone.
+    Shadowed,
+    /// Its attributes fail the request's predicate.
+    Ineligible,
+    /// An attribute index proved it cannot match.
+    Pruned,
+    /// Ranked below the page.
+    OutsidePage,
+}
+
+/// Why a source stopped proposing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SourceStop {
+    /// It had `top_k` kept rows.
+    TopK,
+    /// It had nothing more to propose.
+    Exhausted,
+    /// Nothing it had left could be closer than the answer's `top_k`-th hit.
+    Bound,
+}
+
+/// A stage of the pipeline after the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Stage {
+    /// Every source's kept rows ranked together and cut at `top_k`.
+    Page,
+    /// The page's attributes read.
+    Hydrate,
+}
+
+/// What one stage took in and gave out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StageTrace {
+    /// Which stage.
+    pub stage: Stage,
+    /// Rows in.
+    pub input: u64,
+    /// Rows out.
+    pub output: u64,
+    /// Rows dropped, by reason.
+    pub dropped: BTreeMap<DropReason, u64>,
+    /// With [`TraceLevel::Ids`], the rows it dropped.
+    pub ids: Option<TracedIds>,
+}
+
+/// Up to `max_per_stage` rows, closest first, and how many were left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TracedIds {
+    /// Kept rows first, then each drop reason in order; within each, by
+    /// distance where known, then id.
+    pub ids: Vec<TracedId>,
+    /// Rows past the cap.
+    pub omitted: u64,
+}
+
+/// One traced row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TracedId {
+    /// The record's id.
+    pub id: String,
+    /// Why it was dropped; `None` for a kept row.
+    pub reason: Option<DropReason>,
+    /// Its exact distance, when the source computed one.
+    pub distance: Option<f32>,
+}
+
+/// One row a source handed out.
+pub(crate) struct RowRecord {
+    pub(crate) id: String,
+    pub(crate) reason: Option<DropReason>,
+    pub(crate) distance: Option<f32>,
+}
+
+/// One batch a source handed out, and what it knew about the rest.
+pub(crate) struct BatchRecord {
+    pub(crate) rows: Vec<RowRecord>,
+    /// A lower bound on the exact distance of everything not yet handed out.
+    pub(crate) rest_lower_bound: Option<f32>,
+    pub(crate) exhausted: bool,
+}
+
+/// Everything one source recorded.
+pub(crate) struct SourceRecord {
+    label: SourceLabel,
+    /// Whether the source stopped on the shared bound, so the trace replays
+    /// it against the final one; a source with no shared bound reports what
+    /// it did.
+    replay: bool,
+    /// Rows dropped before anything was ranked.
+    upfront: BTreeMap<DropReason, u64>,
+    batches: Vec<BatchRecord>,
+    stop: SourceStop,
+}
+
+/// Per-source records of one attempt, in plan order.
+pub(crate) struct Recorder {
+    level: TraceLevel,
+    sources: Mutex<Vec<SourceRecord>>,
+}
+
+impl Recorder {
+    pub(crate) fn new(level: TraceLevel) -> Self {
+        Self {
+            level,
+            sources: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Start recording an attempt's sources, dropping an earlier attempt's.
+    /// `replay` is whether the engine stops sources on a shared bound.
+    pub(crate) fn begin(&self, labels: Vec<SourceLabel>, replay: bool) {
+        *self.lock() = labels
+            .into_iter()
+            .map(|label| SourceRecord {
+                label,
+                replay,
+                upfront: BTreeMap::new(),
+                batches: Vec::new(),
+                stop: SourceStop::Exhausted,
+            })
+            .collect();
+    }
+
+    /// Rows source `at` dropped before ranking anything.
+    pub(crate) fn upfront(&self, at: usize, reason: DropReason, rows: u64) {
+        if rows > 0 {
+            if let Some(source) = self.lock().get_mut(at) {
+                *source.upfront.entry(reason).or_insert(0) += rows;
+            }
+        }
+    }
+
+    /// One batch source `at` handed out.
+    pub(crate) fn batch(&self, at: usize, batch: BatchRecord) {
+        if let Some(source) = self.lock().get_mut(at) {
+            source.batches.push(batch);
+        }
+    }
+
+    /// Why source `at` really stopped (used when nothing is replayed, and
+    /// when a replay reaches the last recorded batch).
+    pub(crate) fn stop(&self, at: usize, stop: SourceStop) {
+        if let Some(source) = self.lock().get_mut(at) {
+            source.stop = stop;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SourceRecord>> {
+        self.sources.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The trace of the attempt that answered with `hits`.
+    pub(crate) fn finish(
+        self,
+        top_k: usize,
+        hits: &[Hit],
+        snapshot: Snapshot,
+        attempts: u32,
+        paths: &PathTally,
+        namespace: &str,
+    ) -> Trace {
+        let cap = match self.level {
+            TraceLevel::Ids { max_per_stage } => Some(max_per_stage),
+            _ => None,
+        };
+        let final_bound = if hits.len() >= top_k {
+            hits.last().map_or(f32::INFINITY, |hit| hit.distance)
+        } else {
+            f32::INFINITY
+        };
+        let records = self
+            .sources
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept_ids: Vec<RowRecord> = Vec::new();
+        let sources: Vec<SourceTrace> = records
+            .into_iter()
+            .map(|record| {
+                let (requests, bytes) = paths.of(&record.label, namespace);
+                source_trace(
+                    record,
+                    top_k,
+                    final_bound,
+                    cap,
+                    requests,
+                    bytes,
+                    &mut kept_ids,
+                )
+            })
+            .collect();
+
+        let kept: u64 = sources.iter().map(|s| s.kept).sum();
+        let output = hits.len() as u64;
+        let on_page: HashSet<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        let cut: Vec<RowRecord> = kept_ids
+            .into_iter()
+            .filter(|row| !on_page.contains(row.id.as_str()))
+            .map(|row| RowRecord {
+                reason: Some(DropReason::OutsidePage),
+                ..row
+            })
+            .collect();
+        let page = StageTrace {
+            stage: Stage::Page,
+            input: kept,
+            output,
+            dropped: counted(DropReason::OutsidePage, kept.saturating_sub(output)),
+            ids: cap.map(|cap| traced_ids(cut, cap)),
+        };
+        let hydrate = StageTrace {
+            stage: Stage::Hydrate,
+            input: output,
+            output,
+            dropped: BTreeMap::new(),
+            ids: cap.map(|cap| traced_ids(Vec::new(), cap)),
+        };
+        Trace {
+            snapshot,
+            attempts,
+            sources,
+            stages: vec![page, hydrate],
+        }
+    }
+}
+
+fn counted(reason: DropReason, rows: u64) -> BTreeMap<DropReason, u64> {
+    let mut map = BTreeMap::new();
+    if rows > 0 {
+        map.insert(reason, rows);
+    }
+    map
+}
+
+/// One source's trace: its batches up to where the replay (or the source)
+/// stopped, counted. Its kept rows are added to `kept_ids` for the page.
+fn source_trace(
+    record: SourceRecord,
+    top_k: usize,
+    final_bound: f32,
+    cap: Option<usize>,
+    requests: u64,
+    bytes: u64,
+    kept_ids: &mut Vec<RowRecord>,
+) -> SourceTrace {
+    let mut dropped = record.upfront.clone();
+    let mut proposed: u64 = record.upfront.values().sum();
+    let mut kept: u64 = 0;
+    let mut rows: Vec<RowRecord> = Vec::new();
+    let mut stop = record.stop;
+    for batch in record.batches {
+        for row in batch.rows {
+            proposed += 1;
+            match row.reason {
+                None => kept += 1,
+                Some(reason) => *dropped.entry(reason).or_insert(0) += 1,
+            }
+            rows.push(row);
+        }
+        if !record.replay {
+            continue;
+        }
+        // The engine's own stopping rules, with the final bound for the live
+        // one; the last recorded batch keeps the engine's reason.
+        let replayed = if kept >= top_k as u64 {
+            Some(SourceStop::TopK)
+        } else if batch.exhausted {
+            Some(SourceStop::Exhausted)
+        } else if batch.rest_lower_bound.is_some_and(|lb| lb > final_bound) {
+            Some(SourceStop::Bound)
+        } else {
+            None
+        };
+        if let Some(replayed) = replayed {
+            stop = replayed;
+            break;
+        }
+    }
+    for row in &rows {
+        if row.reason.is_none() {
+            kept_ids.push(RowRecord {
+                id: row.id.clone(),
+                reason: None,
+                distance: row.distance,
+            });
+        }
+    }
+    SourceTrace {
+        source: record.label,
+        proposed,
+        dropped,
+        kept,
+        stop,
+        requests,
+        bytes,
+        ids: cap.map(|cap| traced_ids(rows, cap)),
+    }
+}
+
+/// `rows` in their trace order, cut to `cap`.
+fn traced_ids(mut rows: Vec<RowRecord>, cap: usize) -> TracedIds {
+    rows.sort_by(|a, b| {
+        a.reason
+            .cmp(&b.reason)
+            .then_with(|| match (a.distance, b.distance) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let omitted = rows.len().saturating_sub(cap) as u64;
+    rows.truncate(cap);
+    TracedIds {
+        ids: rows
+            .into_iter()
+            .map(|row| TracedId {
+                id: row.id,
+                reason: row.reason,
+                distance: row.distance,
+            })
+            .collect(),
+        omitted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, reason: Option<DropReason>, distance: f32) -> RowRecord {
+        RowRecord {
+            id: id.into(),
+            reason,
+            distance: Some(distance),
+        }
+    }
+
+    fn hit(id: &str, distance: f32) -> Hit {
+        Hit {
+            id: id.into(),
+            distance,
+            attrs: None,
+        }
+    }
+
+    #[test]
+    fn ids_are_capped_and_counted() {
+        let rows: Vec<RowRecord> = (0..1_005)
+            .rev()
+            .map(|i| row(&format!("r{i:04}"), None, i as f32))
+            .collect();
+        let ids = traced_ids(rows, 1_000);
+        assert_eq!(ids.ids.len(), 1_000);
+        assert_eq!(ids.omitted, 5);
+        assert_eq!(ids.ids[0].id, "r0000");
+    }
+
+    #[test]
+    fn the_replay_stops_where_the_final_bound_says() {
+        let recorder = Recorder::new(TraceLevel::Counts);
+        recorder.begin(vec![SourceLabel::Tail], true);
+        // The answer's 2nd distance is 1.0; after the first batch nothing
+        // left can be under 5.0, so the replay stops there even though the
+        // engine went on (its live bound was looser at the time).
+        recorder.batch(
+            0,
+            BatchRecord {
+                rows: vec![row("a", None, 6.0)],
+                rest_lower_bound: Some(5.0),
+                exhausted: false,
+            },
+        );
+        recorder.batch(
+            0,
+            BatchRecord {
+                rows: vec![row("b", None, 7.0)],
+                rest_lower_bound: Some(8.0),
+                exhausted: false,
+            },
+        );
+        recorder.stop(0, SourceStop::Bound);
+        let trace = recorder.finish(
+            2,
+            &[hit("x", 0.5), hit("y", 1.0)],
+            Snapshot::default(),
+            1,
+            &PathTally::default(),
+            "docs",
+        );
+        let source = &trace.sources[0];
+        assert_eq!(
+            (source.proposed, source.kept, source.stop),
+            (1, 1, SourceStop::Bound)
+        );
+    }
+
+    #[test]
+    fn a_source_without_a_shared_bound_reports_what_it_did() {
+        let recorder = Recorder::new(TraceLevel::Counts);
+        recorder.begin(vec![SourceLabel::Tail], false);
+        recorder.upfront(0, DropReason::Ineligible, 3);
+        recorder.batch(
+            0,
+            BatchRecord {
+                rows: vec![
+                    row("a", None, 1.0),
+                    row("b", Some(DropReason::Shadowed), 2.0),
+                ],
+                rest_lower_bound: Some(0.0),
+                exhausted: false,
+            },
+        );
+        recorder.stop(0, SourceStop::TopK);
+        let trace = recorder.finish(
+            5,
+            &[hit("a", 1.0)],
+            Snapshot::default(),
+            1,
+            &PathTally::default(),
+            "docs",
+        );
+        let source = &trace.sources[0];
+        assert_eq!(source.proposed, 5);
+        assert_eq!(source.kept, 1);
+        assert_eq!(source.dropped.get(&DropReason::Shadowed), Some(&1));
+        assert_eq!(source.dropped.get(&DropReason::Ineligible), Some(&3));
+        assert_eq!(source.stop, SourceStop::TopK);
+    }
+}

@@ -162,6 +162,7 @@ mod put;
 pub mod quant;
 mod query;
 pub mod recover;
+pub mod retrieval;
 pub mod scan;
 pub mod schema_object;
 pub mod search;
@@ -201,6 +202,11 @@ pub use put::{
 };
 pub use query::{DEFAULT_RERANK, QueryOptions};
 pub use recover::RecoverReport;
+pub use retrieval::{
+    DEFAULT_TRACE_IDS, DenseSource, DropReason, IndexLabel, SearchHit, SearchRequest,
+    SearchResponse, Snapshot, SourceLabel, SourceSpec, SourceStop, SourceTrace, SparseSource,
+    Stage, StageTrace, Trace, TraceLevel, TracedId, TracedIds,
+};
 pub use search::Hit;
 pub use segment::Matrix;
 pub use sparse_indexer::{IndexSparseOptions, IndexSparseReport};

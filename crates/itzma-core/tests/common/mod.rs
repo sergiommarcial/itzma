@@ -537,6 +537,19 @@ pub async fn set_segment_format(store: &dyn ObjectStore, level: u32) {
         .unwrap();
 }
 
+/// Rewrite namespace `docs`'s manifest `wal_format` as raw JSON with a plain
+/// put, the way [`set_segment_format`] sets the segment level.
+pub async fn set_wal_format(store: &dyn ObjectStore, level: u32) {
+    let path = manifest::manifest_path("docs");
+    let raw = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    json["wal_format"] = level.into();
+    store
+        .put(&path, serde_json::to_vec(&json).unwrap().into())
+        .await
+        .unwrap();
+}
+
 /// The format version stamped in each live segment of namespace `docs`,
 /// oldest first.
 pub async fn live_segment_versions(store: &dyn ObjectStore) -> Vec<u32> {

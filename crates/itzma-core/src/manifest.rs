@@ -59,6 +59,9 @@ pub const MAX_UPDATE_ATTEMPTS: u32 = 32;
 pub struct Manifest {
     /// Encoding version of this object. See [`FORMAT_VERSION`].
     pub format_version: u32,
+    /// The publication counter for search snapshots. Older manifests start at zero.
+    #[serde(default)]
+    pub generation: u64,
     /// Vector shape and metric, fixed when the namespace was created.
     pub schema: Schema,
     /// Ids of the live segments, oldest first. Each id names the WAL range
@@ -164,6 +167,7 @@ impl Manifest {
     pub fn new(schema: Schema) -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            generation: 1,
             schema,
             live_segments: Vec::new(),
             wal_folded_through: 0,
@@ -354,9 +358,13 @@ where
     let path = manifest_path(namespace);
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let (mut manifest, version) = load(store, namespace).await?;
+        let generation = manifest.generation;
         if !f(&mut manifest) {
             return Ok(None);
         }
+        manifest.generation = generation
+            .checked_add(1)
+            .ok_or_else(|| ItzmaError::CorruptManifest("manifest generation overflow".into()))?;
         let opts = PutOptions::from(PutMode::Update(version));
         match store.put_opts(&path, encode(&manifest)?.into(), opts).await {
             Ok(_) => return Ok(Some(manifest)),

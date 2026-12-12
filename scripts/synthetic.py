@@ -880,6 +880,14 @@ REGISTRY: tuple[Dataset, ...] = (
         readme="Querying",
     ),
     Dataset(
+        name="search-snapshots",
+        since="0.5.0",
+        summary="Dense vectors with tied scores for snapshot, exhaustive search, and trace checks",
+        build=build_flat_search,
+        shown_by="py-itzma/tests/test_synthetic_search_snapshots.py",
+        readme="Search with snapshots and tracing",
+    ),
+    Dataset(
         name="store-blobs",
         since="0.2.0",
         summary="Blobs sized on the edges of a multipart part and of two parts, with ranged and suffix reads on those edges, for the store adapters and the conformance suite",
