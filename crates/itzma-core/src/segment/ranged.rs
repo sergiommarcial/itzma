@@ -52,6 +52,21 @@ use crate::predicate::{BlockZones, Predicate, Tri};
 /// of about 200 thousand rows fits, so opening is one round trip for most.
 const TAIL_GUESS: u64 = 64 * 1024;
 
+/// Where an id is in one segment, with a document's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Located {
+    Doc(u32),
+    Tombstone,
+    No,
+}
+
+/// The block of `firsts` (each block's first id) that could hold `id`.
+fn block_of(firsts: &[String], id: &str) -> Option<usize> {
+    firsts
+        .partition_point(|first| first.as_str() <= id)
+        .checked_sub(1)
+}
+
 /// What a segment holds for one id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Held {
@@ -1292,6 +1307,100 @@ impl<'a> RangedSegment<'a> {
         at.sort_unstable();
         at.dedup();
         Some(at)
+    }
+
+    /// Where `id` is in this segment: a document's row, a tombstone, or
+    /// neither. The Bloom filter first, then one id block, then one tombstone
+    /// block, like [`holds`](Self::holds).
+    pub(crate) async fn locate(&self, id: &str) -> Result<Located> {
+        if !self.bloom().await?.might_contain(id.as_bytes()) {
+            return Ok(Located::No);
+        }
+        let d = &self.directory;
+        if let Some(block) = block_of(&d.id_firsts, id) {
+            let rows = self
+                .cached_block(&d.id_offsets, self.doc_count, Section::Id, block)
+                .await?;
+            if let Ok(at) = rows.binary_search_by(|row| row.as_slice().cmp(id.as_bytes())) {
+                let row = block * BLOCK_ROWS + at;
+                return Ok(Located::Doc(
+                    u32::try_from(row).map_err(|_| self.corrupt("a row past u32"))?,
+                ));
+            }
+        }
+        if let Some(block) = block_of(&d.tombstone_firsts, id) {
+            let rows = self
+                .cached_block(
+                    &d.tombstone_offsets,
+                    self.tombstone_count,
+                    Section::Tombstone,
+                    block,
+                )
+                .await?;
+            if rows
+                .binary_search_by(|row| row.as_slice().cmp(id.as_bytes()))
+                .is_ok()
+            {
+                return Ok(Located::Tombstone);
+            }
+        }
+        Ok(Located::No)
+    }
+
+    /// [`locate`](Self::locate) for every one of `ids`, in order, with the
+    /// id blocks they need fetched together and then the tombstone blocks
+    /// of those not found as documents, each through the fetch planner, so
+    /// a thousand ids cost a few requests rather than one each.
+    pub(crate) async fn locate_many(&self, ids: &[&str]) -> Result<Vec<Located>> {
+        let bloom = self.bloom().await?;
+        let maybe: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| bloom.might_contain(id.as_bytes()))
+            .collect();
+        let d = &self.directory;
+        let blocks = |firsts: &[String], ids: &[&str]| -> Vec<usize> {
+            let mut blocks: Vec<usize> = ids.iter().filter_map(|id| block_of(firsts, id)).collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            blocks
+        };
+        self.blocks_of(
+            &d.id_offsets,
+            self.doc_count,
+            Section::Id,
+            &blocks(&d.id_firsts, &maybe),
+        )
+        .await?;
+        let mut docs = Vec::with_capacity(maybe.len());
+        for id in &maybe {
+            docs.push(self.locate(id).await?);
+        }
+        let not_docs: Vec<&str> = maybe
+            .iter()
+            .zip(&docs)
+            .filter(|(_, at)| !matches!(at, Located::Doc(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        self.blocks_of(
+            &d.tombstone_offsets,
+            self.tombstone_count,
+            Section::Tombstone,
+            &blocks(&d.tombstone_firsts, &not_docs),
+        )
+        .await?;
+        // Every block is held now: `locate` reads them from the cache.
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.locate(id).await?);
+        }
+        Ok(out)
+    }
+
+    /// Load the Bloom filter now, so a later [`locate`](Self::locate) does
+    /// not wait for it.
+    pub(crate) async fn load_bloom(&self) -> Result<()> {
+        self.bloom().await.map(|_| ())
     }
 
     /// Whether the block of `firsts` that could hold `id` does.

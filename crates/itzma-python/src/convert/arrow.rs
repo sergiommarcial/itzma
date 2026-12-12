@@ -46,6 +46,35 @@ enum AttrColumn {
     TextList(ArrayRef),
     IntList(ArrayRef),
     NumberList(ArrayRef),
+    /// A struct of `lat` and `lon`: the struct (for its nulls) and both
+    /// children as `float64`.
+    Geo(ArrayRef, ArrayRef, ArrayRef),
+}
+
+/// A struct with exactly two number children, `lat` and `lon`.
+fn is_geo(fields: &arrow_schema::Fields) -> bool {
+    let mut names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+    names.sort_unstable();
+    names == ["lat", "lon"] && fields.iter().all(|f| is_number(f.data_type()))
+}
+
+fn geo_column(name: &str, col: &ArrayRef) -> Result<AttrColumn, String> {
+    let points = col.as_struct();
+    let child = |which: &str| -> Result<ArrayRef, String> {
+        let child = points
+            .column_by_name(which)
+            .ok_or_else(|| format!("column {name:?}: no {which:?}"))?;
+        cast_to(name, child, &DataType::Float64)
+    };
+    let (lat, lon) = (child("lat")?, child("lon")?);
+    for row in (0..points.len()).filter(|&row| points.is_valid(row)) {
+        if lat.is_null(row) || lon.is_null(row) {
+            return Err(format!(
+                "column {name:?}: row {row}: a point needs both lat and lon, or is null as a whole"
+            ));
+        }
+    }
+    Ok(AttrColumn::Geo(col.clone(), lat, lon))
 }
 
 fn is_string(t: &DataType) -> bool {
@@ -88,10 +117,11 @@ impl AttrColumn {
             {
                 AttrColumn::NumberList(cast_to(name, col, &list_of(DataType::Float64))?)
             }
+            DataType::Struct(fields) if is_geo(fields) => geo_column(name, col)?,
             other => {
                 return Err(format!(
                     "column {name:?}: type {other} cannot be an attribute; use bool, a number, \
-                     a string, or a list of strings or numbers"
+                     a string, a list of strings or numbers, or a struct of lat and lon"
                 ));
             }
         })
@@ -140,6 +170,19 @@ impl AttrColumn {
                         })
                         .collect(),
                 )
+            }
+            AttrColumn::Geo(points, ..) if points.is_null(row) => Value::Null,
+            AttrColumn::Geo(_, lat, lon) => {
+                let mut point = Map::with_capacity(2);
+                point.insert(
+                    "lat".into(),
+                    number(lat.as_primitive::<Float64Type>().value(row))?,
+                );
+                point.insert(
+                    "lon".into(),
+                    number(lon.as_primitive::<Float64Type>().value(row))?,
+                );
+                Value::Object(point)
             }
             AttrColumn::NumberList(a) if a.is_null(row) => Value::Null,
             AttrColumn::NumberList(a) => {
@@ -224,6 +267,11 @@ impl AttrColumn {
                     offsets,
                 }
             }
+            AttrColumn::Geo(points, lat, lon) => Column::GeoPoint {
+                valid: validity(points),
+                lat: lat.as_primitive::<Float64Type>().values().to_vec(),
+                lon: lon.as_primitive::<Float64Type>().values().to_vec(),
+            },
             AttrColumn::IntList(a) => {
                 let list = a.as_list::<i32>();
                 let items = list_items(list);
@@ -530,6 +578,26 @@ mod tests {
         Arc::new(b.finish())
     }
 
+    /// A struct column of `lat` and `lon`, as pyarrow builds one from dicts.
+    fn geo_points(rows: &[Option<(f64, f64)>]) -> ArrayRef {
+        let fields = Fields::from(vec![
+            Field::new("lat", DataType::Float64, true),
+            Field::new("lon", DataType::Float64, true),
+        ]);
+        let mut b = StructBuilder::from_fields(fields, rows.len());
+        for row in rows {
+            let (lat, lon) = row.unwrap_or_default();
+            b.field_builder::<Float64Builder>(0)
+                .expect("lat")
+                .append_value(lat);
+            b.field_builder::<Float64Builder>(1)
+                .expect("lon")
+                .append_value(lon);
+            b.append(row.is_some());
+        }
+        Arc::new(b.finish())
+    }
+
     fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
         RecordBatch::try_from_iter(columns).expect("batch")
     }
@@ -574,6 +642,7 @@ mod tests {
         nums.append(true);
         let nums: ArrayRef = Arc::new(nums.finish());
         let nothing: ArrayRef = Arc::new(NullArray::new(3));
+        let place = geo_points(&[Some((48.85, 2.35)), None, Some((-90.0, 180.0))]);
 
         let fields = Fields::from(vec![
             Field::new("term", DataType::UInt32, false),
@@ -612,6 +681,7 @@ mod tests {
             ("years", years),
             ("nums", nums),
             ("nothing", nothing),
+            ("place", place),
             ("sparse", sparse),
         ])
     }
@@ -637,7 +707,8 @@ mod tests {
                     .field("tag", AttrType::Text)
                     .field("years", AttrType::NumberSet)
                     .field("nums", AttrType::NumberSet)
-                    .field("nothing", AttrType::Text),
+                    .field("nothing", AttrType::Text)
+                    .field("place", AttrType::GeoPoint),
             );
             let ns = Namespace::create(store.clone(), "docs", schema)
                 .await
@@ -719,6 +790,78 @@ mod tests {
             ("when", when),
         ]))
         .expect_err("a date column");
+        assert!(err.contains("cannot be an attribute"), "{err}");
+    }
+
+    #[test]
+    fn geo_points_are_structs_of_lat_and_lon() {
+        let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let vectors = || fixed_vectors(&[[1.0, 0.0], [0.0, 1.0]]);
+        let place = geo_points(&[Some((1.5, -2.0)), None]);
+        let docs = documents(&batch(vec![
+            ("id", ids.clone()),
+            ("vector", vectors()),
+            ("place", place),
+        ]))
+        .expect("docs");
+        assert_eq!(
+            docs[0].attrs,
+            Some(json!({"place": {"lat": 1.5, "lon": -2.0}}))
+        );
+        assert_eq!(docs[1].attrs, Some(json!({"place": null})));
+
+        // Integer children are numbers too.
+        let fields = Fields::from(vec![
+            Field::new("lat", DataType::Int64, true),
+            Field::new("lon", DataType::Int64, true),
+        ]);
+        let ints: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            fields,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef,
+            ],
+            None,
+        ));
+        let cols = columns_from_batch(&batch(vec![
+            ("id", ids.clone()),
+            ("vector", vectors()),
+            ("place", ints),
+        ]));
+        assert!(cols.is_ok(), "{:?}", cols.err());
+
+        let fields = Fields::from(vec![
+            Field::new("lat", DataType::Float64, true),
+            Field::new("lon", DataType::Float64, true),
+        ]);
+        let null_child: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            fields,
+            vec![
+                Arc::new(Float64Array::from(vec![Some(1.0), None])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![2.0, 3.0])) as ArrayRef,
+            ],
+            None,
+        ));
+        let err = columns_from_batch(&batch(vec![
+            ("id", ids.clone()),
+            ("vector", vectors()),
+            ("place", null_child),
+        ]))
+        .expect_err("a null latitude in a point");
+        assert!(err.contains("row 1") && err.contains("place"), "{err}");
+
+        let fields = Fields::from(vec![Field::new("x", DataType::Float64, true)]);
+        let other: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            fields,
+            vec![Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef],
+            None,
+        ));
+        let err = columns_from_batch(&batch(vec![
+            ("id", ids),
+            ("vector", vectors()),
+            ("other", other),
+        ]))
+        .expect_err("a struct that is not a point");
         assert!(err.contains("cannot be an attribute"), "{err}");
     }
 

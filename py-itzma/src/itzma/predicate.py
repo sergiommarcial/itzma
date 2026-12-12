@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from itzma.geo import GeoPoint
 
 Node = dict[str, Any]
 
@@ -220,6 +223,35 @@ class Attr:
     def is_empty(self) -> Expr:
         """A set field is present and has no elements."""
         return Expr({"IsEmpty": self._name})
+
+    def within(self, center: GeoPoint, radius_m: float) -> Expr:
+        """Experimental. A ``geo_point`` field is at most ``radius_m`` metres from ``center``
+        (great-circle distance on a sphere, the edge included). A record with
+        no location is never within."""
+        return Expr(
+            {
+                "GeoRadius": {
+                    "field": self._name,
+                    "center": {"lat": center.lat, "lon": center.lon},
+                    "radius_m": _number(radius_m),
+                }
+            }
+        )
+
+    def within_box(self, south: float, west: float, north: float, east: float) -> Expr:
+        """Experimental. A ``geo_point`` field is inside the box, every edge included.
+        ``west > east`` crosses the antimeridian."""
+        return Expr(
+            {
+                "GeoBox": {
+                    "field": self._name,
+                    "south": _number(south),
+                    "west": _number(west),
+                    "north": _number(north),
+                    "east": _number(east),
+                }
+            }
+        )
 
 
 def attr(name: str) -> Attr:

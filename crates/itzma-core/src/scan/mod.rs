@@ -309,6 +309,7 @@ pub(crate) fn validate(options: &ScanOptions, schema: &Schema) -> Result<()> {
 
 /// Refuse a projection naming a field the schema does not declare
 /// (`UnknownAttr`), or any field on a free-form namespace (`InvalidQuery`).
+/// What `scan`, `get` and `lookup` share.
 pub(crate) fn check_projection(
     attrs: &AttrColumns,
     schema: &crate::attrs::AttrSchema,
@@ -365,7 +366,9 @@ async fn run(o: &Owned, tx: &mut mpsc::Sender<Result<ScanBatch>>) -> Result<()> 
         vectors: o.options.columns.vectors,
         sparse: o.options.columns.sparse,
         dim: o.schema.dim,
+        renew: true,
         lane: Lane::Maintenance,
+        drawn: std::sync::atomic::AtomicU64::new(0),
     });
     if o.options.limit == Some(0) {
         return Ok(());

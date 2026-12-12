@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, overload
@@ -10,6 +11,7 @@ import numpy as np
 import numpy.typing as npt
 
 from itzma import _itzma
+from itzma.search import Snapshot
 
 
 @dataclass(frozen=True)
@@ -138,3 +140,45 @@ class FilterPage(Sequence[Row]):
         # Not ``pl.DataFrame(self)``: Polars reads a Sequence as rows before it
         # looks for ``__arrow_c_stream__``, which loses the typed layout.
         return pl.DataFrame(self._data.to_arrow())
+
+
+@dataclass(frozen=True)
+class Record:
+    """One record from ``get`` or ``lookup``. ``vector`` and ``sparse`` are
+    ``None`` unless asked for; ``attrs`` keeps only the fields asked for."""
+
+    id: str
+    attrs: dict[str, Any] | None
+    vector: npt.NDArray[np.float32] | None
+    sparse: list[tuple[int, float]] | None
+
+    @staticmethod
+    def _from(raw: dict[str, Any]) -> Record:
+        vector = raw.get("vector")
+        sparse = raw.get("sparse")
+        return Record(
+            id=raw["id"],
+            attrs=raw.get("attrs"),
+            vector=None if vector is None else np.asarray(vector, dtype=np.float32),
+            sparse=None if sparse is None else [(int(t), float(w)) for t, w in sparse],
+        )
+
+
+@dataclass(frozen=True)
+class GetResult:
+    """What ``get`` or ``lookup`` found. ``get`` gives records in the order
+    asked (a repeated id repeats); ``lookup`` gives them by value asked,
+    then by id. ``missing`` lists the ids or values with no live record."""
+
+    records: list[Record]
+    missing: list[str]
+    snapshot: Snapshot
+
+    @staticmethod
+    def _from_json(text: str) -> GetResult:
+        raw = json.loads(text)
+        return GetResult(
+            records=[Record._from(r) for r in raw["records"]],
+            missing=list(raw["missing"]),
+            snapshot=Snapshot(raw["snapshot"]["generation"], raw["snapshot"]["seq"]),
+        )

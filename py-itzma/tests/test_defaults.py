@@ -46,6 +46,10 @@ EXPECTED: dict[tuple[str, str], Any] = {
     ("index", "rebuild"): D["index"]["rebuild"],
     ("index_sparse", "rebuild"): D["index_sparse"]["rebuild"],
     ("index_attrs", "rebuild"): D["index_attrs"]["rebuild"],
+    ("get", "vectors"): D["get"]["vectors"],
+    ("get", "sparse"): D["get"]["sparse"],
+    ("lookup", "vectors"): D["get"]["vectors"],
+    ("lookup", "sparse"): D["get"]["sparse"],
     ("compact", "max_segments"): D["compaction"]["max_segments"],
     ("compact", "max_segment_bytes"): D["compaction"]["max_segment_bytes"],
     ("gc", "min_age"): D["gc"]["min_age_secs"],
@@ -122,3 +126,19 @@ def test_maintenance_lease_defaults_match_the_core() -> None:
 def test_maintenance_is_on_by_default(cls: type, method: str) -> None:
     default = inspect.signature(getattr(cls, method)).parameters["maintenance"].default
     assert default == itzma.Maintenance()
+
+
+def test_fusion_defaults_match_the_core() -> None:
+    assert itzma.Rrf().k == D["fusion"]["rrf_k"]
+    assert itzma.Dense([0.0]).rerank == D["query"]["rerank"]
+    policy = itzma.DepthPolicy()
+    assert policy.min == D["fusion"]["source_depth_min"]
+    assert policy.factor == D["fusion"]["source_depth_factor"]
+
+
+def test_diversity_defaults_match_the_core() -> None:
+    expansion = itzma.Expansion()
+    assert expansion.max_rounds == D["diversity"]["expansion_rounds"]
+    assert expansion.max_candidates == D["diversity"]["expansion_candidates"]
+    assert D["diversity"]["mmr_lambda"] == pytest.approx(0.7)
+    assert itzma.Mmr().lambda_ is None

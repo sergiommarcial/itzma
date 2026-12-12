@@ -50,6 +50,7 @@ pub(crate) fn tag(ty: AttrType) -> u8 {
         AttrType::Text => 2,
         AttrType::TextSet => 3,
         AttrType::NumberSet => 4,
+        AttrType::GeoPoint => 5,
     }
 }
 
@@ -60,6 +61,7 @@ pub(crate) fn type_of_tag(tag: u8) -> Option<AttrType> {
         2 => AttrType::Text,
         3 => AttrType::TextSet,
         4 => AttrType::NumberSet,
+        5 => AttrType::GeoPoint,
         _ => return None,
     })
 }
@@ -418,6 +420,12 @@ pub(crate) enum Values {
         ends: Vec<u32>,
         items: Texts,
     },
+    /// Every valued row's latitude, then every longitude, each kept as
+    /// written (an integer stays an integer, 180 stays 180).
+    Geo {
+        lat: Numbers,
+        lon: Numbers,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -585,6 +593,17 @@ impl ColumnBlock {
                     items: Texts::build(&strings)?,
                 }
             }
+            AttrType::GeoPoint => {
+                let (mut lat, mut lon) = (Numbers::default(), Numbers::default());
+                for v in &values {
+                    let point = v.as_object().filter(|m| m.len() == 2).ok_or_else(wrong)?;
+                    let part =
+                        |key: &str| point.get(key).and_then(Value::as_number).ok_or_else(wrong);
+                    lat.push(part("lat")?);
+                    lon.push(part("lon")?);
+                }
+                Values::Geo { lat, lon }
+            }
         };
         Ok(Column {
             present,
@@ -617,6 +636,10 @@ impl ColumnBlock {
                     ends.iter()
                         .for_each(|e| out.extend_from_slice(&e.to_le_bytes()));
                     items.encode(out);
+                }
+                Values::Geo { lat, lon } => {
+                    lat.encode(out);
+                    lon.encode(out);
                 }
             }
             // A block holds at most 256 rows of bounded columns, far below 4 GiB.
@@ -707,6 +730,16 @@ impl ColumnBlock {
                 let ends = Self::read_set_ends(r, k)?;
                 let items = Texts::read(r, ends[k] as usize)?;
                 Values::TextSet { ends, items }
+            }
+            AttrType::GeoPoint => {
+                let lat = Numbers::read(r, k)?;
+                let lon = Numbers::read(r, k)?;
+                for row in 0..k {
+                    if crate::geo::GeoPoint::new(lat.as_f64(row), lon.as_f64(row)).is_err() {
+                        return Err(r.corrupt(format!("{}: a geo point out of range", field.name)));
+                    }
+                }
+                Values::Geo { lat, lon }
             }
         };
         Ok(Column {
@@ -826,6 +859,7 @@ impl ColumnBlock {
                         Values::Text(t) => texts(t),
                         Values::NumberSet { ends, items } => ends.len() * 4 + numbers(items),
                         Values::TextSet { ends, items } => ends.len() * 4 + texts(items),
+                        Values::Geo { lat, lon } => numbers(lat) + numbers(lon),
                     }
             })
             .sum();
@@ -851,6 +885,12 @@ impl Column {
                     .map(|e| Value::String(items.get(e).to_owned()))
                     .collect(),
             ),
+            Values::Geo { lat, lon } => {
+                let mut point = serde_json::Map::new();
+                point.insert("lat".into(), lat.number(j));
+                point.insert("lon".into(), lon.number(j));
+                Value::Object(point)
+            }
         }
     }
 }
@@ -869,7 +909,8 @@ mod tests {
                 .field("n", AttrType::Number)
                 .field("s", AttrType::Text)
                 .field("ss", AttrType::TextSet)
-                .field("ns", AttrType::NumberSet),
+                .field("ns", AttrType::NumberSet)
+                .field("g", AttrType::GeoPoint),
         )
     }
 
@@ -887,12 +928,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_point_out_of_range_is_refused() {
+        let fields = fields_of(&AttrSchema::new().field("g", AttrType::GeoPoint));
+        let rows = [Some(json!({"g": {"lat": 10.5, "lon": 20.25}}))];
+        let block = ColumnBlock::from_rows(&fields, &rows).expect("from_rows");
+        let mut bytes = Vec::new();
+        block.encode(&mut bytes);
+        let at = bytes
+            .windows(8)
+            .position(|w| w == 10.5f64.to_le_bytes())
+            .expect("the latitude's bytes");
+        bytes[at..at + 8].copy_from_slice(&95.5f64.to_le_bytes());
+        let err = ColumnBlock::decode("t", &fields, &bytes, 1).unwrap_err();
+        assert!(err.to_string().contains("geo point out of range"), "{err}");
+    }
+
+    #[test]
     fn rows_round_trip_exactly() {
         let rows = vec![
             None,
             Some(json!({})),
-            Some(json!({"b": null, "n": null, "s": null, "ss": null, "ns": null})),
-            Some(json!({"b": true, "n": 5, "s": "x", "ss": ["a", "a", "b"], "ns": [1, 1.5]})),
+            Some(json!({"b": null, "n": null, "s": null, "ss": null, "ns": null, "g": null})),
+            Some(
+                json!({"b": true, "n": 5, "s": "x", "ss": ["a", "a", "b"], "ns": [1, 1.5], "g": {"lat": 1, "lon": -2}}),
+            ),
+            Some(json!({"g": {"lat": 48.8566, "lon": 180.0}})),
+            Some(json!({"g": {"lat": -0.0, "lon": -180}})),
             Some(json!({"b": false, "n": 5.0, "ss": [], "ns": []})),
             Some(json!({"n": -5})),
             Some(json!({"n": -0.0})),
@@ -1044,6 +1105,9 @@ mod tests {
             json!({"ss": [1]}),
             json!({"ns": ["1"]}),
             json!({"ns": [null]}),
+            json!({"g": {"lat": 1.0}}),
+            json!({"g": {"lat": 1.0, "lon": 2.0, "x": 3.0}}),
+            json!({"g": [1.0, 2.0]}),
         ] {
             let err = ColumnBlock::from_rows(&fields, &[Some(bad.clone())]).unwrap_err();
             assert!(
@@ -1056,7 +1120,9 @@ mod tests {
     #[test]
     fn every_truncation_is_refused() {
         let rows = vec![
-            Some(json!({"b": true, "n": 5, "s": "x", "ss": ["a"], "ns": [1]})),
+            Some(
+                json!({"b": true, "n": 5, "s": "x", "ss": ["a"], "ns": [1], "g": {"lat": 10, "lon": 20.5}}),
+            ),
             None,
             Some(json!({"n": 2.5, "s": "x"})),
         ];
@@ -1079,7 +1145,9 @@ mod tests {
     #[test]
     fn a_flipped_bit_never_panics_and_never_changes_a_row_silently() {
         let rows = vec![
-            Some(json!({"b": true, "n": 5, "s": "x", "ss": ["a", "b"], "ns": [1, 2.5]})),
+            Some(
+                json!({"b": true, "n": 5, "s": "x", "ss": ["a", "b"], "ns": [1, 2.5], "g": {"lat": -45.5, "lon": 170}}),
+            ),
             None,
             Some(json!({"n": -2, "s": "x", "ss": []})),
         ];

@@ -16,9 +16,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use itzma_core::{
-    CompactionOptions, FilterOptions, GcOptions, IndexAttrsOptions, IndexOptions,
-    IndexSparseOptions, MaintenanceOptions, QueryOptions, SparseQueryOptions, StreamOptions,
-    WriteKey,
+    CompactionOptions, FilterOptions, GcOptions, GetOptions, IndexAttrsOptions, IndexOptions,
+    IndexSparseOptions, MaintenanceOptions, QueryOptions, SearchRequest, SparseQueryOptions,
+    StreamOptions, WriteKey,
 };
 
 use crate::convert::arrow::PyArrowStream;
@@ -661,6 +661,55 @@ impl PyNamespace {
         )
     }
 
+    fn get(&self, py: Python<'_>, ids: Vec<String>, options: &str) -> PyResult<String> {
+        let o: GetOptions = options::merge(options).map_err(error::input)?;
+        self.report(py, |ns| get_call(ns, ids, o))
+    }
+
+    fn get_async<'py>(
+        &self,
+        py: Python<'py>,
+        ids: Vec<String>,
+        options: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let o: GetOptions = options::merge(options).map_err(error::input)?;
+        self.report_async(py, |ns| get_call(ns, ids, o))
+    }
+
+    fn lookup(
+        &self,
+        py: Python<'_>,
+        field: String,
+        values: Vec<String>,
+        options: &str,
+    ) -> PyResult<String> {
+        let o: GetOptions = options::merge(options).map_err(error::input)?;
+        self.report(py, |ns| lookup_call(ns, field, values, o))
+    }
+
+    fn lookup_async<'py>(
+        &self,
+        py: Python<'py>,
+        field: String,
+        values: Vec<String>,
+        options: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let o: GetOptions = options::merge(options).map_err(error::input)?;
+        self.report_async(py, |ns| lookup_call(ns, field, values, o))
+    }
+
+    fn search(&self, py: Python<'_>, request: &str) -> PyResult<String> {
+        let ns = self.handle()?;
+        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        runtime::block_on(py, search_call(ns, request))
+    }
+
+    fn search_async<'py>(&self, py: Python<'py>, request: &str) -> PyResult<Bound<'py, PyAny>> {
+        let ns = self.handle()?;
+        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        runtime::spawn(py, search_call(ns, request))
+    }
+
     fn filter(&self, py: Python<'_>, predicate: &str, options: &str) -> PyResult<PyRows> {
         let ns = self.handle()?;
         let predicate = predicate::parse(predicate).map_err(error::input)?;
@@ -814,6 +863,28 @@ async fn gc_call(ns: Arc<Namespace>, o: GcOptions) -> PyResult<String> {
 async fn maintain_call(ns: Arc<Namespace>, o: MaintenanceOptions) -> PyResult<String> {
     let r = ns.maintain(&o).await.map_err(error::to_py)?;
     Ok(reports::maintenance(&r).to_string())
+}
+
+async fn get_call(ns: Arc<Namespace>, ids: Vec<String>, o: GetOptions) -> PyResult<String> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let r = ns.get(&ids, &o).await.map_err(error::to_py)?;
+    serde_json::to_string(&r).map_err(|e| error::input(e.to_string()))
+}
+
+async fn lookup_call(
+    ns: Arc<Namespace>,
+    field: String,
+    values: Vec<String>,
+    o: GetOptions,
+) -> PyResult<String> {
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let r = ns.lookup(&field, &values, &o).await.map_err(error::to_py)?;
+    serde_json::to_string(&r).map_err(|e| error::input(e.to_string()))
+}
+
+async fn search_call(ns: Arc<Namespace>, request: SearchRequest) -> PyResult<String> {
+    let response = ns.search(&request).await.map_err(error::to_py)?;
+    serde_json::to_string(&response).map_err(|e| error::input(e.to_string()))
 }
 
 async fn query_call(

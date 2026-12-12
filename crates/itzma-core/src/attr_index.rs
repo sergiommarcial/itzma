@@ -95,7 +95,8 @@ impl Kind {
     pub(crate) fn of(ty: AttrType) -> Kind {
         match ty {
             AttrType::Bool => Kind::Bool,
-            AttrType::Number | AttrType::NumberSet => Kind::Number,
+            // A geo field is never indexed (refused at `create`).
+            AttrType::Number | AttrType::NumberSet | AttrType::GeoPoint => Kind::Number,
             AttrType::Text | AttrType::TextSet => Kind::Text,
         }
     }
@@ -553,10 +554,14 @@ pub(crate) fn could_resolve(predicate: &Predicate, indexed: &BTreeSet<&str>) -> 
     match predicate {
         Predicate::And(items) => items.iter().any(|item| could_resolve(item, indexed)),
         Predicate::Or(items) => items.iter().all(|item| could_resolve(item, indexed)),
+        // Geo is never indexed: a geo condition resolves
+        // nothing, like `Not`; an `And` with an indexed conjunct still does.
         Predicate::Not(_)
         | Predicate::IsNull(_)
         | Predicate::IsNotNull(_)
-        | Predicate::IsEmpty(_) => false,
+        | Predicate::IsEmpty(_)
+        | Predicate::GeoRadius { .. }
+        | Predicate::GeoBox { .. } => false,
         Predicate::IsTrue(field)
         | Predicate::IsFalse(field)
         | Predicate::NumberIn { field, .. }
@@ -607,7 +612,9 @@ pub(crate) fn index_candidates(predicate: &Predicate, index: &AttrIndex) -> Opti
         Predicate::Not(_)
         | Predicate::IsNull(_)
         | Predicate::IsNotNull(_)
-        | Predicate::IsEmpty(_) => None,
+        | Predicate::IsEmpty(_)
+        | Predicate::GeoRadius { .. }
+        | Predicate::GeoBox { .. } => None,
         Predicate::IsTrue(field) => index.field(field).map(|f| f.rows_eq(&Value::Bool(true))),
         Predicate::IsFalse(field) => index.field(field).map(|f| f.rows_eq(&Value::Bool(false))),
         Predicate::Number { field, op, value } => {
@@ -702,7 +709,7 @@ pub(crate) fn field_value(
         AttrType::Bool => value.as_bool().map(Value::Bool),
         AttrType::Number => value.as_f64().map(Value::number),
         AttrType::Text => value.as_str().map(|s| Value::Text(s.to_string())),
-        AttrType::TextSet | AttrType::NumberSet => None,
+        AttrType::TextSet | AttrType::NumberSet | AttrType::GeoPoint => None,
     }
 }
 
@@ -726,7 +733,7 @@ pub(crate) fn field_elements(
         .filter_map(|item| match ty {
             AttrType::TextSet => item.as_str().map(|s| Value::Text(s.to_string())),
             AttrType::NumberSet => item.as_f64().map(Value::number),
-            AttrType::Bool | AttrType::Number | AttrType::Text => None,
+            AttrType::Bool | AttrType::Number | AttrType::Text | AttrType::GeoPoint => None,
         })
         .collect()
 }

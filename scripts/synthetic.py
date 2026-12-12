@@ -790,6 +790,74 @@ def build_flat_search(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
 
 
+def build_geo_catalogue(directory: Path, size: str, rng: random.Random) -> Built:
+    """A catalogue with points on either side of the antimeridian."""
+    rows = [
+        {"id": "east", "vector": [0.0], "attrs": {"key": "coast", "loc": {"lat": 0, "lon": 179}}},
+        {"id": "west", "vector": [1.0], "attrs": {"key": "coast", "loc": {"lat": 0, "lon": -179}}},
+        {"id": "missing", "vector": [0.0], "attrs": {"key": "coast"}},
+    ]
+    for number in range(300 if size == "small" else 10_000):
+        rows.append(
+            {
+                "id": f"inland-{number:06d}",
+                "vector": [round(rng.random(), 6)],
+                "attrs": {"key": "inland", "loc": {"lat": 45, "lon": 0}},
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+def build_hybrid_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {"id": "dense", "vector": [0.0], "sparse": [[8, 1.0]]},
+        {"id": "both", "vector": [0.1], "sparse": [[7, 1.0]]},
+        {"id": "sparse", "vector": [5.0], "sparse": [[7, 2.0]]},
+    ]
+    for number in range(40 if size == "small" else 4_000):
+        rows.append(
+            {"id": f"other-{number:06d}", "vector": [10.0 + rng.random()], "sparse": [[8, 1.0]]}
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+def build_ranked_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {"id": "near", "vector": [0.1], "attrs": {"time": 100, "loc": {"lat": 0, "lon": 0}}},
+        {"id": "fresh", "vector": [0.4], "attrs": {"time": 1000, "loc": {"lat": 3, "lon": 1}}},
+        {"id": "pinned", "vector": [9.0], "attrs": {"time": 50, "loc": {"lat": 16, "lon": 20}}},
+    ]
+    for number in range(40 if size == "small" else 4_000):
+        rows.append(
+            {
+                "id": f"older-{number:06d}",
+                "vector": [10.0 + rng.random()],
+                "attrs": {"time": number % 40, "loc": {"lat": 40, "lon": 1}},
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+def build_diverse_clusters(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {
+            "id": f"first-{index:04d}",
+            "vector": [1.0 + round(rng.random() / 100, 6), 0.0],
+            "attrs": {"group": "first"},
+        }
+        for index in range(18 if size == "small" else 180)
+    ]
+    rows.extend([
+        {"id": "second", "vector": [0.0, 1.0], "attrs": {"group": "second"}},
+        {"id": "third", "vector": [-1.0, 0.0], "attrs": {"group": "third"}},
+    ])
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -878,6 +946,46 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
         readme="Querying",
+    ),
+    Dataset(
+        name="diverse-clusters",
+        since="0.5.0",
+        summary="A leading cluster of near-duplicate vectors and two smaller groups to exercise expansion",
+        build=build_diverse_clusters,
+        shown_by="py-itzma/tests/test_synthetic_diverse_clusters.py",
+        readme="Diversity and expansion",
+    ),
+    Dataset(
+        name="ranked-documents",
+        since="0.5.0",
+        summary="Dense vectors, timestamps, and points for score boosts, thresholds, and pins",
+        build=build_ranked_documents,
+        shown_by="py-itzma/tests/test_synthetic_ranked_documents.py",
+        readme="Ranking controls",
+    ),
+    Dataset(
+        name="hybrid-documents",
+        since="0.5.0",
+        summary="Dense and sparse queries with different first choices and one record strong in both",
+        build=build_hybrid_documents,
+        shown_by="py-itzma/tests/test_synthetic_hybrid_documents.py",
+        readme="Hybrid search",
+    ),
+    Dataset(
+        name="geo-catalogue",
+        since="0.5.0",
+        summary="An indexed catalogue with points on both sides of the antimeridian and a missing location",
+        build=build_geo_catalogue,
+        shown_by="py-itzma/tests/test_synthetic_geo_catalogue.py",
+        readme="Record lookup and geographic filters",
+    ),
+    Dataset(
+        name="search-snapshots",
+        since="0.5.0",
+        summary="Dense vectors with tied scores for snapshot, exhaustive search, and trace checks",
+        build=build_flat_search,
+        shown_by="py-itzma/tests/test_synthetic_search_snapshots.py",
+        readme="Search with snapshots and tracing",
     ),
     Dataset(
         name="store-blobs",

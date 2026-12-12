@@ -23,5 +23,7 @@
   "and_flat": {"And": [{"IsTrue": "flag"}, {"IsNull": "tag"}, {"IsEmpty": "labels"}]},
   "or_flat": {"Or": [{"IsTrue": "flag"}, {"IsNull": "tag"}, {"IsEmpty": "labels"}]},
   "not": {"Not": {"IsTrue": "flag"}},
-  "nested": {"And": [{"Or": [{"IsTrue": "flag"}, {"IsNull": "tag"}]}, {"Not": {"IsEmpty": "labels"}}]}
+  "nested": {"And": [{"Or": [{"IsTrue": "flag"}, {"IsNull": "tag"}]}, {"Not": {"IsEmpty": "labels"}}]},
+  "geo_radius": {"GeoRadius": {"field": "place", "center": {"lat": 48.85, "lon": 2.35}, "radius_m": 1000.0}},
+  "geo_box": {"GeoBox": {"field": "place", "south": -10.0, "west": 170.0, "north": 10.0, "east": -170.0}}
 }

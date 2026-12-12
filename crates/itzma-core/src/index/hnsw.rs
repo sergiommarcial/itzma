@@ -325,6 +325,123 @@ pub(crate) fn build(
     data_size: u64,
     metric: Metric,
 ) -> Result<Bytes> {
+    let built = build_graph(matrix, dim, rows, metric)?;
+    encode(&built, dim, rows, data_size)
+}
+
+/// The most rounds [`connect_unreachable`] runs: each makes every row it can
+/// reach in one step reachable, so a real graph needs one or two.
+const REPAIR_ROUNDS: usize = 32;
+
+/// Rows reachable at layer 0 from `entry`.
+fn reachable(nodes: &[BuildNode], entry: u32) -> Vec<bool> {
+    let mut seen = vec![false; nodes.len()];
+    seen[entry as usize] = true;
+    let mut stack = vec![entry];
+    while let Some(row) = stack.pop() {
+        for &next in &nodes[row as usize].neighbors[0] {
+            if !std::mem::replace(&mut seen[next as usize], true) {
+                stack.push(next);
+            }
+        }
+    }
+    seen
+}
+
+/// Give every row a way in at layer 0. The simple neighbor
+/// heuristic keeps each row's own nearest when its list overflows, so a row
+/// far from everything it links to can lose every edge into it: it has
+/// neighbors but no search ever reaches it. Each round walks layer 0 from the
+/// entry point and links every row it missed from its nearest reachable
+/// neighbor (the entry point when it has none). A full list gives up its
+/// farthest entry that another row also links to, so the cap holds and no row
+/// loses its only way in. Deterministic, like the rest of the build.
+fn connect_unreachable(
+    codec: &Sq8Codec,
+    metric: Metric,
+    codes: &[Vec<u8>],
+    nodes: &mut [BuildNode],
+    entry: u32,
+) {
+    for _ in 0..REPAIR_ROUNDS {
+        let seen = reachable(nodes, entry);
+        let missing: Vec<u32> = (0..nodes.len() as u32)
+            .filter(|&row| !seen[row as usize])
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut in_degree = vec![0usize; nodes.len()];
+        for node in nodes.iter() {
+            for &next in &node.neighbors[0] {
+                in_degree[next as usize] += 1;
+            }
+        }
+        let mut linked = false;
+        for row in missing {
+            let target = codec.prepare(metric, &codec.decode(&codes[row as usize]));
+            let mut from: Vec<(f32, u32)> = nodes[row as usize].neighbors[0]
+                .iter()
+                .filter(|&&n| seen[n as usize])
+                .map(|&n| (target.distance(&codes[n as usize]), n))
+                .collect();
+            from.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            from.push((f32::INFINITY, entry));
+            for (_, source) in from {
+                if link_in(codec, metric, codes, nodes, &mut in_degree, source, row) {
+                    linked = true;
+                    break;
+                }
+            }
+        }
+        if !linked {
+            return;
+        }
+    }
+}
+
+/// Add the edge `source -> row` at layer 0 within the cap, giving up
+/// `source`'s farthest neighbor that has another way in when its list is
+/// full. False when the list is full of rows with no other way in.
+fn link_in(
+    codec: &Sq8Codec,
+    metric: Metric,
+    codes: &[Vec<u8>],
+    nodes: &mut [BuildNode],
+    in_degree: &mut [usize],
+    source: u32,
+    row: u32,
+) -> bool {
+    if source == row {
+        return false;
+    }
+    let list = &nodes[source as usize].neighbors[0];
+    if list.contains(&row) {
+        return true;
+    }
+    if list.len() < M0 {
+        nodes[source as usize].neighbors[0].push(row);
+        in_degree[row as usize] += 1;
+        return true;
+    }
+    let from = codec.prepare(metric, &codec.decode(&codes[source as usize]));
+    let farthest = list
+        .iter()
+        .enumerate()
+        .filter(|&(_, &n)| in_degree[n as usize] >= 2)
+        .map(|(at, &n)| (from.distance(&codes[n as usize]), n, at))
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let Some((_, dropped, at)) = farthest else {
+        return false;
+    };
+    nodes[source as usize].neighbors[0][at] = row;
+    in_degree[dropped as usize] -= 1;
+    in_degree[row as usize] += 1;
+    true
+}
+
+/// The graph [`build`] encodes.
+fn build_graph(matrix: &[f32], dim: usize, rows: usize, metric: Metric) -> Result<BuiltGraph> {
     let label = "(encoding)";
     if dim == 0 || u32::try_from(dim).is_err() {
         return Err(corrupt(label, "dimension must be between 1 and u32::MAX"));
@@ -344,11 +461,11 @@ pub(crate) fn build(
     let mut nodes: Vec<BuildNode> = Vec::with_capacity(rows);
     let mut entry_point: Option<u32> = None;
     let mut rng = Lcg(0x5eed);
-    let m_l = 1.0 / (M.max(2) as f64).ln();
+    let m_l = 1.0 / libm::log(M.max(2) as f64);
     let mut scratch = BuildScratch::default();
 
     for row in 0..rows as u32 {
-        let level = (-rng.next_f64().ln() * m_l).floor() as usize;
+        let level = (-libm::log(rng.next_f64()) * m_l).floor() as usize;
         let Some(mut ep) = entry_point else {
             nodes.push(BuildNode {
                 neighbors: vec![Vec::new(); level + 1],
@@ -414,7 +531,10 @@ pub(crate) fn build(
         }
     }
 
-    let built = BuiltGraph {
+    if let Some(entry) = entry_point {
+        connect_unreachable(&codec, metric, &codes, &mut nodes, entry);
+    }
+    Ok(BuiltGraph {
         entry_point: entry_point.unwrap_or(0),
         codec,
         codes,
@@ -425,8 +545,7 @@ pub(crate) fn build(
                 neighbors: n.neighbors,
             })
             .collect(),
-    };
-    encode(&built, dim, rows, data_size)
+    })
 }
 
 /// The fixed header plus the directory, parsed on every query the same way
@@ -1099,6 +1218,59 @@ fn traverse(
 mod tests {
     use super::*;
     use crate::error::ItzmaError;
+
+    /// Rows not reachable at layer 0 from the entry point.
+    fn unreachable(built: &BuiltGraph) -> Vec<u32> {
+        let mut seen = vec![false; built.nodes.len()];
+        let mut stack = vec![built.entry_point];
+        seen[built.entry_point as usize] = true;
+        while let Some(row) = stack.pop() {
+            for &next in &built.nodes[row as usize].neighbors[0] {
+                if !std::mem::replace(&mut seen[next as usize], true) {
+                    stack.push(next);
+                }
+            }
+        }
+        (0..built.nodes.len() as u32)
+            .filter(|&row| !seen[row as usize])
+            .collect()
+    }
+
+    /// 200 rows around 3.0 and one outlier at 1.0, inserted last: every
+    /// filler's list is full by then and keeps its own nearest, so the plain
+    /// heuristic drops every edge into the outlier.
+    fn fillers_and_an_outlier() -> (Vec<f32>, usize) {
+        const DIM: usize = 16;
+        let mut state: u64 = 42;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let mut matrix: Vec<f32> = (0..200 * DIM).map(|_| 3.0 + next()).collect();
+        matrix.extend(std::iter::repeat_n(1.0, DIM));
+        (matrix, DIM)
+    }
+
+    #[test]
+    fn every_row_is_reachable_from_the_entry_point() {
+        let (matrix, dim) = fillers_and_an_outlier();
+        let rows = matrix.len() / dim;
+        for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
+            let built = build_graph(&matrix, dim, rows, metric).expect("build");
+            assert_eq!(unreachable(&built), Vec::<u32>::new(), "{metric:?}");
+            for node in &built.nodes {
+                for (layer, neighbors) in node.neighbors.iter().enumerate() {
+                    let cap = if layer == 0 { M0 } else { M };
+                    assert!(
+                        neighbors.len() <= cap,
+                        "{metric:?}: layer {layer} over its cap"
+                    );
+                }
+            }
+        }
+    }
 
     /// A hand-built 4-row, 2-dimension graph on a line: 0.0, 1.0, 2.0, 3.0.
     /// Row 1 is the entry point (top layer 1), fully connected at layer 0.

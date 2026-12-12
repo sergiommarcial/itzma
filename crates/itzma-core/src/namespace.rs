@@ -10,6 +10,8 @@
 //! manifest is never cached, so this changes nothing about write-then-query
 //! visibility.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -30,6 +32,7 @@ use crate::filter::{self, FilterOptions, FilterPage};
 use crate::gc::{self, GcOptions, GcReport};
 use crate::index;
 use crate::indexer::{self, IndexOptions, IndexReport, MIN_SEGMENT_FORMAT, Outcome};
+use crate::layer::Layer;
 use crate::lease::{LeaseOptions, MaintenanceLease};
 use crate::maintain::{self, MaintenanceOptions, MaintenanceReport};
 use crate::manifest::{self, Manifest};
@@ -37,6 +40,18 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::retrieval::diversity::{self, Bound};
+use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
+use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
+use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions};
+use crate::retrieval::rank;
+use crate::retrieval::tally_store::{PathTally, TallyStore};
+use crate::retrieval::trace::Recorder;
+use crate::retrieval::{Boost, Pin};
+use crate::retrieval::{
+    SearchHit, SearchRequest, SearchResponse, Snapshot, SourceMatch, SourceSpec, TraceLevel,
+    exhaustive, trace,
+};
 use crate::scan::{self, ScanOptions, ScanRange, ScanStream};
 use crate::schema_object;
 use crate::search::Hit;
@@ -874,12 +889,7 @@ impl Namespace {
     /// - [`ItzmaError::ManifestContention`] after 32 lost rounds.
     /// - Anything [`manifest::load`] can return.
     pub async fn upgrade_wal_format(&self, level: u32) -> Result<()> {
-        if level > wal::FORMAT_VERSION {
-            return Err(ItzmaError::WalFormatTooNew {
-                found: level,
-                supported: wal::FORMAT_VERSION,
-            });
-        }
+        wal::check_level(level)?;
         manifest::update_if(&*self.store, &self.id, |m| {
             if m.wal_format >= level {
                 return false;
@@ -1776,7 +1786,13 @@ impl Namespace {
         let mut attempt = 1;
         loop {
             let outcome = self
-                .query_once(vector, top_k, options, &plan, &budget)
+                .query_once(
+                    vector,
+                    top_k,
+                    options,
+                    &SearchRead::new(self, &plan, &budget, None),
+                    self.views.tail(&self.reader(&budget), &plan),
+                )
                 .await;
             match outcome {
                 Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
@@ -1797,28 +1813,26 @@ impl Namespace {
         vector: &[f32],
         top_k: usize,
         options: &QueryOptions,
-        plan: &view::Plan,
-        budget: &ReadBudget,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
     ) -> Result<Vec<Hit>> {
-        let manifest = &*plan.manifest;
-        let reader = self.reader(budget);
-        let tail = self.views.tail(&reader, plan);
         let decoded = self.decoded();
         let q = query::Query {
-            store: &*self.query_store,
+            store: read.store,
             namespace: &self.id,
             dim: self.schema.dim,
             metric: self.schema.metric,
             vector,
             top_k,
             options,
-            budget,
+            budget: read.budget,
             policy: &self.read_policy,
             registry: &Builtin,
             decoded: decoded.as_ref(),
             attrs: &self.schema.attrs,
+            trace: read.recorder,
         };
-        query::run(&q, manifest, tail).await
+        query::run(&q, read.manifest, tail).await
     }
 
     /// Find the `top_k` documents whose sparse vectors score highest against
@@ -1900,29 +1914,1214 @@ impl Namespace {
         let mut budget = ReadBudget::new(self.read_budget);
         let mut plan = self.views.plan(&self.reader(&budget)).await?;
         let mut attempt = 1;
-        let decoded = self.decoded();
         loop {
-            let q = sparse_query::Query {
-                store: &*self.query_store,
-                namespace: &self.id,
-                dim: self.schema.dim,
-                query,
-                top_k,
-                filter: options.filter.as_ref(),
-                budget: &budget,
-                policy: &self.read_policy,
-                decoded: decoded.as_ref(),
-                attrs: &self.schema.attrs,
-            };
-            let reader = self.reader(&budget);
-            let tail = self.views.tail(&reader, &plan);
-            match sparse_query::run(&q, &plan.manifest, tail).await {
+            let read = SearchRead::new(self, &plan, &budget, None);
+            match self
+                .sparse_once(
+                    query,
+                    top_k,
+                    options,
+                    &read,
+                    self.views.tail(&self.reader(&budget), &plan),
+                )
+                .await
+            {
                 Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
                     budget = ReadBudget::new(self.read_budget);
                     plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
                     attempt += 1;
                 }
                 done => return done,
+            }
+        }
+    }
+
+    async fn sparse_once(
+        &self,
+        query: &SparseVector,
+        top_k: usize,
+        options: &SparseQueryOptions,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<Hit>> {
+        let decoded = self.decoded();
+        let q = sparse_query::Query {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            query,
+            top_k,
+            filter: options.filter.as_ref(),
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            attrs: &self.schema.attrs,
+            trace: read.recorder,
+        };
+        sparse_query::run(&q, read.manifest, tail).await
+    }
+
+    /// Search one dense or sparse source and report the state that answered.
+    ///
+    /// The exhaustive mode scans every live record within the read budget.
+    /// Optional tracing reports how the search handled candidates.
+    ///
+    /// # Errors
+    ///
+    /// Input validation errors and errors reading the namespace, including
+    /// [`ItzmaError::ReadBudgetExceeded`].
+    ///
+    /// ```
+    /// # async fn example(ns: &itzma_core::Namespace) -> itzma_core::Result<()> {
+    /// use itzma_core::SearchRequest;
+    /// let response = ns.search(&SearchRequest::dense(vec![0.0], 1)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        request.check(&self.schema)?;
+        if request.fused() || request.ranked() {
+            return self.search_hybrid(request).await;
+        }
+        let [source] = request.sources.as_slice() else {
+            return Err(ItzmaError::InvalidQuery("search takes one source"));
+        };
+        if let SourceSpec::Lookup(lookup) = source {
+            return self.search_lookup(request, lookup).await;
+        }
+        let tracing = (request.trace != TraceLevel::Off).then(|| {
+            let paths = Arc::new(PathTally::default());
+            let store = TallyStore::new(Arc::clone(&self.query_store), Arc::clone(&paths));
+            (paths, store, Recorder::new(request.trace))
+        });
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        let mut attempts = 1;
+        let (hits, snapshot) = loop {
+            if let Some((paths, _, _)) = &tracing {
+                paths.reset();
+            }
+            let traced = tracing
+                .as_ref()
+                .map(|(_, store, recorder)| (store as &dyn ObjectStore, recorder));
+            let read = SearchRead::new(self, &plan, &budget, traced);
+            let mut reader = self.reader(&budget);
+            reader.query_store = read.store;
+            let seq = AtomicU64::new(0);
+            let tail = async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok::<_, ItzmaError>(state.layer.clone())
+            };
+            let result = if request.top_k == 0 {
+                tail.await.map(|_| Vec::new())
+            } else {
+                self.search_once(request, source, &read, tail).await
+            };
+            match result {
+                Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
+                    attempts += 1;
+                }
+                result => {
+                    break (
+                        result?,
+                        Snapshot {
+                            generation: plan.manifest.generation,
+                            seq: seq.load(Ordering::Relaxed),
+                        },
+                    );
+                }
+            }
+        };
+        let trace = tracing.map(|(paths, _, recorder)| {
+            recorder.finish(request.top_k, &hits, snapshot, attempts, &paths, &self.id)
+        });
+        let sparse = matches!(source, SourceSpec::Sparse(_));
+        let mut hits: Vec<SearchHit> = hits
+            .into_iter()
+            .enumerate()
+            .map(|(at, hit)| SearchHit::of_engine_hit(hit, at as u32 + 1, sparse))
+            .collect();
+        if let Some(geo) = &request.geo_distance {
+            hits.iter_mut().for_each(|hit| hit.measure(geo));
+        }
+        Ok(SearchResponse {
+            hits,
+            snapshot,
+            trace,
+            now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
+        })
+    }
+
+    /// A `search` whose source is a lookup: the lookup's records in its
+    /// order, the request's filter applied to them like to any source, cut
+    /// at `top_k`. `exhaustive` changes nothing: a lookup is exact already.
+    async fn search_lookup(
+        &self,
+        request: &SearchRequest,
+        lookup: &crate::retrieval::LookupSource,
+    ) -> Result<SearchResponse> {
+        let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+        let counted = (request.trace != TraceLevel::Off).then(|| {
+            let paths = Arc::new(PathTally::default());
+            (
+                TallyStore::new(Arc::clone(&self.query_store), paths.clone()),
+                paths,
+            )
+        });
+        let traced = counted
+            .as_ref()
+            .map(|(store, paths)| (store as &dyn ObjectStore, &**paths));
+        let (got, attempts) = self
+            .lookup_attempts(&lookup.field, &values, &LookupOptions::default(), traced)
+            .await?;
+        let mut rows = Vec::new();
+        let mut hits = Vec::new();
+        for record in got.records {
+            let eligible = request
+                .filter
+                .as_ref()
+                .is_none_or(|p| p.matches(record.attrs.as_ref()));
+            rows.push(crate::retrieval::trace::RowRecord {
+                id: record.id.clone(),
+                reason: (!eligible).then_some(crate::retrieval::DropReason::Ineligible),
+                distance: None,
+            });
+            if eligible && hits.len() < request.top_k {
+                let mut hit = SearchHit {
+                    id: record.id,
+                    score: None,
+                    sources: vec![SourceMatch {
+                        source: 0,
+                        raw: None,
+                        rank: hits.len() as u32 + 1,
+                    }],
+                    attrs: record.attrs,
+                    geo_distance_m: None,
+                    explanation: None,
+                    group: None,
+                };
+                if let Some(geo) = &request.geo_distance {
+                    hit.measure(geo);
+                }
+                hits.push(hit);
+            }
+        }
+        let trace = (request.trace != TraceLevel::Off).then(|| {
+            let recorder = Recorder::new(request.trace);
+            recorder.begin(
+                vec![crate::retrieval::SourceLabel::Lookup {
+                    field: lookup.field.clone(),
+                }],
+                false,
+            );
+            recorder.batch(
+                0,
+                crate::retrieval::trace::BatchRecord {
+                    rows,
+                    rest_lower_bound: None,
+                    exhausted: true,
+                },
+            );
+            // The page's cut is by position; the trace's page stage reads
+            // only the ids and the count.
+            let page: Vec<Hit> = hits
+                .iter()
+                .map(|hit| Hit {
+                    id: hit.id.clone(),
+                    distance: 0.0,
+                    attrs: None,
+                })
+                .collect();
+            recorder.finish(
+                request.top_k,
+                &page,
+                got.snapshot,
+                attempts,
+                counted
+                    .as_ref()
+                    .map_or(&PathTally::default(), |(_, paths)| &**paths),
+                &self.id,
+            )
+        });
+        Ok(SearchResponse {
+            hits,
+            snapshot: got.snapshot,
+            trace,
+            now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
+        })
+    }
+
+    /// A `search` of several sources, or of one under reciprocal rank
+    /// fusion: every source on one snapshot, one budget and the
+    /// request's filter, each returning its best records, fused.
+    async fn search_hybrid(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        // A traced request gives each engine its own recorder and counting
+        // store, so two sources reading one segment do not count each
+        // other's requests. The exhaustive pass is one engine for every
+        // scorer; each lookup is its own.
+        let plan = trace_slots(request);
+        let owners: Vec<(Recorder, Counted)> = if request.trace == TraceLevel::Off {
+            Vec::new()
+        } else {
+            plan.iter()
+                .map(|_| {
+                    (
+                        Recorder::new(request.trace),
+                        Counted::over(&self.query_store),
+                    )
+                })
+                .collect()
+        };
+        let tracings: Vec<Tracing<'_>> = if owners.is_empty() {
+            Vec::new()
+        } else {
+            (0..request.sources.len())
+                .map(|at| {
+                    let slot = plan.iter().position(|slot| slot.contains(&at)).unwrap_or(0);
+                    let (recorder, counted) = &owners[slot];
+                    Tracing {
+                        recorder,
+                        store: &*counted.store,
+                        paths: &counted.paths,
+                    }
+                })
+                .collect()
+        };
+        let tracing = (!tracings.is_empty()).then_some(tracings.as_slice());
+        // Read once, before any attempt, so a replan measures from the same time.
+        let now = request.now.unwrap_or_else(rank::wall_clock_secs);
+        let (mut gathered, snapshot, attempts) =
+            self.hybrid_attempts(request, now, tracing).await?;
+        let finished = match gathered.finished.take() {
+            Some(finished) => finished,
+            None => finish::finish(request, self.schema.metric, now, &gathered),
+        };
+        let Finished {
+            mut hits,
+            group_counts,
+            cut_lists,
+            mut rank_trace,
+        } = finished;
+        rank_trace.expansions = (1..=gathered.rounds)
+            .map(|round| {
+                let total = |round| {
+                    (0..request.sources.len())
+                        .map(|at| request.depth_in_round(at, round) as u64)
+                        .sum::<u64>()
+                };
+                (total(round - 1), total(round))
+            })
+            .collect();
+        let (rounds, bound) = (gathered.rounds, gathered.bound);
+        let Gathered { lists, .. } = gathered;
+        // The request as its last round ran it, for the trace's replay.
+        let deeper = request.at_round(rounds);
+        if let Some(geo) = &request.geo_distance {
+            hits.iter_mut().for_each(|hit| hit.measure(geo));
+        }
+        let trace = (!owners.is_empty()).then(|| {
+            let parts = owners
+                .into_iter()
+                .zip(&plan)
+                .map(|((recorder, counted), served)| {
+                    // The engine's own list, for the replay's final bound.
+                    let (top_k, engine_hits) = match served.as_slice() {
+                        [at] if !request.exhaustive && *at < lists.len() => {
+                            (deeper.depth_of(*at), engine_hits(&lists[*at]))
+                        }
+                        _ => (request.top_k, Vec::new()),
+                    };
+                    recorder.finish_sources(
+                        top_k,
+                        &engine_hits,
+                        &counted.paths,
+                        &self.id,
+                        &|recorded| served.get(recorded).or(served.last()).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+            trace::hybrid_trace(
+                request.trace,
+                parts,
+                &cut_lists,
+                &hits,
+                &rank_trace,
+                (snapshot, attempts),
+            )
+        });
+        Ok(SearchResponse {
+            hits,
+            snapshot,
+            trace,
+            now: request.boosts.iter().any(Boost::uses_now).then_some(now),
+            group_counts,
+            truncated: bound,
+            rounds,
+        })
+    }
+
+    async fn hybrid_attempts(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<(Gathered, Snapshot, u32)> {
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        let mut attempt = 1;
+        loop {
+            tracings
+                .into_iter()
+                .flatten()
+                .for_each(|trace| trace.paths.reset());
+            let mut reader = self.reader(&budget);
+            if let Some(first) = tracings.and_then(<[Tracing<'_>]>::first) {
+                reader.query_store = first.store;
+            }
+            let seq = AtomicU64::new(0);
+            let tail = SharedTail::new(|| async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok(state.layer.clone())
+            });
+            let outcome = if request.top_k == 0 {
+                tail.get().await.map(|_| Gathered::default())
+            } else {
+                self.hybrid_rounds(request, now, &plan.manifest, &tail, &budget, tracings)
+                    .await
+            };
+            match outcome {
+                Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
+                    attempt += 1;
+                }
+                done => {
+                    return Ok((
+                        done?,
+                        Snapshot {
+                            generation: plan.manifest.generation,
+                            seq: seq.load(Ordering::Relaxed),
+                        },
+                        attempt,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The attempt's rounds: the sources and pins once, and when the
+    /// diversity stage leaves the page short and a source could say more, again
+    /// at twice the depth, on the same manifest, tail and budget. The lists
+    /// come back from the last round, so the result is the request at that
+    /// depth.
+    async fn hybrid_rounds<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let mut round = 0u32;
+        loop {
+            if round > 0 {
+                tracings.into_iter().flatten().for_each(|t| t.paths.reset());
+            }
+            let deeper = request.at_round(round);
+            let mut gathered = self
+                .hybrid_once(&deeper, manifest, tail, budget, tracings)
+                .await?;
+            gathered.rounds = round;
+            let Some(diversity) = &request.diversity else {
+                return Ok(gathered);
+            };
+            if request.top_k == 0 {
+                return Ok(gathered);
+            }
+            let finished = finish::finish(request, self.schema.metric, now, &gathered);
+            // `None` goes on to another round, `Some` stops with that bound.
+            let stop = if finished.hits.len() >= request.top_k {
+                Some(None)
+            } else {
+                // A source whose list is shorter than its depth has said
+                // everything it has, and one whose last row is already past
+                // its own threshold cannot pass it deeper down.
+                let open: Vec<usize> = (0..request.sources.len())
+                    .filter(|&at| {
+                        gathered.lists[at].hits.len() >= request.depth_in_round(at, round)
+                            && !request.sources[at].past_threshold(&gathered.lists[at])
+                    })
+                    .collect();
+                let grows = open.iter().any(|&at| {
+                    request.depth_in_round(at, round + 1) > request.depth_in_round(at, round)
+                });
+                if open.is_empty() {
+                    Some(None)
+                } else if round as usize >= diversity.expansion.max_rounds {
+                    Some(Some(Bound::Rounds))
+                } else if !grows {
+                    Some(Some(Bound::Candidates))
+                } else {
+                    None
+                }
+            };
+            if let Some(bound) = stop {
+                gathered.bound = bound;
+                gathered.finished = Some(finished);
+                return Ok(gathered);
+            }
+            round += 1;
+        }
+    }
+
+    /// One attempt: every source at once against `manifest` and the one
+    /// folded `tail`, charging one `budget`.
+    async fn hybrid_once<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let lists = async {
+            if request.exhaustive {
+                return self
+                    .exhaustive_lists(request, manifest, tail, budget, tracings)
+                    .await;
+            }
+            futures::future::try_join_all((0..request.sources.len()).map(|at| {
+                self.source_once(
+                    request,
+                    at,
+                    manifest,
+                    tail.get(),
+                    budget,
+                    tracings.map(|t| &t[at]),
+                )
+            }))
+            .await
+        };
+        let pins = self.pins_once(
+            request,
+            manifest,
+            tail,
+            budget,
+            tracings.and_then(<[Tracing<'_>]>::first),
+        );
+        let (lists, pins) = futures::try_join!(lists, pins)?;
+        let vectors = match &request.diversity {
+            Some(diversity) if diversity::needs_vectors(diversity) => {
+                self.candidate_vectors(
+                    &lists,
+                    &pins,
+                    manifest,
+                    tail,
+                    budget,
+                    tracings.and_then(<[Tracing<'_>]>::first),
+                )
+                .await?
+            }
+            _ => HashMap::new(),
+        };
+        Ok(Gathered {
+            lists,
+            pins,
+            vectors,
+            ..Gathered::default()
+        })
+    }
+
+    /// The exact vectors of every record the lists and pins hold, read once
+    /// on the attempt's manifest and tail (MMR and near-duplicates compare
+    /// them; a sparse or lookup candidate has none from its source).
+    async fn candidate_vectors<F, Fut>(
+        &self,
+        lists: &[SourceList],
+        pins: &Pinned,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+    ) -> Result<HashMap<String, Vec<f32>>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let wanted: BTreeSet<String> = lists
+            .iter()
+            .flat_map(|list| list.hits.iter().map(|hit| hit.id.clone()))
+            .chain(pins.found.iter().map(|hit| hit.id.clone()))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let options = GetOptions {
+            attrs: crate::scan::AttrColumns::None,
+            vectors: true,
+            ..GetOptions::default()
+        };
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let found =
+            get::run_wanted(&open, manifest, tail.get(), &get::Wanted::Ids(&wanted)).await?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(id, found)| match found {
+                get::Found::Doc(record) => record.vector.map(|vector| (id, vector)),
+                get::Found::Missing => None,
+            })
+            .collect())
+    }
+
+    /// The records the request's pins name, on the attempt's manifest and
+    /// tail: each eligible one once, in pin order (a lookup's in value
+    /// order, then id), the filter applied like to any source. Nothing is
+    /// read for a page of no hits.
+    async fn pins_once<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+    ) -> Result<Pinned>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let mut pinned = Pinned::default();
+        if request.pins.is_empty() {
+            return Ok(pinned);
+        }
+        let options = GetOptions::default();
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        // Ids already placed or refused, and lookup values already missed:
+        // a value is not an id, so they are kept apart.
+        let mut named = BTreeSet::new();
+        let mut missed = BTreeSet::new();
+        for pin in &request.pins {
+            let (records, missing) = match pin {
+                Pin::Ids(ids) => {
+                    let wanted: BTreeSet<String> = ids.iter().cloned().collect();
+                    let mut found =
+                        get::run_wanted(&open, manifest, tail.get(), &get::Wanted::Ids(&wanted))
+                            .await?;
+                    let mut records = Vec::new();
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        match found.get(id) {
+                            Some(get::Found::Doc(_)) => {
+                                if let Some(get::Found::Doc(record)) = found.remove(id) {
+                                    records.push(record);
+                                }
+                            }
+                            // Named twice: the first mention took it.
+                            None => {}
+                            Some(get::Found::Missing) => missing.push(id.clone()),
+                        }
+                    }
+                    (records, missing)
+                }
+                Pin::Lookup { field, values } => {
+                    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+                    let found = get::run_wanted(
+                        &open,
+                        manifest,
+                        tail.get(),
+                        &get::Wanted::Lookup {
+                            field,
+                            values: &values,
+                        },
+                    )
+                    .await?;
+                    get::lookup_answer(found, field, &values, &crate::scan::AttrColumns::All)
+                }
+            };
+            for id in missing {
+                let seen = match pin {
+                    Pin::Ids(_) => named.insert(id.clone()),
+                    Pin::Lookup { .. } => missed.insert(id.clone()),
+                };
+                if seen {
+                    pinned.missing.push(id);
+                }
+            }
+            for record in records {
+                if !named.insert(record.id.clone()) {
+                    continue;
+                }
+                let eligible = request
+                    .filter
+                    .as_ref()
+                    .is_none_or(|p| p.matches(record.attrs.as_ref()));
+                if eligible {
+                    pinned.found.push(ListedHit {
+                        id: record.id,
+                        raw: None,
+                        attrs: record.attrs,
+                    });
+                } else {
+                    pinned.ineligible.push(record.id);
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// Source `at` of `request`: its best `source_depth` eligible records,
+    /// ranked by exact score.
+    async fn source_once(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        manifest: &Manifest,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+    ) -> Result<SourceList> {
+        let read = SearchRead {
+            manifest,
+            budget,
+            store: tracing.map_or(&*self.query_store, |trace| trace.store),
+            recorder: tracing.map(|trace| trace.recorder),
+        };
+        match &request.sources[at] {
+            SourceSpec::Dense(dense) => {
+                let depth = request.depth_of(at);
+                let options = QueryOptions::default()
+                    .rerank(dense.rerank)
+                    .nprobe(dense.nprobe)
+                    .exact(dense.exact)
+                    .filter(request.filter.clone());
+                let hits = self
+                    .query_once(&dense.vector, depth, &options, &read, tail)
+                    .await?;
+                Ok(SourceList {
+                    kind: SourceKind::Dense,
+                    hits: hits
+                        .into_iter()
+                        .map(|hit| ListedHit {
+                            id: hit.id,
+                            raw: Some(hit.distance),
+                            attrs: hit.attrs,
+                        })
+                        .collect(),
+                })
+            }
+            SourceSpec::Sparse(sparse) => {
+                let depth = request.depth_of(at);
+                let options = SparseQueryOptions::default().filter(request.filter.clone());
+                let hits = self
+                    .sparse_once(&sparse.vector, depth, &options, &read, tail)
+                    .await?;
+                Ok(SourceList {
+                    kind: SourceKind::Sparse,
+                    // The engine's distance is the negated dot product.
+                    hits: hits
+                        .into_iter()
+                        .map(|hit| ListedHit {
+                            id: hit.id,
+                            raw: Some(-hit.distance),
+                            attrs: hit.attrs,
+                        })
+                        .collect(),
+                })
+            }
+            SourceSpec::Lookup(lookup) => self.lookup_once(request, at, lookup, &read, tail).await,
+        }
+    }
+
+    /// A lookup source's records against `manifest` and `tail`: the request's
+    /// filter applied, cut at `depth`, in lookup order.
+    async fn lookup_once(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        lookup: &crate::retrieval::LookupSource,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<SourceList> {
+        let depth = request.depth_of(at);
+        let options = GetOptions::default();
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+        let wanted = get::Wanted::Lookup {
+            field: &lookup.field,
+            values: &values,
+        };
+        let found = get::run_wanted(&open, read.manifest, tail, &wanted).await?;
+        let (records, _missing) = get::lookup_answer(
+            found,
+            &lookup.field,
+            &values,
+            &crate::scan::AttrColumns::All,
+        );
+        let mut hits = Vec::new();
+        let mut rows = Vec::new();
+        for record in records {
+            if hits.len() >= depth {
+                break;
+            }
+            let eligible = request
+                .filter
+                .as_ref()
+                .is_none_or(|p| p.matches(record.attrs.as_ref()));
+            rows.push(crate::retrieval::trace::RowRecord {
+                id: record.id.clone(),
+                reason: (!eligible).then_some(crate::retrieval::DropReason::Ineligible),
+                distance: None,
+            });
+            if eligible {
+                hits.push(ListedHit {
+                    id: record.id,
+                    raw: None,
+                    attrs: record.attrs,
+                });
+            }
+        }
+        if let Some(recorder) = read.recorder {
+            recorder.begin(
+                vec![crate::retrieval::SourceLabel::Lookup {
+                    field: lookup.field.clone(),
+                }],
+                false,
+            );
+            recorder.batch(
+                0,
+                crate::retrieval::trace::BatchRecord {
+                    rows,
+                    rest_lower_bound: None,
+                    exhausted: true,
+                },
+            );
+        }
+        Ok(SourceList {
+            kind: SourceKind::Lookup,
+            hits,
+        })
+    }
+
+    /// The lists of an exhaustive hybrid search against `manifest` and the
+    /// one folded `tail`: one pass over the namespace scores every dense and
+    /// sparse source, and the lookup sources run on the same state.
+    async fn exhaustive_lists<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Vec<SourceList>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let mut scorers = Vec::new();
+        let mut depths = Vec::new();
+        for (at, source) in request.sources.iter().enumerate() {
+            let (scorer, depth) = match source {
+                SourceSpec::Dense(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
+                SourceSpec::Sparse(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
+                SourceSpec::Lookup(_) => (None, 0),
+            };
+            if let Some(scorer) = scorer {
+                scorers.push(scorer);
+                depths.push(depth);
+            }
+        }
+        let with_sparse = scorers
+            .iter()
+            .any(|scorer| matches!(**scorer, exhaustive::Scorer::Sparse(_)));
+        // Every scorer shares one pass, so one recorder: the first scorer
+        // source's tracing is the pass's.
+        let pass_tracing = tracings.and_then(|t| {
+            request
+                .sources
+                .iter()
+                .position(|source| !matches!(source, SourceSpec::Lookup(_)))
+                .map(|at| &t[at])
+        });
+        let open = scan::merge::Open {
+            store: pass_tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            attr_indexes: &manifest.attr_indexes,
+            attrs: &self.schema.attrs,
+            decoded: None,
+            predicate: None,
+            after: None,
+            until: None,
+            mode: scan::merge::Mode::Forward {
+                window_bytes: scan::merge::window_bytes(
+                    self.read_budget,
+                    manifest.live_segments.len() + 1,
+                ),
+            },
+            with_sparse,
+        };
+        let passes = async {
+            if scorers.is_empty() {
+                return Ok(Vec::new());
+            }
+            exhaustive::run(
+                &open,
+                manifest,
+                tail.get(),
+                request.filter.clone(),
+                &scorers,
+                &depths,
+                pass_tracing.map(|t| t.recorder),
+            )
+            .await
+        };
+        let lookups = futures::future::try_join_all(request.sources.iter().enumerate().map(
+            |(at, source)| async move {
+                match source {
+                    SourceSpec::Lookup(_) => self
+                        .source_once(
+                            request,
+                            at,
+                            manifest,
+                            tail.get(),
+                            budget,
+                            tracings.map(|t| &t[at]),
+                        )
+                        .await
+                        .map(Some),
+                    _ => Ok(None),
+                }
+            },
+        ));
+        let (mut ranked, lookups) = futures::try_join!(passes, lookups)?;
+        ranked.reverse();
+        let mut lists = Vec::with_capacity(request.sources.len());
+        for (source, lookup) in request.sources.iter().zip(lookups) {
+            lists.push(match (source, lookup) {
+                (_, Some(list)) => list,
+                (source, None) => {
+                    let hits = ranked.pop().unwrap_or_default();
+                    let sparse = matches!(source, SourceSpec::Sparse(_));
+                    SourceList {
+                        kind: if sparse {
+                            SourceKind::Sparse
+                        } else {
+                            SourceKind::Dense
+                        },
+                        hits: hits
+                            .into_iter()
+                            .map(|hit| ListedHit {
+                                id: hit.id,
+                                // The scorer's distance: negated for a sparse source.
+                                raw: Some(if sparse { -hit.distance } else { hit.distance }),
+                                attrs: hit.attrs,
+                            })
+                            .collect(),
+                    }
+                }
+            });
+        }
+        Ok(lists)
+    }
+
+    /// How an exhaustive search scores a dense or sparse `source`.
+    fn scorer_of(&self, source: &SourceSpec) -> Result<Arc<exhaustive::Scorer>> {
+        Ok(Arc::new(match source {
+            SourceSpec::Dense(dense) => exhaustive::Scorer::Dense {
+                metric: self.schema.metric,
+                vector: dense.vector.as_slice().into(),
+            },
+            SourceSpec::Sparse(sparse) => {
+                exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&sparse.vector)))
+            }
+            // A lookup source is answered, exactly, by `search_lookup` or
+            // `lookup_once`, never by a scan.
+            SourceSpec::Lookup(_) => {
+                return Err(ItzmaError::InvalidQuery(
+                    "a lookup source has no exhaustive scan",
+                ));
+            }
+        }))
+    }
+
+    async fn search_once(
+        &self,
+        request: &SearchRequest,
+        source: &SourceSpec,
+        read: &SearchRead<'_>,
+        tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<Hit>> {
+        if request.exhaustive {
+            let scorer = Arc::new(match source {
+                SourceSpec::Dense(source) => exhaustive::Scorer::Dense {
+                    metric: self.schema.metric,
+                    vector: source.vector.clone().into(),
+                },
+                SourceSpec::Sparse(source) => {
+                    exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&source.vector)))
+                }
+                SourceSpec::Lookup(_) => {
+                    return Err(ItzmaError::InvalidQuery("lookup is already exact"));
+                }
+            });
+            let open = scan::merge::Open {
+                store: read.store,
+                namespace: &self.id,
+                dim: self.schema.dim,
+                budget: read.budget,
+                policy: &self.read_policy,
+                attr_indexes: &read.manifest.attr_indexes,
+                attrs: &self.schema.attrs,
+                decoded: None,
+                predicate: None,
+                after: None,
+                until: None,
+                mode: scan::merge::Mode::Forward {
+                    window_bytes: scan::merge::window_bytes(
+                        self.read_budget,
+                        read.manifest.live_segments.len() + 1,
+                    ),
+                },
+                with_sparse: matches!(*scorer, exhaustive::Scorer::Sparse(_)),
+            };
+            return exhaustive::run(
+                &open,
+                read.manifest,
+                tail,
+                request.filter.clone(),
+                &[scorer],
+                &[request.top_k],
+                read.recorder,
+            )
+            .await
+            .map(|mut lists| lists.pop().unwrap_or_default());
+        }
+        match source {
+            SourceSpec::Dense(source) => {
+                let options = QueryOptions::default()
+                    .rerank(source.rerank)
+                    .nprobe(source.nprobe)
+                    .exact(source.exact)
+                    .filter(request.filter.clone());
+                self.query_once(&source.vector, request.top_k, &options, read, tail)
+                    .await
+            }
+            SourceSpec::Sparse(source) => {
+                let options = SparseQueryOptions::default().filter(request.filter.clone());
+                self.sparse_once(&source.vector, request.top_k, &options, read, tail)
+                    .await
+            }
+            SourceSpec::Lookup(_) => Err(ItzmaError::InvalidQuery("lookup uses its own read plan")),
+        }
+    }
+
+    /// The live records with these ids, newest version first, at one
+    /// snapshot.
+    ///
+    /// Each id is looked up newest source first: the WAL tail, then the live
+    /// segments from newest to oldest, through each segment's Bloom filter
+    /// and one id block, stopping at the first source that holds it as a
+    /// document (returned) or a tombstone (missing). Records come back in the
+    /// order asked; an id asked twice comes back twice.
+    ///
+    /// # Errors
+    ///
+    /// Before any read: [`ItzmaError::InvalidQuery`] for more than
+    /// [`MAX_GET_IDS`](crate::MAX_GET_IDS) ids or for projected fields on a
+    /// namespace with no attribute schema, [`ItzmaError::InvalidId`] for an
+    /// id a write would refuse, [`ItzmaError::UnknownAttr`] for a projected
+    /// field the schema does not declare. Then the read errors of a query.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() -> itzma_core::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use itzma_core::{Document, GetOptions, Metric, Namespace, Schema};
+    /// use object_store::memory::InMemory;
+    ///
+    /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2)).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// let got = ns.get(&["a", "b"], &GetOptions::default()).await?;
+    /// assert_eq!(got.records[0].id, "a");
+    /// assert_eq!(got.missing, ["b"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get(&self, ids: &[&str], options: &GetOptions) -> Result<GetResult> {
+        get::check_ids(ids)?;
+        scan::check_projection(&options.attrs, &self.schema.attrs)?;
+        let wanted = ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>();
+        let attempt = self
+            .get_attempts(&get::Wanted::Ids(&wanted), options, None)
+            .await?;
+        let mut records = Vec::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            match attempt.found.get(id) {
+                Some(get::Found::Doc(record)) => records.push(record.clone()),
+                _ => missing.push(id.to_owned()),
+            }
+        }
+        Ok(GetResult {
+            records,
+            missing,
+            snapshot: attempt.snapshot,
+        })
+    }
+
+    /// The live records holding one of `values` in `field`, an indexed
+    /// `string` or `set<string>` attribute, at one snapshot.
+    ///
+    /// Exact and byte for byte: case folding and normalization are the
+    /// application's, which stores a normalized key beside the display
+    /// value. Keys are not unique: every live record holding a value comes
+    /// back, ordered by the value's position in `values`, then by id; a
+    /// record holding two of the values comes back once, under the first.
+    /// The newest version of a record decides, so a key changed by an update
+    /// no longer finds the record and a deleted record is never found.
+    /// `missing` lists the values that found nothing, as often as they were
+    /// asked. No values read no segment and find nothing.
+    ///
+    /// # Errors
+    ///
+    /// Before any read: [`ItzmaError::UnknownAttr`] for an undeclared field
+    /// or a projected field the schema does not declare,
+    /// [`ItzmaError::InvalidQuery`] for a field that is not an indexed
+    /// `string` or `set<string>`, or for more than
+    /// [`MAX_LOOKUP_VALUES`](crate::MAX_LOOKUP_VALUES) values. Then the read
+    /// errors of [`get`](Self::get).
+    pub async fn lookup(
+        &self,
+        field: &str,
+        values: &[&str],
+        options: &LookupOptions,
+    ) -> Result<GetResult> {
+        get::check_lookup(&self.schema.attrs, field, values)?;
+        scan::check_projection(&options.attrs, &self.schema.attrs)?;
+        let (result, _) = self.lookup_attempts(field, values, options, None).await?;
+        Ok(result)
+    }
+
+    async fn lookup_attempts(
+        &self,
+        field: &str,
+        values: &[&str],
+        options: &LookupOptions,
+        traced: Option<(&dyn ObjectStore, &PathTally)>,
+    ) -> Result<(GetResult, u32)> {
+        let full = options.clone().attrs(scan::AttrColumns::All);
+        let attempt = self
+            .get_attempts(&get::Wanted::Lookup { field, values }, &full, traced)
+            .await?;
+        let (records, missing) = get::lookup_answer(attempt.found, field, values, &options.attrs);
+        Ok((
+            GetResult {
+                records,
+                missing,
+                snapshot: attempt.snapshot,
+            },
+            attempt.attempts,
+        ))
+    }
+
+    async fn get_attempts(
+        &self,
+        wanted: &get::Wanted<'_>,
+        options: &GetOptions,
+        traced: Option<(&dyn ObjectStore, &PathTally)>,
+    ) -> Result<GetAttempt> {
+        let decoded = self.decoded();
+        let store = traced.map_or(&*self.query_store, |(store, _)| store);
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        let mut attempts = 1;
+        loop {
+            let mut reader = self.reader(&budget);
+            reader.query_store = store;
+            if let Some((_, paths)) = traced {
+                paths.reset();
+            }
+            let seq = AtomicU64::new(0);
+            let tail = async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok(state.layer.clone())
+            };
+            let open = get::GetOpen {
+                store,
+                namespace: &self.id,
+                dim: self.schema.dim,
+                budget: &budget,
+                policy: &self.read_policy,
+                decoded: decoded.as_ref(),
+                options,
+            };
+            match get::run_wanted(&open, &plan.manifest, tail, wanted).await {
+                Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
+                    attempts += 1;
+                }
+                result => {
+                    return Ok(GetAttempt {
+                        found: result?,
+                        snapshot: Snapshot {
+                            generation: plan.manifest.generation,
+                            seq: seq.load(Ordering::Relaxed),
+                        },
+                        attempts,
+                    });
+                }
             }
         }
     }
@@ -2202,6 +3401,123 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
 fn has_sparse(ops: &[WalOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()))
+}
+
+/// Which request sources each recorder of a traced hybrid search serves: one
+/// each, except that the exhaustive pass scores every dense and sparse source
+/// in one recorder (the first slot) and each lookup keeps its own.
+fn trace_slots(request: &SearchRequest) -> Vec<Vec<usize>> {
+    if !request.exhaustive {
+        return (0..request.sources.len()).map(|at| vec![at]).collect();
+    }
+    let (lookups, scored): (Vec<usize>, Vec<usize>) = (0..request.sources.len())
+        .partition(|&at| matches!(request.sources[at], SourceSpec::Lookup(_)));
+    std::iter::once(scored)
+        .chain(lookups.into_iter().map(|at| vec![at]))
+        .collect()
+}
+
+/// A dense or sparse source's list as the engine returned it, for the
+/// replay's final bound: the distance is the raw value, negated for sparse.
+fn engine_hits(list: &SourceList) -> Vec<Hit> {
+    list.hits
+        .iter()
+        .map(|hit| Hit {
+            id: hit.id.clone(),
+            distance: match (list.kind, hit.raw) {
+                (SourceKind::Sparse, Some(raw)) => -raw,
+                (_, Some(raw)) => raw,
+                (_, None) => 0.0,
+            },
+            attrs: None,
+        })
+        .collect()
+}
+
+/// A tail read at most once however many sources want it: the first to ask
+/// reads it, concurrently with its own opening of segments, and the others
+/// wait for that read and share its layer. A failed read is not kept: the next
+/// source asks again, and each source reports its own error.
+struct SharedTail<F> {
+    held: futures::lock::Mutex<Option<Arc<Layer>>>,
+    load: F,
+}
+
+impl<F, Fut> SharedTail<F>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Arc<Layer>>>,
+{
+    fn new(load: F) -> Self {
+        Self {
+            held: futures::lock::Mutex::new(None),
+            load,
+        }
+    }
+
+    async fn get(&self) -> Result<Arc<Layer>> {
+        let mut held = self.held.lock().await;
+        if let Some(layer) = &*held {
+            return Ok(Arc::clone(layer));
+        }
+        let layer = (self.load)().await?;
+        *held = Some(Arc::clone(&layer));
+        Ok(layer)
+    }
+}
+
+/// A store that counts every read of one traced call, and what it counted.
+struct Counted {
+    store: Arc<dyn ObjectStore>,
+    paths: Arc<PathTally>,
+}
+
+impl Counted {
+    fn over(inner: &Arc<dyn ObjectStore>) -> Self {
+        let paths = Arc::new(PathTally::default());
+        Self {
+            store: Arc::new(TallyStore::new(Arc::clone(inner), Arc::clone(&paths))),
+            paths,
+        }
+    }
+}
+
+/// What a traced search threads through its attempts: where each
+/// source records, and the counting store every read goes through.
+struct Tracing<'a> {
+    recorder: &'a Recorder,
+    store: &'a dyn ObjectStore,
+    paths: &'a PathTally,
+}
+
+struct GetAttempt {
+    found: BTreeMap<String, get::Found>,
+    snapshot: Snapshot,
+    attempts: u32,
+}
+
+/// Storage and tracing borrowed by one read attempt.
+struct SearchRead<'a> {
+    manifest: &'a Manifest,
+    budget: &'a ReadBudget,
+    store: &'a dyn ObjectStore,
+    recorder: Option<&'a Recorder>,
+}
+
+impl<'a> SearchRead<'a> {
+    fn new(
+        namespace: &'a Namespace,
+        plan: &'a view::Plan,
+        budget: &'a ReadBudget,
+        traced: Option<(&'a dyn ObjectStore, &'a Recorder)>,
+    ) -> Self {
+        Self {
+            manifest: &plan.manifest,
+            budget,
+            store: traced.map_or(&*namespace.query_store, |(store, _)| store),
+            recorder: traced.map(|(_, recorder)| recorder),
+        }
+    }
 }
 
 #[cfg(test)]

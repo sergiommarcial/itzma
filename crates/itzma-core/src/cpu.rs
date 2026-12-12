@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn chunked_is_the_same_on_every_thread_count() {
-        let items: Vec<f64> = (0..10_007).map(|i| (i as f64).sin() * 1e-3).collect();
+        let items: Vec<f64> = (0..10_007).map(|i| libm::sin(i as f64) * 1e-3).collect();
         let sequential = sums(&items);
         assert_eq!(sequential.len(), 11);
         for threads in [1, 2, 8] {

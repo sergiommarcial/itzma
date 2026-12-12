@@ -40,17 +40,20 @@ use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
+use crate::retrieval::eligible::{self, Ranked, Walk, dropped};
+use crate::retrieval::trace::{
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
+};
 use crate::search::Hit;
 use crate::segment::{Held, RangedSegment};
 use crate::sparse;
+use crate::sparse::SparseRows;
 use crate::sparse_index::{self, TermDirectory};
-
-/// Requests in flight at once when a step fans out over segments or ids.
-const FETCH_CONCURRENCY: usize = 16;
 
 /// Settings for [`Namespace::query_sparse`](crate::Namespace::query_sparse).
 ///
@@ -101,12 +104,31 @@ pub(crate) fn validate(query: &SparseVector, top_k: usize) -> Result<()> {
 /// The query's weight for each distinct term. A term repeated in the query
 /// counts as the sum of its weights, which is what the dot product with the
 /// summed vector is.
-fn weights_of(query: &SparseVector) -> HashMap<u32, f32> {
+pub(crate) fn weights_of(query: &SparseVector) -> HashMap<u32, f32> {
     let mut weights: HashMap<u32, f32> = HashMap::with_capacity(query.len());
     for &(term, weight) in query {
         *weights.entry(term).or_insert(0.0) += weight;
     }
     weights
+}
+
+/// `doc`'s score against the query's `weights` (from [`weights_of`]): the dot
+/// product, summed in the document's term order, or `None` when they share no
+/// term (such a document is not a candidate). The one scoring rule of the flat
+/// path and the exhaustive reference, so both give the same bits.
+// Inlined by hand: with a second call site (the trace) LLVM stopped inlining
+// it into flat_scores's loop, and an unindexed sparse query got 15% slower.
+#[inline]
+pub(crate) fn score(weights: &HashMap<u32, f32>, doc: &SparseVector) -> Option<f32> {
+    let mut shared = false;
+    let mut score = 0.0f32;
+    for (term, doc_weight) in doc {
+        if let Some(weight) = weights.get(term) {
+            shared = true;
+            score += weight * doc_weight;
+        }
+    }
+    shared.then_some(score)
 }
 
 /// One sparse query against one manifest.
@@ -124,6 +146,8 @@ pub(crate) struct Query<'a> {
     pub(crate) decoded: Option<&'a DecodedRef>,
     /// The namespace's attribute schema, to know which fields are indexed.
     pub(crate) attrs: &'a AttrSchema,
+    /// Where a traced search records each source's batches.
+    pub(crate) trace: Option<&'a Recorder>,
 }
 
 impl Query<'_> {
@@ -158,6 +182,7 @@ enum Source<'a> {
 }
 
 struct Indexed<'a> {
+    id: &'a str,
     segment: RangedSegment<'a>,
     index_path: Path,
     dir: Arc<TermDirectory>,
@@ -165,6 +190,9 @@ struct Indexed<'a> {
     /// once when the source opens. `None` when there is no filter, no
     /// attribute index for this segment, or the predicate did not resolve.
     attr_candidates: Option<Vec<u32>>,
+    /// Score `attr_candidates` directly and never read the postings
+    ///: set when they are few.
+    filter_first: bool,
 }
 
 /// Where a hit's attributes are: already in memory, or in the data object.
@@ -222,11 +250,40 @@ pub(crate) async fn run<'a>(
     tail: impl Future<Output = Result<Arc<Layer>>>,
 ) -> Result<Vec<Hit>> {
     let steps = plan(manifest);
+    let labels: Option<Vec<SourceLabel>> = q.trace.map(|_| {
+        steps
+            .iter()
+            .map(|step| match step {
+                Step::Indexed { id, generation, .. } => {
+                    SourceLabel::segment(id, "sparse", *generation)
+                }
+                Step::Flat(ids) => SourceLabel::Run {
+                    segments: ids.to_vec(),
+                },
+            })
+            .collect()
+    });
     // The tail is read alongside the segments and is its own, newest source,
     // shared through the handle's view, as in the dense engine.
     let (mut sources, tail) = futures::try_join!(open_sources(q, steps), tail)?;
     if !tail.is_empty() {
         sources.push(Source::Flat(tail));
+    }
+    if let (Some(recorder), Some(mut labels)) = (q.trace, labels) {
+        // An indexed step read flat (a version 1 segment) is a run.
+        for (label, source) in labels.iter_mut().zip(&sources) {
+            if let (SourceLabel::Segment { id, .. }, Source::Flat(_)) = (&*label, source) {
+                *label = SourceLabel::Run {
+                    segments: vec![id.clone()],
+                };
+            }
+        }
+        if labels.len() < sources.len() {
+            labels.push(SourceLabel::Tail);
+        }
+        // No shared bound: each source stops on its own ranking, the same on
+        // every run, so the trace reports what it did.
+        recorder.begin(labels, false);
     }
 
     let weights = weights_of(q.query);
@@ -300,11 +357,16 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Source<'a>> {
                 }
                 _ => None,
             };
+            let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
+                crate::query::goes_filter_first(rows.len(), segment.doc_count(), q.top_k)
+            });
             Ok(Source::Indexed(Box::new(Indexed {
+                id,
                 segment,
                 index_path,
                 dir,
                 attr_candidates,
+                filter_first,
             })))
         }
         Step::Flat(ids) => Ok(Source::Flat(Arc::new(
@@ -344,6 +406,22 @@ async fn evaluate_indexed(
     source: &Indexed<'_>,
     weights: &HashMap<u32, f32>,
 ) -> Result<Vec<Scored>> {
+    if let Some(recorder) = q.trace {
+        let resolved = source
+            .attr_candidates
+            .as_ref()
+            .map(|rows| rows.len() as u64);
+        recorder.plan(
+            at,
+            match (source.filter_first, resolved) {
+                (true, Some(resolved)) => SourcePlan::FilterFirst { resolved },
+                _ => SourcePlan::Cursor { resolved },
+            },
+        );
+    }
+    if source.filter_first {
+        return evaluate_eligible(q, sources, at, source, weights).await;
+    }
     // Ascending term id, not the map's order: a row's score is summed in the
     // order its terms' postings come, float addition is not associative, and
     // a `HashMap`'s order changes from run to run. Ascending is the order of
@@ -382,10 +460,13 @@ async fn evaluate_indexed(
     let mut kept: Vec<Scored> = Vec::new();
     let mut next = 0;
     let mut chunk = q.top_k;
+    let mut stop = SourceStop::Exhausted;
     while next < ranked.len() {
         if kept.len() >= q.top_k && ranked[next].1 < -kept[q.top_k - 1].distance {
+            stop = SourceStop::TopK;
             break;
         }
+        let mut traced: Option<Vec<RowRecord>> = q.trace.map(|_| Vec::new());
         let end = (next + chunk).min(ranked.len());
         let rows: Vec<u32> = ranked[next..end].iter().map(|(row, _)| *row).collect();
         let ids = source.segment.ids_of(&rows).await?;
@@ -394,7 +475,12 @@ async fn evaluate_indexed(
             .iter()
             .zip(ids)
             .zip(live)
-            .filter_map(|(((row, score), id), live)| live.then_some((*row, *score, id)))
+            .filter_map(|(((row, score), id), live)| {
+                if !live {
+                    dropped(&mut traced, &id, DropReason::Shadowed);
+                }
+                live.then_some((*row, *score, id))
+            })
             .collect();
         // An attribute index's superset drops rows that cannot match before
         // any attribute is read.
@@ -403,7 +489,13 @@ async fn evaluate_indexed(
                 let allowed: std::collections::HashSet<u32> = candidates.iter().copied().collect();
                 survivors
                     .into_iter()
-                    .filter(|(row, _, _)| allowed.contains(row))
+                    .filter(|(row, _, id)| {
+                        let allowed = allowed.contains(row);
+                        if !allowed {
+                            dropped(&mut traced, id, DropReason::Pruned);
+                        }
+                        allowed
+                    })
                     .collect()
             }
             None => survivors,
@@ -426,6 +518,7 @@ async fn evaluate_indexed(
                 (Some(fetched), Some(predicate)) => {
                     let value = fetched[n].clone();
                     if !predicate.matches(value.as_ref()) {
+                        dropped(&mut traced, &id, DropReason::Ineligible);
                         continue;
                     }
                     Attrs::Have(value)
@@ -437,6 +530,13 @@ async fn evaluate_indexed(
                     Attrs::Row(row)
                 }
             };
+            if let Some(traced) = traced.as_mut() {
+                traced.push(RowRecord {
+                    id: id.clone(),
+                    reason: None,
+                    distance: Some(-score),
+                });
+            }
             kept.push(Scored {
                 distance: -score,
                 id,
@@ -444,9 +544,93 @@ async fn evaluate_indexed(
                 attrs,
             });
         }
+        if let (Some(recorder), Some(rows)) = (q.trace, traced) {
+            recorder.batch(
+                at,
+                BatchRecord {
+                    rows,
+                    rest_lower_bound: None,
+                    exhausted: end >= ranked.len(),
+                },
+            );
+        }
         next = end;
         chunk = chunk.saturating_mul(2);
     }
+    if let Some(recorder) = q.trace {
+        recorder.stop(at, stop);
+    }
+    Ok(kept)
+}
+
+/// Filter-first: score every row the attribute index resolved
+/// from its own sparse vector, never reading the postings, then walk that
+/// ranking (shadow check, predicate) until `top_k` match and the next row
+/// scores strictly less; attributes are fetched only down the ranking. A row
+/// sharing no term with the query is not a candidate, as on every sparse
+/// path.
+async fn evaluate_eligible(
+    q: &Query<'_>,
+    sources: &[Source<'_>],
+    at: usize,
+    source: &Indexed<'_>,
+    weights: &HashMap<u32, f32>,
+) -> Result<Vec<Scored>> {
+    let mut traced: Option<Vec<RowRecord>> = q.trace.map(|_| Vec::new());
+    let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
+    let sparse_rows = async {
+        match SparseRows::open(
+            q.store,
+            q.namespace,
+            source.id,
+            source.segment.doc_count(),
+            q.budget,
+        )
+        .await?
+        {
+            Some(sparse_rows) => sparse_rows.rows_at(&rows).await,
+            None => Ok(vec![None; rows.len()]),
+        }
+    };
+    let (ids, terms) = futures::try_join!(source.segment.ids_of(&rows), sparse_rows)?;
+    let ranked = eligible::rank(
+        rows.iter()
+            .zip(ids)
+            .zip(terms)
+            .filter_map(|((&row, id), terms)| {
+                let score = score(weights, terms.as_ref()?)?;
+                Some(Ranked {
+                    distance: -score,
+                    row,
+                    id,
+                })
+            })
+            .collect(),
+    );
+    let mut kept: Vec<Scored> = Vec::new();
+    let mut walk = Walk::new(q.top_k);
+    while let Some(range) = walk.next(
+        &ranked,
+        q.top_k
+            .checked_sub(1)
+            .and_then(|k| kept.get(k))
+            .map(|s| s.distance),
+    ) {
+        let chunk = &ranked[range];
+        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
+        let live = unshadowed(sources, at, &ids).await?;
+        let survivors = eligible::unshadowed_of(chunk, live, &mut traced);
+        for passed in eligible::passing(&source.segment, q.filter, &survivors, &mut traced).await? {
+            let entry = survivors[passed.at];
+            kept.push(Scored {
+                distance: entry.distance,
+                id: entry.id.clone(),
+                source: at,
+                attrs: passed.attrs.map_or(Attrs::Row(entry.row), Attrs::Have),
+            });
+        }
+    }
+    eligible::finish(q.trace, at, traced);
     Ok(kept)
 }
 
@@ -498,16 +682,7 @@ fn flat_scores(
                 if !filter.is_none_or(|p| p.matches(doc.attrs.as_ref())) {
                     return None;
                 }
-                let terms = doc.sparse.as_ref()?;
-                let mut shared = false;
-                let mut score = 0.0f32;
-                for (term, doc_weight) in terms {
-                    if let Some(weight) = weights.get(term) {
-                        shared = true;
-                        score += weight * doc_weight;
-                    }
-                }
-                shared.then_some(-score)
+                score(weights, doc.sparse.as_ref()?).map(|score| -score)
             })
             .collect::<Vec<_>>()
     });
@@ -534,14 +709,14 @@ async fn evaluate_flat(
         .docs()
         .map(|doc| doc.sparse.as_ref().map_or(0, Vec::len))
         .sum();
-    let (owned, weights, filter) = (layer.clone(), weights.clone(), q.filter.cloned());
+    let (owned, query_weights, filter) = (layer.clone(), weights.clone(), q.filter.cloned());
     let scores = cpu::run(
         Lane::Query,
         Cost::Distances {
             rows: terms,
             dim: 1,
         },
-        move || flat_scores(&owned, &weights, filter.as_ref()),
+        move || flat_scores(&owned, &query_weights, filter.as_ref()),
     )
     .await;
     // `Layer::docs` keeps its order while the layer is unchanged (its
@@ -554,6 +729,38 @@ async fn evaluate_flat(
         .collect();
     let ids: Vec<String> = scored.iter().map(|(_, doc)| doc.id.clone()).collect();
     let live = unshadowed(sources, at, &ids).await?;
+    if let Some(recorder) = q.trace {
+        if let Some(predicate) = q.filter {
+            let ineligible = layer
+                .docs()
+                .filter(|doc| {
+                    doc.sparse
+                        .as_ref()
+                        .is_some_and(|terms| score(weights, terms).is_some())
+                })
+                .filter(|doc| !predicate.matches(doc.attrs.as_ref()))
+                .count();
+            recorder.upfront(at, DropReason::Ineligible, ineligible as u64);
+        }
+        let rows = scored
+            .iter()
+            .zip(&live)
+            .map(|((distance, doc), live)| RowRecord {
+                id: doc.id.clone(),
+                reason: (!live).then_some(DropReason::Shadowed),
+                distance: Some(*distance),
+            })
+            .collect();
+        recorder.batch(
+            at,
+            BatchRecord {
+                rows,
+                rest_lower_bound: None,
+                exhausted: true,
+            },
+        );
+        recorder.stop(at, SourceStop::Exhausted);
+    }
     Ok(scored
         .into_iter()
         .zip(live)
@@ -682,6 +889,14 @@ mod tests {
             .await;
             assert_eq!(pooled, inline);
         }
+    }
+
+    #[test]
+    fn score_sums_repeated_query_terms_and_needs_a_shared_term() {
+        let weights = weights_of(&vec![(1, 1.0), (1, 2.0), (5, 1.0)]);
+        assert_eq!(score(&weights, &vec![(1, 2.0), (3, 9.0)]), Some(6.0));
+        assert_eq!(score(&weights, &vec![(5, 0.0)]), Some(0.0));
+        assert_eq!(score(&weights, &vec![(3, 1.0)]), None);
     }
 
     #[tokio::test]

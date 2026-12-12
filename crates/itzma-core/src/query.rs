@@ -45,11 +45,16 @@ use crate::cpu::{self, Cost, Lane};
 use crate::decoded::DecodedRef;
 use crate::document::Metric;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::index::{self, Algorithm, Candidate, Probe};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
+use crate::retrieval::eligible::{self, Ranked, Walk};
+use crate::retrieval::trace::{
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
+};
 use crate::search::{self, Hit};
 use crate::segment::{self, Held, RangedSegment, SegmentView};
 
@@ -57,8 +62,6 @@ use crate::segment::{self, Held, RangedSegment, SegmentView};
 /// has measured one.
 pub const DEFAULT_RERANK: usize = 4;
 
-/// Requests in flight at once when a step fans out over blocks or ids.
-const FETCH_CONCURRENCY: usize = 16;
 /// How much bigger each batch a source is asked for grows, when it is still
 /// short of `top_k` live rows and the bound has not ruled out the rest.
 const WIDEN: usize = 8;
@@ -199,6 +202,8 @@ pub(crate) struct Query<'a> {
     pub(crate) decoded: Option<&'a DecodedRef>,
     /// The namespace's attribute schema, to know which fields are indexed.
     pub(crate) attrs: &'a AttrSchema,
+    /// Where a traced search records each source's batches.
+    pub(crate) trace: Option<&'a Recorder>,
 }
 
 impl Query<'_> {
@@ -262,6 +267,32 @@ struct Indexed<'a> {
     /// once when the source opens. `None` when there is no filter, no
     /// attribute index for this segment, or the predicate did not resolve.
     attr_candidates: Option<Vec<u32>>,
+    /// Score `attr_candidates` directly and never read the vector index
+    ///: set when they are few.
+    filter_first: bool,
+}
+
+/// The most resolved rows an indexed source scores directly instead of
+/// searching its vector index. Measured on a 100,000-row segment
+/// of dimension 32 (`attr_index/first/`, 2026-11-24): filter-first was 17%
+/// faster at 2,000 rows and 40% slower at 5,000, so the crossover is near
+/// 3,000; this is that rounded down to a power of two. Wider vectors make
+/// scoring each row dearer and move it down.
+pub const FILTER_FIRST_MAX_ROWS: usize = 2_048;
+
+/// Under [`FILTER_FIRST_MAX_ROWS`], a source goes filter-first only when the
+/// filter is selective: its resolved rows are at most four times what the
+/// cursor proposes first, or at most one in `FILTER_FIRST_SELECTIVITY` of the
+/// segment's rows. A filter keeping 10% of a segment finds `top_k` matches
+/// in the cursor's first few batches, cheaper than scoring every match.
+pub(crate) const FILTER_FIRST_SELECTIVITY: usize = 16;
+
+/// Whether a source of `rows` rows whose filter resolved to `resolved` rows,
+/// proposing `first_batch` candidates first, goes filter-first.
+pub(crate) fn goes_filter_first(resolved: usize, rows: u64, first_batch: usize) -> bool {
+    let selective = resolved <= first_batch.saturating_mul(4)
+        || (resolved as u64).saturating_mul(FILTER_FIRST_SELECTIVITY as u64) <= rows;
+    resolved <= FILTER_FIRST_MAX_ROWS && selective
 }
 
 /// Where a hit's attributes are: already in memory, in the data object, or
@@ -282,6 +313,31 @@ struct Scored {
     id: String,
     source: usize,
     attrs: Attrs,
+}
+
+/// What a trace calls each source a step opened to: `spans` is how many of
+/// the step's segments each source covers, in order (one flat step opens as a
+/// columnar run per stretch of version 2 or 3 segments and a layer per
+/// stretch of version 1 ones).
+fn labels_of(step: &Step<'_>, spans: &[usize], manifest: &Manifest) -> Vec<SourceLabel> {
+    match step {
+        Step::Indexed { id, generation, .. } => vec![SourceLabel::segment(
+            id,
+            manifest.indexes.get(*id).map_or("", |e| e.kind.as_str()),
+            *generation,
+        )],
+        Step::Flat(ids) => {
+            let mut start = 0;
+            spans
+                .iter()
+                .map(|&span| {
+                    let segments = ids[start..start + span].to_vec();
+                    start += span;
+                    SourceLabel::Run { segments }
+                })
+                .collect()
+        }
+    }
 }
 
 /// Group the live segments into steps, oldest first. Consecutive unindexed
@@ -352,9 +408,15 @@ pub(crate) async fn run<'a>(
     // newest source: the handle's view shares it between queries,
     // and shadowing between it and the newest unindexed run goes through
     // `Layer::holds`, which costs nothing.
-    let (mut sources, tail) = futures::try_join!(open_sources(q, steps), tail)?;
+    let ((mut sources, labels), tail) = futures::try_join!(open_sources(q, steps, manifest), tail)?;
     if !tail.is_empty() {
         sources.push(Source::Flat(tail));
+    }
+    if let (Some(recorder), Some(mut labels)) = (q.trace, labels) {
+        if labels.len() < sources.len() {
+            labels.push(SourceLabel::Tail);
+        }
+        recorder.begin(labels, true);
     }
 
     let sources = &sources;
@@ -373,24 +435,43 @@ pub(crate) async fn run<'a>(
     finish(sources, live).await
 }
 
-async fn open_sources<'a>(q: &Query<'a>, steps: Vec<Step<'a>>) -> Result<Vec<Source<'a>>> {
+/// Open every step's sources, in order. With a trace, also what each source
+/// is called.
+async fn open_sources<'a>(
+    q: &Query<'a>,
+    steps: Vec<Step<'a>>,
+    manifest: &Manifest,
+) -> Result<(Vec<Source<'a>>, Option<Vec<SourceLabel>>)> {
     // Indexed by position, not mapped over the owned `Step` values: a closure
     // whose parameter type itself borrows `'a` is inferred as higher-ranked
     // (for any lifetime), which then fails to prove the stream `Send` even
     // though every call in fact shares the same `'a` (see `segment::read_all`
     // for the same shape of fix with an owned id instead of a borrowed one).
-    let opened: Vec<Vec<Source<'a>>> = stream::iter(0..steps.len())
+    let opened: Vec<Vec<(Source<'a>, usize)>> = stream::iter(0..steps.len())
         .map(|at| open_source(q, &steps[at]))
         .buffered(FETCH_CONCURRENCY)
         .try_collect()
         .await?;
-    Ok(opened.into_iter().flatten().collect())
+    let labels = q.trace.map(|_| {
+        steps
+            .iter()
+            .zip(&opened)
+            .flat_map(|(step, sources)| {
+                let spans: Vec<usize> = sources.iter().map(|(_, span)| *span).collect();
+                labels_of(step, &spans, manifest)
+            })
+            .collect()
+    });
+    let sources = opened
+        .into_iter()
+        .flatten()
+        .map(|(source, _)| source)
+        .collect();
+    Ok((sources, labels))
 }
 
-/// The sources one step opens to: one for an indexed segment; for a run of
-/// unindexed segments, a columnar run per stretch of version 2 or 3 segments and
-/// a layer per stretch of version 1 ones, in manifest order.
-async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<Source<'a>>> {
+/// Open an indexed segment or a columnar run, with its segment count.
+async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'a>, usize)>> {
     match *step {
         Step::Indexed {
             id,
@@ -417,12 +498,23 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<Source<'a
                 }
                 _ => None,
             };
-            Ok(vec![Source::Indexed(Box::new(Indexed {
-                segment,
-                algorithm,
-                index_path: index::index_path(q.namespace, id, generation),
-                attr_candidates,
-            }))])
+            let first_batch = match q.options.rerank {
+                Some(rerank) => rerank.saturating_mul(q.top_k),
+                None => usize::MAX,
+            };
+            let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
+                goes_filter_first(rows.len(), segment.doc_count(), first_batch)
+            });
+            Ok(vec![(
+                Source::Indexed(Box::new(Indexed {
+                    segment,
+                    algorithm,
+                    index_path: index::index_path(q.namespace, id, generation),
+                    attr_candidates,
+                    filter_first,
+                })),
+                1,
+            )])
         }
         Step::Flat(ids) => {
             let views = segment::read_flat(
@@ -439,7 +531,8 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<Source<'a
             if views.is_empty() {
                 return Ok(Vec::new());
             }
-            Ok(vec![Source::Columnar(Run { views })])
+            let span = views.len();
+            Ok(vec![(Source::Columnar(Run { views }), span)])
         }
     }
 }
@@ -471,6 +564,22 @@ async fn search_indexed(
     source: &Indexed<'_>,
     bound: &crate::bound::Bound,
 ) -> Result<Vec<Scored>> {
+    if let Some(recorder) = q.trace {
+        let resolved = source
+            .attr_candidates
+            .as_ref()
+            .map(|rows| rows.len() as u64);
+        recorder.plan(
+            at,
+            match (source.filter_first, resolved) {
+                (true, Some(resolved)) => SourcePlan::FilterFirst { resolved },
+                _ => SourcePlan::Cursor { resolved },
+            },
+        );
+    }
+    if source.filter_first {
+        return search_eligible(q, sources, at, source, bound).await;
+    }
     let rows = source.segment.doc_count();
     let probe = Probe {
         store: q.store,
@@ -509,6 +618,7 @@ async fn search_indexed(
                 ));
             }
         }
+        let proposed = batch.candidates.len();
         let candidates: Vec<Candidate> = batch
             .candidates
             .into_iter()
@@ -519,19 +629,100 @@ async fn search_indexed(
                     .is_none_or(|lb| !bound.beats(lb))
             })
             .collect();
-        let scored = evaluate_candidates(q, sources, at, source, candidates).await?;
+        // A row dropped here on the live bound is never recorded, and
+        // whether it is dropped depends on timing, which the trace's replay
+        // cannot undo. No kind gives a lower bound yet; the first
+        // that does must record these rows.
+        debug_assert!(
+            q.trace.is_none() || candidates.len() == proposed,
+            "a traced query met a kind whose lower_bound dropped candidates"
+        );
+        let mut rows = q.trace.map(|_| Vec::new());
+        let scored = evaluate_candidates(q, sources, at, source, candidates, rows.as_mut()).await?;
+        if let (Some(recorder), Some(rows)) = (q.trace, rows) {
+            recorder.batch(
+                at,
+                BatchRecord {
+                    rows,
+                    rest_lower_bound: batch.rest_lower_bound,
+                    exhausted: batch.exhausted,
+                },
+            );
+        }
         bound.offer(&scored.iter().map(|s| s.distance).collect::<Vec<_>>());
         live.extend(scored);
         if live.len() >= q.top_k || batch.exhausted {
+            stopped(q, at, live.len());
             return Ok(live);
         }
         if let Some(rest) = batch.rest_lower_bound {
             if bound.beats(rest) {
+                stop(q, at, SourceStop::Bound);
                 return Ok(live);
             }
         }
         n = n.saturating_mul(WIDEN);
     }
+}
+
+/// The distance of the `top_k`-th live row, once there are that many.
+fn kth(live: &[Scored], top_k: usize) -> Option<f32> {
+    top_k
+        .checked_sub(1)
+        .and_then(|k| live.get(k))
+        .map(|s| s.distance)
+}
+
+/// Filter-first: rank the rows the attribute index resolved by
+/// their exact distance, then walk that ranking, shadow check and predicate
+/// first, until `top_k` match and the next row is strictly farther (ties are
+/// kept: they can still win on id). Attributes, the expensive part when
+/// they are heavy, are fetched only down the ranking, a chunk at a time. The
+/// vector index is never read, and the source is exhausted after.
+async fn search_eligible(
+    q: &Query<'_>,
+    sources: &[Source<'_>],
+    at: usize,
+    source: &Indexed<'_>,
+    bound: &crate::bound::Bound,
+) -> Result<Vec<Scored>> {
+    let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
+    let (ids, vectors) = futures::try_join!(
+        source.segment.ids_of(&rows),
+        source.segment.vectors_of(&rows)
+    )?;
+    let ranked = eligible::rank(
+        rows.into_iter()
+            .zip(ids)
+            .enumerate()
+            .map(|(i, (row, id))| Ranked {
+                distance: search::distance(q.metric, q.vector, vectors.row(i)),
+                row,
+                id,
+            })
+            .collect(),
+    );
+    let mut traced = q.trace.map(|_| Vec::new());
+    let mut live: Vec<Scored> = Vec::new();
+    let mut walk = Walk::new(q.top_k);
+    while let Some(range) = walk.next(&ranked, kth(&live, q.top_k)) {
+        let chunk = &ranked[range];
+        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
+        let shadow = unshadowed(sources, at, &ids).await?;
+        let kept = eligible::unshadowed_of(chunk, shadow, &mut traced);
+        for passed in eligible::passing(&source.segment, q.filter(), &kept, &mut traced).await? {
+            let entry = kept[passed.at];
+            live.push(Scored {
+                distance: entry.distance,
+                id: entry.id.clone(),
+                source: at,
+                attrs: passed.attrs.map_or(Attrs::Row(entry.row), Attrs::Have),
+            });
+        }
+    }
+    eligible::finish(q.trace, at, traced);
+    bound.offer(&live.iter().map(|s| s.distance).collect::<Vec<_>>());
+    Ok(live)
 }
 
 /// The shadow check, the predicate, and the exact rerank for one batch of
@@ -543,6 +734,7 @@ async fn evaluate_candidates(
     at: usize,
     source: &Indexed<'_>,
     candidates: Vec<Candidate>,
+    mut traced: Option<&mut Vec<RowRecord>>,
 ) -> Result<Vec<Scored>> {
     let rows: Vec<u32> = candidates.iter().map(|c| c.row).collect();
     let ids = source.segment.ids_of(&rows).await?;
@@ -552,7 +744,12 @@ async fn evaluate_candidates(
         .into_iter()
         .zip(ids)
         .zip(live)
-        .filter_map(|(pair, live)| live.then_some(pair))
+        .filter_map(|(pair, live)| {
+            if !live {
+                drop_row(&mut traced, &pair.1, DropReason::Shadowed);
+            }
+            live.then_some(pair)
+        })
         .collect();
     // Test the predicate before fetching vectors, so a selective filter does
     // not pay for rows it throws away. The attributes fetched here stay on the
@@ -570,7 +767,13 @@ async fn evaluate_candidates(
                     let allowed: std::collections::HashSet<u32> =
                         candidates.iter().copied().collect();
                     kept.into_iter()
-                        .filter(|(row, _)| allowed.contains(row))
+                        .filter(|(row, id)| {
+                            let allowed = allowed.contains(row);
+                            if !allowed {
+                                drop_row(&mut traced, id, DropReason::Pruned);
+                            }
+                            allowed
+                        })
                         .collect()
                 }
                 None => kept,
@@ -583,7 +786,12 @@ async fn evaluate_candidates(
                 Some(decided) => kept
                     .into_iter()
                     .zip(decided)
-                    .filter(|(_, eligible)| *eligible)
+                    .filter(|((_, id), eligible)| {
+                        if !*eligible {
+                            drop_row(&mut traced, id, DropReason::Ineligible);
+                        }
+                        *eligible
+                    })
                     .map(|(pair, _)| {
                         let attrs = Attrs::Row(pair.0);
                         (pair, attrs)
@@ -593,7 +801,13 @@ async fn evaluate_candidates(
                     let fetched = source.segment.attrs_of(&rows).await?;
                     kept.into_iter()
                         .zip(fetched)
-                        .filter(|(_, attrs)| predicate.matches(attrs.as_ref()))
+                        .filter(|((_, id), attrs)| {
+                            let matches = predicate.matches(attrs.as_ref());
+                            if !matches {
+                                drop_row(&mut traced, id, DropReason::Ineligible);
+                            }
+                            matches
+                        })
                         .map(|(pair, attrs)| (pair, Attrs::Have(attrs)))
                         .unzip()
                 }
@@ -602,7 +816,7 @@ async fn evaluate_candidates(
     };
     let kept_rows: Vec<u32> = kept.iter().map(|(row, _)| *row).collect();
     let vectors = source.segment.vectors_of(&kept_rows).await?;
-    Ok(kept
+    let scored: Vec<Scored> = kept
         .into_iter()
         .enumerate()
         .zip(attrs)
@@ -612,7 +826,15 @@ async fn evaluate_candidates(
             source: at,
             attrs,
         })
-        .collect())
+        .collect();
+    if let Some(traced) = traced {
+        traced.extend(scored.iter().map(|s| RowRecord {
+            id: s.id.clone(),
+            reason: None,
+            distance: Some(s.distance),
+        }));
+    }
+    Ok(scored)
 }
 
 /// The same shape for a layer held in memory, whose distances are already
@@ -658,6 +880,10 @@ async fn search_flat(
     // `Layer::docs` keeps its order while the layer is unchanged (its
     // contract), so this second pass lines up with the one on the pool.
     debug_assert_eq!(distances.len(), layer.doc_count());
+    if let Some(recorder) = q.trace {
+        let ineligible = distances.iter().filter(|d| d.is_none()).count();
+        recorder.upfront(at, DropReason::Ineligible, ineligible as u64);
+    }
     let mut scored: Vec<(f32, &crate::document::Document)> = layer
         .docs()
         .zip(distances)
@@ -676,6 +902,15 @@ async fn search_flat(
         let batch = &scored[returned..take];
         let ids: Vec<String> = batch.iter().map(|(_, doc)| doc.id.clone()).collect();
         let shadow = unshadowed(sources, at, &ids).await?;
+        record_flat_batch(
+            q,
+            at,
+            batch.iter().map(|(distance, _)| *distance),
+            &ids,
+            &shadow,
+            take,
+            scored.len(),
+        );
         let scored_batch: Vec<Scored> = batch
             .iter()
             .zip(shadow)
@@ -692,12 +927,14 @@ async fn search_flat(
         live.extend(scored_batch);
         let exhausted = returned >= scored.len();
         if live.len() >= q.top_k || exhausted {
+            stopped(q, at, live.len());
             return Ok(live);
         }
         // The rows past `returned` are in no order after the partial select;
         // the batch's largest distance is a true lower bound for all of them.
         let rest_lower_bound = scored[returned - 1].0;
         if bound.beats(rest_lower_bound) {
+            stop(q, at, SourceStop::Bound);
             return Ok(live);
         }
         n = n.saturating_mul(WIDEN);
@@ -797,6 +1034,11 @@ async fn search_columnar(
         columnar_distances(&views, metric, &query, filter.as_ref())
     })
     .await?;
+    if let Some(recorder) = q.trace {
+        let (shadowed, ineligible) = columnar_drops(&run.views, q.filter())?;
+        recorder.upfront(at, DropReason::Shadowed, shadowed);
+        recorder.upfront(at, DropReason::Ineligible, ineligible);
+    }
     let id = |&(_, v, row): &(f32, usize, usize)| run.views[v].id(row);
     let by = |a: &(f32, usize, usize), b: &(f32, usize, usize)| {
         a.0.total_cmp(&b.0).then_with(|| id(a).cmp(id(b)))
@@ -814,6 +1056,15 @@ async fn search_columnar(
         let batch = &scored[returned..take];
         let ids: Vec<String> = batch.iter().map(|s| id(s).to_owned()).collect();
         let shadow = unshadowed(sources, at, &ids).await?;
+        record_flat_batch(
+            q,
+            at,
+            batch.iter().map(|(distance, _, _)| *distance),
+            &ids,
+            &shadow,
+            take,
+            scored.len(),
+        );
         let mut scored_batch = Vec::new();
         for (&(distance, v, row), (id, live)) in batch.iter().zip(ids.into_iter().zip(shadow)) {
             if live {
@@ -829,16 +1080,114 @@ async fn search_columnar(
         returned = take;
         live.extend(scored_batch);
         if live.len() >= q.top_k || returned >= scored.len() {
+            stopped(q, at, live.len());
             return Ok(live);
         }
         // The rows past `returned` are in no order after the partial select;
         // the batch's largest distance is a true lower bound for all of them.
         let rest_lower_bound = scored[returned - 1].0;
         if bound.beats(rest_lower_bound) {
+            stop(q, at, SourceStop::Bound);
             return Ok(live);
         }
         n = n.saturating_mul(WIDEN);
     }
+}
+
+/// Tell a traced search's recorder that source `at` stopped.
+fn stop(q: &Query<'_>, at: usize, why: SourceStop) {
+    if let Some(recorder) = q.trace {
+        recorder.stop(at, why);
+    }
+}
+
+/// [`stop`] for a source that stopped on its own rules: `top_k` kept rows,
+/// or nothing left.
+fn stopped(q: &Query<'_>, at: usize, kept: usize) {
+    stop(
+        q,
+        at,
+        if kept >= q.top_k {
+            SourceStop::TopK
+        } else {
+            SourceStop::Exhausted
+        },
+    );
+}
+
+/// Record a row dropped for `reason` when tracing.
+fn drop_row(traced: &mut Option<&mut Vec<RowRecord>>, id: &str, reason: DropReason) {
+    if let Some(traced) = traced {
+        traced.push(RowRecord {
+            id: id.to_owned(),
+            reason: Some(reason),
+            distance: None,
+        });
+    }
+}
+
+/// Record one batch of a flat or columnar source: its rows, kept or
+/// shadowed, the batch's largest distance as the bound on the rest, and
+/// whether it was the last.
+fn record_flat_batch(
+    q: &Query<'_>,
+    at: usize,
+    distances: impl Iterator<Item = f32>,
+    ids: &[String],
+    shadow: &[bool],
+    taken: usize,
+    total: usize,
+) {
+    let Some(recorder) = q.trace else {
+        return;
+    };
+    let mut last = None;
+    let rows = distances
+        .zip(ids)
+        .zip(shadow)
+        .map(|((distance, id), live)| {
+            last = Some(distance);
+            RowRecord {
+                id: id.clone(),
+                reason: (!live).then_some(DropReason::Shadowed),
+                distance: Some(distance),
+            }
+        })
+        .collect();
+    recorder.batch(
+        at,
+        BatchRecord {
+            rows,
+            rest_lower_bound: last,
+            exhausted: taken >= total,
+        },
+    );
+}
+
+/// For a traced search: how many rows of a columnar run a newer segment of
+/// the same run shadows, and how many survivors fail `filter`. The counts
+/// [`columnar_distances`] leaves out of its result.
+fn columnar_drops(views: &[Arc<SegmentView>], filter: Option<&Predicate>) -> Result<(u64, u64)> {
+    let live = if views.len() == 1 {
+        None
+    } else {
+        let sorted: Vec<crate::layer::SortedIds<'_>> =
+            views.iter().map(|view| view.sorted_ids()).collect();
+        Some(crate::layer::survivors(&sorted))
+    };
+    let (mut shadowed, mut ineligible) = (0u64, 0u64);
+    for (v, view) in views.iter().enumerate() {
+        for row in 0..view.rows() {
+            if live.as_ref().is_some_and(|live| !live[v].get(row)) {
+                shadowed += 1;
+            } else if let Some(predicate) = filter {
+                if !predicate.matches(view.attrs(row)?.as_ref()) {
+                    ineligible += 1;
+                }
+            }
+        }
+    }
+    Ok((shadowed, ineligible))
 }
 
 /// The distance from `query` to every document of `layer`, in `layer.docs()`
@@ -1182,6 +1531,7 @@ mod tests {
             registry: &Builtin,
             decoded: None,
             attrs: &NO_ATTRS,
+            trace: None,
         }
     }
 
@@ -1224,6 +1574,58 @@ mod tests {
         );
     }
 
+    /// A kind whose lower bound always loses to any finite bound.
+    struct Bounded(Vec<Candidate>);
+
+    impl Algorithm for Bounded {
+        fn search<'a>(&'a self, probe: &'a Probe<'_>) -> BoxFuture<'a, Result<Vec<Candidate>>> {
+            let _ = probe;
+            let rows = self.0.clone();
+            async move { Ok(rows) }.boxed()
+        }
+
+        fn lower_bound(&self, probe: &Probe<'_>, approx: f32) -> Option<f32> {
+            let _ = (probe, approx);
+            Some(f32::MAX)
+        }
+    }
+
+    /// The trace's replay assumes no candidate is dropped on the
+    /// live bound before it is recorded, which holds while every kind's
+    /// `lower_bound` is `None`. The first kind that gives one must trip this.
+    #[tokio::test]
+    #[should_panic(expected = "lower_bound")]
+    #[cfg(debug_assertions)]
+    async fn a_traced_query_refuses_a_kind_with_a_lower_bound() {
+        let store = InMemory::new();
+        let id = small_segment(&store).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let segment = RangedSegment::open(&store, "docs", &id, DIM, &budget, &policy, None)
+            .await
+            .expect("open");
+        let bounded = Bounded((0..3).map(|row| Candidate { row, distance: 0.0 }).collect());
+        let sources = vec![Source::Indexed(Box::new(Indexed {
+            segment,
+            algorithm: &bounded,
+            index_path: index::index_path("docs", &id, 1),
+            attr_candidates: None,
+            filter_first: false,
+        }))];
+        let options = QueryOptions::default();
+        let recorder = Recorder::new(crate::retrieval::TraceLevel::Counts);
+        recorder.begin(vec![SourceLabel::Tail], true);
+        let vector = [0.0, 0.0];
+        let mut q = probe_query(&store, &vector, &budget, &policy, &options);
+        q.trace = Some(&recorder);
+        let bound = crate::bound::Bound::new(1);
+        bound.offer(&[0.0]);
+        let Source::Indexed(source) = &sources[0] else {
+            unreachable!()
+        };
+        let _ = search_indexed(&q, &sources, 0, source, &bound).await;
+    }
+
     #[tokio::test]
     async fn a_filter_that_matches_no_candidate_leaves_no_live_rows() {
         let store = InMemory::new();
@@ -1239,6 +1641,7 @@ mod tests {
             algorithm: &stub,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
 
         // The documents have no attributes, so no one of them is `x = true`.
@@ -1355,6 +1758,7 @@ mod tests {
             algorithm: &counting,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 5;
@@ -1503,6 +1907,7 @@ mod tests {
             algorithm: &dishonest,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 3; // more than the dishonest cursor will ever truly deliver

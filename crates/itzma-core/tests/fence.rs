@@ -80,7 +80,7 @@ async fn fold_and_fence(store: Arc<dyn ObjectStore>, through: u64) {
 async fn the_build_is_at_the_fence_level_and_a_new_namespace_starts_there() {
     assert_eq!(FENCE_FORMAT_VERSION, 4);
     assert_eq!(SPARSE_FORMAT_VERSION, 5);
-    assert_eq!(FORMAT_VERSION, SPARSE_FORMAT_VERSION);
+    assert_eq!(FORMAT_VERSION, wal::GEO_FORMAT_VERSION);
     for b in backends() {
         eprintln!("backend: {}", b.name);
         Namespace::create(b.store.clone(), "docs", schema(1, Metric::L2))
@@ -90,7 +90,7 @@ async fn the_build_is_at_the_fence_level_and_a_new_namespace_starts_there() {
         // A new namespace starts at the newest level this build writes,
         // which now includes sparse-in-WAL support on top of
         // fencing.
-        assert_eq!(m.wal_format, SPARSE_FORMAT_VERSION);
+        assert_eq!(m.wal_format, wal::GEO_FORMAT_VERSION);
         assert!(m.wal_format >= FENCE_FORMAT_VERSION);
     }
 }

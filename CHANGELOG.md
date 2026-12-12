@@ -10,6 +10,33 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Added
+
+- `Namespace::search` and its Python equivalent return ranked hits and a
+  snapshot for a dense or sparse source. Exhaustive mode scans live records
+  within the read budget, and an optional trace reports candidate decisions.
+
+- Selective indexed filters can rank the matching rows first. Call
+  `get` by ID or `lookup` by indexed string or string-set value for exact
+  retrieval with a snapshot.
+- Experimental geographic points, radius and bounding-box filters, and
+  per-hit distance from an origin. Geographic namespaces use WAL gate 12
+  and typed segment column tag 5.
+
+- Hybrid search combines dense, sparse, and lookup sources by reciprocal
+  rank fusion. Each source shares one snapshot and read budget, and each
+  hit reports its score and contributing ranks.
+
+- Ranking adds source thresholds, base and final score floors, attribute,
+  freshness and proximity boosts, pins, and optional score explanations.
+  Geographic and boost calculations use the pinned `libm` implementation.
+
+- Search can cap groups, drop near-duplicates or equal fingerprints, and
+  apply maximal marginal relevance. Bounded expansion refills short pages
+  on the same snapshot and read budget.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

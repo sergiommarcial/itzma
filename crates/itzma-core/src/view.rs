@@ -187,8 +187,13 @@ impl Views {
     /// otherwise the handle's last tail is extended with only what is new,
     /// and the result becomes its snapshot.
     pub(crate) async fn tail(&self, r: &Reader<'_>, plan: &Plan) -> Result<Arc<Layer>> {
+        Ok(self.tail_state(r, plan).await?.layer.clone())
+    }
+
+    /// Read the tail and return the sequence belonging to those exact rows.
+    pub(crate) async fn tail_state(&self, r: &Reader<'_>, plan: &Plan) -> Result<Arc<TailView>> {
         if let Some(ready) = plan.ready.as_ref().filter(|t| r.own_last <= t.last_seq) {
-            return Ok(ready.layer.clone());
+            return Ok(ready.clone());
         }
         let base = match &plan.ready {
             Some(ready) => Some(ready.clone()),
@@ -203,7 +208,7 @@ impl Views {
             r.budget,
         )
         .await?;
-        Ok(self.publish(plan, tail).tail.layer.clone())
+        Ok(self.publish(plan, tail).tail.clone())
     }
 
     fn young(&self, max_age: Duration) -> Option<Arc<Snapshot>> {

@@ -60,7 +60,17 @@ fn attr_type(ty: AttrType) -> DataType {
         AttrType::Text => DataType::Utf8,
         AttrType::TextSet => list_of(DataType::Utf8),
         AttrType::NumberSet => list_of(DataType::Float64),
+        AttrType::GeoPoint => DataType::Struct(geo_fields()),
     }
+}
+
+/// A geo point as Arrow: a struct of two `float64`s, null when
+/// the record has no location.
+pub(crate) fn geo_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("lat", DataType::Float64, false),
+        Field::new("lon", DataType::Float64, false),
+    ])
 }
 
 impl ArrowLayout {
@@ -229,6 +239,31 @@ fn attr_array<'a>(ty: AttrType, values: impl Iterator<Item = Option<&'a Value>>)
                     }
                     None => b.append(false),
                 }
+            }
+            Arc::new(b.finish())
+        }
+        AttrType::GeoPoint => {
+            let mut b = StructBuilder::new(
+                geo_fields(),
+                vec![
+                    Box::new(Float64Builder::new()),
+                    Box::new(Float64Builder::new()),
+                ],
+            );
+            for v in values {
+                let point = v
+                    .and_then(Value::as_object)
+                    .and_then(|p| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?)));
+                let (lat, lon) = point.unwrap_or((0.0, 0.0));
+                // The builder above is made with exactly these two field
+                // builders, so both lookups find one.
+                if let Some(f) = b.field_builder::<Float64Builder>(0) {
+                    f.append_value(lat);
+                }
+                if let Some(f) = b.field_builder::<Float64Builder>(1) {
+                    f.append_value(lon);
+                }
+                b.append(point.is_some());
             }
             Arc::new(b.finish())
         }

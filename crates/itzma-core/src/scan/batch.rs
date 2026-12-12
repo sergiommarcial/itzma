@@ -2,6 +2,7 @@
 //! run on the maintenance pool a slice of winners at a time, then the vectors
 //! and sparse vectors of the rows that are kept, fetched per source.
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::try_join_all;
@@ -30,8 +31,16 @@ pub(crate) struct BatchPlan {
     pub(crate) vectors: bool,
     pub(crate) sparse: bool,
     pub(crate) dim: usize,
+    /// Reset the read budget before every slice, as a scan does so a
+    /// selective filter can pass over a namespace bigger than the budget.
+    /// The exhaustive search keeps one budget for the request.
+    pub(crate) renew: bool,
     /// Where the batch's attribute work runs.
     pub(crate) lane: Lane,
+    /// Winners drawn from the merge so far, kept or not: with the rows
+    /// batches returned, what a traced search counts as failing the
+    /// predicate.
+    pub(crate) drawn: AtomicU64,
 }
 
 impl BatchPlan {
@@ -65,7 +74,9 @@ pub(crate) async fn next_batch(
     let mut kept: Vec<Kept> = Vec::new();
     let labels = Arc::new(merge.labels());
     while kept.len() < want {
-        budget.renew();
+        if plan.renew {
+            budget.renew();
+        }
         let slice = (want - kept.len()).min(SLICE);
         let mut candidates = Vec::with_capacity(slice);
         while candidates.len() < slice {
@@ -77,6 +88,8 @@ pub(crate) async fn next_batch(
         if candidates.is_empty() {
             break;
         }
+        plan.drawn
+            .fetch_add(candidates.len() as u64, AtomicOrdering::Relaxed);
         let bytes = candidates.iter().map(|w| raw_len(&w.attrs)).sum();
         let plan = Arc::clone(plan);
         let labels = Arc::clone(&labels);
@@ -328,7 +341,9 @@ mod tests {
             vectors: true,
             sparse: false,
             dim: 2,
+            renew: true,
             lane: Lane::Maintenance,
+            drawn: AtomicU64::new(0),
         });
         let err = next_batch(&mut merge, 8, &plan, &ReadBudget::unlimited())
             .await

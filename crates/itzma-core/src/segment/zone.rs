@@ -41,6 +41,13 @@ pub(crate) fn encode_zone(block: &ColumnBlock, ranges: &[(u32, u32)], out: &mut 
                 entries.extend_from_slice(&empties(ends).to_le_bytes());
                 put_texts(&mut entries, items);
             }
+            // The block's bounding box: latitude min and max, then
+            // longitude. Points on both sides of the antimeridian
+            // make a wide longitude range, conservative and still correct.
+            Values::Geo { lat, lon } => {
+                put_numbers(&mut entries, lat);
+                put_numbers(&mut entries, lon);
+            }
         }
     }
     // A block of at most 256 rows and 256 fields stays far below 4 GiB.
@@ -119,6 +126,7 @@ pub(crate) struct TextZone {
 /// `None` when the column holds no value (no element, for a set).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ZoneStats {
+    Geo,
     /// Rows that are `true`; `false` is the valued rest.
     Bool {
         trues: u16,
@@ -203,6 +211,16 @@ pub(crate) fn decode_zone(
                     return Err(corrupt(path, "a zone counts more trues than valued rows"));
                 }
                 ZoneStats::Bool { trues }
+            }
+            AttrType::GeoPoint => {
+                let lat = read_numbers(&mut r, path, valued > 0)?;
+                let lon = read_numbers(&mut r, path, valued > 0)?;
+                if lat.is_some_and(|(low, high)| low < -90.0 || high > 90.0)
+                    || lon.is_some_and(|(low, high)| low < -180.0 || high > 180.0)
+                {
+                    return Err(corrupt(path, "a geographic zone lies outside the globe"));
+                }
+                ZoneStats::Geo
             }
             AttrType::Number => ZoneStats::Number(read_numbers(&mut r, path, valued > 0)?),
             AttrType::Text => ZoneStats::Text(read_texts(&mut r, path, valued > 0)?),

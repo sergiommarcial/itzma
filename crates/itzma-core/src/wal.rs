@@ -26,6 +26,7 @@ use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::document::WalOp;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::wal_codec::{self, Peek};
 
 /// The newest WAL object format this build reads, and so the highest
@@ -44,7 +45,7 @@ use crate::wal_codec::{self, Peek};
 /// produces version 3, needing a namespace at level [`KEYED_FORMAT_VERSION`];
 /// a batch with any sparse vector produces version 4 (or 5 if also keyed),
 /// needing level [`SPARSE_FORMAT_VERSION`].
-pub const FORMAT_VERSION: u32 = SPARSE_FORMAT_VERSION;
+pub const FORMAT_VERSION: u32 = GEO_FORMAT_VERSION;
 
 /// The WAL format of an object with an idempotency key, and the level a
 /// namespace's `wal_format` must have reached before a keyed write is allowed.
@@ -59,6 +60,24 @@ pub const FENCE_FORMAT_VERSION: u32 = 4;
 /// keyed). A plain batch never needs this level and stays at version 2 (or
 /// 3, keyed) regardless of how high the namespace's level is.
 pub const SPARSE_FORMAT_VERSION: u32 = 5;
+
+/// The manifest gate for namespaces that store geographic points in attributes.
+/// WAL objects keep their existing encoding.
+pub const GEO_FORMAT_VERSION: u32 = 12;
+
+/// Check the namespace's manifest gate before interpreting its schema.
+pub(crate) fn check_level(level: u32) -> Result<()> {
+    if level > FORMAT_VERSION {
+        return Err(ItzmaError::WalFormatTooNew {
+            found: level,
+            supported: FORMAT_VERSION,
+        });
+    }
+    if (SPARSE_FORMAT_VERSION + 1..GEO_FORMAT_VERSION).contains(&level) {
+        return Err(ItzmaError::UnsupportedFormat { version: level });
+    }
+    Ok(())
+}
 
 /// How many sequence numbers [`append`] tries before giving up with
 /// [`ItzmaError::WriteContention`].
@@ -79,7 +98,6 @@ pub const MAX_BODY_BYTES: usize = 64 << 20;
 /// A listing that shows a gap is re-listed this many times before erroring,
 /// because a multi-page listing can race a writer.
 const MAX_LIST_ATTEMPTS: u32 = 3;
-const FETCH_CONCURRENCY: usize = 16;
 
 /// The contents of one WAL object: a batch of ops that was committed together.
 ///
@@ -745,7 +763,8 @@ mod tests {
     fn the_build_reads_fences_and_says_so() {
         assert_eq!(FENCE_FORMAT_VERSION, 4);
         assert_eq!(SPARSE_FORMAT_VERSION, 5);
-        assert_eq!(FORMAT_VERSION, SPARSE_FORMAT_VERSION);
+        assert_eq!(GEO_FORMAT_VERSION, 12);
+        assert_eq!(FORMAT_VERSION, GEO_FORMAT_VERSION);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 
@@ -559,10 +560,6 @@ pub(crate) async fn fetch_with_sparse(
     })
     .await
 }
-
-/// Requests in flight at once when fetching several segments (mirrors
-/// `segment::read_all`'s own constant).
-const FETCH_CONCURRENCY: usize = 16;
 
 /// Fetch and decode the listed segments (each with its sparse sidecar, if it
 /// has one) and overlay them oldest to newest — the sparse-aware sibling of

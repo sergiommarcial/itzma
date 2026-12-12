@@ -183,9 +183,86 @@ pub enum Predicate {
     },
     /// A set field is present and has no elements. A null field is not empty.
     IsEmpty(String),
+    /// Experimental. A `geo_point` field is within `radius_m` metres of `center`, the edge
+    /// included, by [`geo::distance_m`](crate::geo::distance_m). A
+    /// record with no location is never within.
+    GeoRadius {
+        /// The field.
+        field: String,
+        /// The center.
+        center: crate::geo::GeoPoint,
+        /// The radius in metres, from 0 to
+        /// [`MAX_RADIUS_M`](crate::geo::MAX_RADIUS_M).
+        radius_m: f64,
+    },
+    /// A `geo_point` field is inside a latitude and longitude box, every edge
+    /// included. `west > east` crosses the antimeridian; `west`
+    /// -180 and `east` 180 is every longitude. A record with no location is
+    /// never inside.
+    GeoBox {
+        /// The field.
+        field: String,
+        /// The southern edge, at most `north`.
+        south: f64,
+        /// The western edge.
+        west: f64,
+        /// The northern edge.
+        north: f64,
+        /// The eastern edge.
+        east: f64,
+    },
+}
+
+/// Check an optional filter against a namespace's schema: refused on a
+/// free-form namespace, else [`Predicate::check`]. One copy for every query
+/// kind that takes a filter.
+pub(crate) fn check_filter(
+    schema: &crate::document::Schema,
+    filter: &Option<Predicate>,
+) -> Result<()> {
+    filter
+        .as_ref()
+        .map_or(Ok(()), |predicate| check_predicate(schema, predicate))
+}
+
+/// [`check_filter`] for a predicate that is there.
+pub(crate) fn check_predicate(
+    schema: &crate::document::Schema,
+    predicate: &Predicate,
+) -> Result<()> {
+    if schema.attrs.is_free_form() {
+        return Err(ItzmaError::InvalidQuery(
+            "this namespace has no attribute schema, so there is nothing to filter on",
+        ));
+    }
+    predicate.check(&schema.attrs)
 }
 
 impl Predicate {
+    /// Experimental. A `geo_point` field is within `radius_m` metres of `center`.
+    pub fn geo_radius(
+        field: impl Into<String>,
+        center: crate::geo::GeoPoint,
+        radius_m: f64,
+    ) -> Self {
+        Self::GeoRadius {
+            field: field.into(),
+            center,
+            radius_m,
+        }
+    }
+
+    /// Experimental. A `geo_point` field is inside the box (south, west, north, east).
+    pub fn geo_box(field: impl Into<String>, south: f64, west: f64, north: f64, east: f64) -> Self {
+        Self::GeoBox {
+            field: field.into(),
+            south,
+            west,
+            north,
+            east,
+        }
+    }
+
     /// A `bool` field is `true`.
     pub fn is_true(field: impl Into<String>) -> Self {
         Self::IsTrue(field.into())
@@ -281,6 +358,39 @@ impl Predicate {
                 non_empty(values.len())?;
                 elements(schema, field, values)
             }
+            Self::GeoRadius {
+                field,
+                center,
+                radius_m,
+            } => {
+                expect(schema, field, AttrType::GeoPoint)?;
+                crate::geo::GeoPoint::new(center.lat, center.lon).map_err(|_| {
+                    ItzmaError::InvalidQuery("geo radius: the center is not a valid point")
+                })?;
+                if !(0.0..=crate::geo::MAX_RADIUS_M).contains(radius_m) {
+                    return Err(ItzmaError::InvalidQuery(
+                        "geo radius: radius_m must be finite, from 0 to half the circumference",
+                    ));
+                }
+                Ok(())
+            }
+            Self::GeoBox {
+                field,
+                south,
+                west,
+                north,
+                east,
+            } => {
+                expect(schema, field, AttrType::GeoPoint)?;
+                let lat = |x: &f64| (-90.0..=90.0).contains(x);
+                let lon = |x: &f64| (-180.0..=180.0).contains(x);
+                if !(lat(south) && lat(north) && lon(west) && lon(east)) || south > north {
+                    return Err(ItzmaError::InvalidQuery(
+                        "geo box: edges must be in range, with south at most north",
+                    ));
+                }
+                Ok(())
+            }
             Self::IsEmpty(field) => {
                 let ty = declared(schema, field)?;
                 if matches!(ty, AttrType::TextSet | AttrType::NumberSet) {
@@ -335,6 +445,20 @@ impl Predicate {
                 set_of(attrs, field).is_some_and(|items| values.iter().all(|v| holds(items, v)))
             }
             Self::IsEmpty(field) => set_of(attrs, field).is_some_and(<[Value]>::is_empty),
+            Self::GeoRadius {
+                field,
+                center,
+                radius_m,
+            } => crate::geo::point_in(attrs, field)
+                .is_some_and(|p| crate::geo::distance_m(*center, p) <= *radius_m),
+            Self::GeoBox {
+                field,
+                south,
+                west,
+                north,
+                east,
+            } => crate::geo::point_in(attrs, field)
+                .is_some_and(|p| crate::geo::in_box(p, *south, *west, *north, *east)),
         }
     }
 }
@@ -432,6 +556,94 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn geo_schema() -> AttrSchema {
+        AttrSchema::new()
+            .field("loc", AttrType::GeoPoint)
+            .field("n", AttrType::Number)
+    }
+
+    fn located(lat: f64, lon: f64) -> Value {
+        serde_json::json!({ "loc": { "lat": lat, "lon": lon } })
+    }
+
+    #[test]
+    fn geo_predicates_truth_table() {
+        let madrid = crate::geo::GeoPoint::new(40.4168, -3.7038).unwrap();
+        let toledo = located(39.8628, -4.0273);
+        let edge =
+            crate::geo::distance_m(madrid, crate::geo::GeoPoint::new(39.8628, -4.0273).unwrap());
+        let within = |r: f64| Predicate::geo_radius("loc", madrid, r);
+        assert!(within(100_000.0).matches(Some(&toledo)));
+        assert!(!within(10_000.0).matches(Some(&toledo)));
+        assert!(within(edge).matches(Some(&toledo)), "the edge is inside");
+        assert!(!within(edge.next_down()).matches(Some(&toledo)));
+        for unlocated in [
+            serde_json::json!({}),
+            serde_json::json!({ "loc": null }),
+            serde_json::json!({ "loc": 5 }),
+        ] {
+            assert!(!within(1e7).matches(Some(&unlocated)), "{unlocated}");
+            assert!(Predicate::Not(Box::new(within(1e7))).matches(Some(&unlocated)));
+        }
+        assert!(!within(1e7).matches(None));
+
+        let spain = Predicate::geo_box("loc", 36.0, -9.5, 43.8, 3.3);
+        assert!(spain.matches(Some(&toledo)));
+        assert!(!spain.matches(Some(&located(48.85, 2.35))));
+        let pacific = Predicate::geo_box("loc", -10.0, 170.0, 10.0, -170.0);
+        assert!(pacific.matches(Some(&located(0.0, 175.0))));
+        assert!(pacific.matches(Some(&located(0.0, -180.0))));
+        assert!(!pacific.matches(Some(&located(0.0, 0.0))));
+        assert!(!pacific.matches(Some(&serde_json::json!({ "loc": null }))));
+    }
+
+    #[test]
+    fn geo_predicates_are_checked() {
+        let schema = geo_schema();
+        let here = crate::geo::GeoPoint::new(0.0, 0.0).unwrap();
+        assert!(
+            Predicate::geo_radius("loc", here, 0.0)
+                .check(&schema)
+                .is_ok()
+        );
+        for radius in [-1.0, f64::NAN, crate::geo::MAX_RADIUS_M * 2.0] {
+            assert!(
+                matches!(
+                    Predicate::geo_radius("loc", here, radius).check(&schema),
+                    Err(ItzmaError::InvalidQuery(_))
+                ),
+                "{radius}"
+            );
+        }
+        assert!(matches!(
+            Predicate::geo_radius("n", here, 1.0).check(&schema),
+            Err(ItzmaError::AttrTypeMismatch { .. })
+        ));
+        assert!(matches!(
+            Predicate::geo_radius("nope", here, 1.0).check(&schema),
+            Err(ItzmaError::UnknownAttr { .. })
+        ));
+        for (s, w, n, e) in [
+            (10.0, 0.0, 5.0, 1.0),
+            (-91.0, 0.0, 0.0, 1.0),
+            (0.0, -181.0, 1.0, 0.0),
+            (f64::NAN, 0.0, 1.0, 1.0),
+        ] {
+            assert!(
+                matches!(
+                    Predicate::geo_box("loc", s, w, n, e).check(&schema),
+                    Err(ItzmaError::InvalidQuery(_))
+                ),
+                "{s} {w} {n} {e}"
+            );
+        }
+        assert!(
+            Predicate::geo_box("loc", -90.0, -180.0, 90.0, 180.0)
+                .check(&schema)
+                .is_ok()
+        );
+    }
     use Compare::*;
 
     fn schema() -> AttrSchema {

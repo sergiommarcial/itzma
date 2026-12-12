@@ -57,6 +57,10 @@ pub(crate) fn to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.hasattr("dtype")? && obj.hasattr("tolist")? {
         return to_json(&obj.call_method0("tolist")?);
     }
+    // Value types of this package (`itzma.GeoPoint`) say what they store.
+    if obj.hasattr("__itzma_attr__")? {
+        return to_json(&obj.call_method0("__itzma_attr__")?);
+    }
     Err(error::input(format!(
         "cannot store a {} as an attribute value",
         obj.get_type().name()?

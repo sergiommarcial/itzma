@@ -1,0 +1,1261 @@
+//! The request `Namespace::search` takes and the response it gives.
+
+use serde::{Deserialize, Serialize};
+
+use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
+use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
+use crate::document::{Schema, SparseVector};
+use crate::error::{ItzmaError, Result};
+use crate::predicate::{self, Predicate};
+use crate::query::DEFAULT_RERANK;
+use crate::sparse_query;
+
+/// How many ids [`TraceLevel::ids`] keeps per stage.
+pub const DEFAULT_TRACE_IDS: usize = 1_000;
+
+/// The `k` of reciprocal rank fusion when a request does not choose one
+/// (Cormack, Clarke and Buettcher, 2009).
+pub const DEFAULT_RRF_K: u32 = 60;
+
+/// The most sources one search takes. Each source is a query's worth of
+/// reads at its depth, so more than this is a mistake.
+pub const MAX_SOURCES: usize = 8;
+
+/// The fewest records a source returns for fusion when a request gives no
+/// depth: the default [`DepthPolicy`]'s `min`.
+pub const DEFAULT_SOURCE_DEPTH_MIN: usize = 20;
+
+/// The default [`DepthPolicy`]'s `factor`: a source returns this many times
+/// `top_k` records.
+pub const DEFAULT_SOURCE_DEPTH_FACTOR: usize = 2;
+
+/// How many records a source returns for fusion or ranking when it names no
+/// `depth` of its own: `max(factor * top_k, min)`.
+///
+/// The default is `max(2 * top_k, 20)`. On BEIR scifact (5,183 documents,
+/// MiniLM embeddings and BM25, top 10) the nDCG@10 of the fused answer was
+/// best at depth 10 and 20 and no better deeper, while the cost grew; the
+/// factor keeps room for boosts and pins on larger pages (a boost can only
+/// promote what a source returned). One dataset says little about another:
+/// measure with `examples/hybrid_recall.rs` and set the policy, or a
+/// source's own `depth`, to match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DepthPolicy {
+    /// Records per hit asked for. At least 1.
+    pub factor: usize,
+    /// The fewest records a source returns. At least 1.
+    pub min: usize,
+}
+
+impl Default for DepthPolicy {
+    fn default() -> Self {
+        Self::new(DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN)
+    }
+}
+
+impl DepthPolicy {
+    /// A policy of `max(factor * top_k, min)`.
+    #[must_use]
+    pub const fn new(factor: usize, min: usize) -> Self {
+        Self { factor, min }
+    }
+
+    /// The depth for a page of `top_k` hits.
+    #[must_use]
+    pub fn depth(&self, top_k: usize) -> usize {
+        top_k.saturating_mul(self.factor).max(self.min)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.factor == 0 || self.min == 0 {
+            return Err(ItzmaError::InvalidQuery(
+                "a depth policy's factor and min must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How many of its best eligible records a source returns for fusion:
+/// `depth`, or the default [`DepthPolicy`]'s `max(2 * top_k, 20)` when a
+/// request gives none.
+#[must_use]
+pub fn source_depth(top_k: usize, depth: Option<usize>) -> usize {
+    depth.unwrap_or_else(|| DepthPolicy::default().depth(top_k))
+}
+
+/// One search: a candidate source, the predicate every candidate must pass,
+/// the state to read, and what to report about how the answer was found.
+///
+/// Build one with [`SearchRequest::dense`], [`SearchRequest::sparse`] or
+/// [`SearchRequest::lookup`], add sources with [`SearchRequest::source`] and
+/// choose how their lists combine with [`SearchRequest::fusion`].
+///
+/// # Examples
+///
+/// ```
+/// use itzma_core::{SearchRequest, TraceLevel};
+///
+/// let request = SearchRequest::dense(vec![0.1, 0.2], 10).trace(TraceLevel::Counts);
+/// assert_eq!(request.top_k, 10);
+/// assert!(!request.exhaustive);
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SearchRequest {
+    /// How many hits to return at most.
+    pub top_k: usize,
+    /// Where candidates come from: one to [`MAX_SOURCES`].
+    pub sources: Vec<SourceSpec>,
+    /// How several sources' lists become one. `None` is [`Fusion::Single`]
+    /// for one source and reciprocal rank fusion for several.
+    #[serde(default)]
+    pub fusion: Option<Fusion>,
+    /// Keep only records whose attributes match. Checked against
+    /// the attribute schema before any read; no record that fails it is ever
+    /// returned.
+    #[serde(default)]
+    pub filter: Option<Predicate>,
+    /// Answer through every live record of the snapshot, reading no index,
+    /// instead of through the query engine: the reference other paths are
+    /// measured against. Slow by design, bounded by the read budget. Ignores
+    /// the source's `rerank`, `nprobe` and `exact`.
+    #[serde(default)]
+    pub exhaustive: bool,
+    /// What to report about candidates. [`TraceLevel::Off`] by default.
+    #[serde(default)]
+    pub trace: TraceLevel,
+    /// Experimental. Give every hit its distance in metres from a point, as
+    /// [`SearchHit::geo_distance_m`]. Independent of any geo filter: a
+    /// request can filter one area and measure from another point.
+    #[serde(default)]
+    pub geo_distance: Option<GeoDistance>,
+    /// Terms added to each candidate's base relevance, in this order
+    ///. Boosts reach only the records the sources returned; a
+    /// record outside every source's depth cannot be promoted, however close
+    /// or fresh. At most [`MAX_BOOSTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boosts: Vec<Boost>,
+    /// Records to put first when they are eligible, in this order, counted
+    /// in `top_k` and exempt from every threshold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<Pin>,
+    /// The scale boosts are added to. `None` picks one by the sources:
+    /// [`BaseScore::Similarity`] for one cosine source, [`BaseScore::MinMax`]
+    /// for one L2, dot or sparse source, [`BaseScore::Rrf`] when fused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<BaseScore>,
+    /// Drop a candidate whose base relevance (0 to 1) is below this, before
+    /// boosts, so a boost cannot rescue it. Pins are exempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_base: Option<f32>,
+    /// Drop a candidate whose final score is below this. Pins are exempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_final: Option<f32>,
+    /// Give every hit an [`Explanation`] of its score.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explain: bool,
+    /// Epoch seconds a [`Boost::Freshness`] with no origin measures from.
+    /// `None` is the wall clock when the search starts, and the response
+    /// says what it was in [`SearchResponse::now`]; pass that back to
+    /// repeat the ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<i64>,
+    /// How deep a source goes when it names no `depth` of its own, for a
+    /// fused or scored request (otherwise a source returns `top_k`). `None`
+    /// is [`DepthPolicy::default`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_policy: Option<DepthPolicy>,
+    /// Cap hits per group, drop duplicate content, order by MMR and extend
+    /// the sources when that leaves the page short. Applied after
+    /// pins; a pinned record is never dropped by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diversity: Option<Diversity>,
+}
+
+/// Which `geo_point` field to measure each hit's distance on, and from where.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GeoDistance {
+    /// The field, a declared `geo_point`.
+    pub field: String,
+    /// The point to measure from.
+    pub origin: crate::geo::GeoPoint,
+}
+
+impl GeoDistance {
+    /// Measure on `field` from `origin`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+        Self {
+            field: field.into(),
+            origin,
+        }
+    }
+}
+
+impl SearchRequest {
+    /// A search for the `top_k` records nearest `vector`.
+    #[must_use]
+    pub fn dense(vector: Vec<f32>, top_k: usize) -> Self {
+        Self::with_source(SourceSpec::Dense(DenseSource::new(vector)), top_k)
+    }
+
+    /// A search for the `top_k` best sparse matches of `vector`.
+    #[must_use]
+    pub fn sparse(vector: SparseVector, top_k: usize) -> Self {
+        Self::with_source(SourceSpec::Sparse(SparseSource::new(vector)), top_k)
+    }
+
+    /// A search for the first `top_k` records holding one of `values` in the
+    /// indexed key `field`, in lookup order.
+    #[must_use]
+    pub fn lookup(field: impl Into<String>, values: &[&str], top_k: usize) -> Self {
+        Self::with_source(SourceSpec::Lookup(LookupSource::new(field, values)), top_k)
+    }
+
+    fn with_source(source: SourceSpec, top_k: usize) -> Self {
+        Self {
+            top_k,
+            sources: vec![source],
+            fusion: None,
+            filter: None,
+            exhaustive: false,
+            trace: TraceLevel::Off,
+            geo_distance: None,
+            boosts: Vec::new(),
+            pins: Vec::new(),
+            base: None,
+            min_base: None,
+            min_final: None,
+            explain: false,
+            now: None,
+            depth_policy: None,
+            diversity: None,
+        }
+    }
+
+    /// Add a candidate source.
+    #[must_use]
+    pub fn source(mut self, source: SourceSpec) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Set [`fusion`](Self::fusion).
+    #[must_use]
+    pub fn fusion(mut self, fusion: Option<Fusion>) -> Self {
+        self.fusion = fusion;
+        self
+    }
+
+    /// Whether the answer is fused: several sources, or reciprocal rank
+    /// fusion asked for by name.
+    pub(crate) fn fused(&self) -> bool {
+        self.sources.len() > 1 || matches!(self.fusion, Some(Fusion::Rrf { .. }))
+    }
+
+    /// How many records source `at` returns: its own `depth`, or the default
+    /// depth, when the answer is fused or scored and so needs candidates
+    /// beyond the page; otherwise `top_k`.
+    pub(crate) fn depth_of(&self, at: usize) -> usize {
+        if self.fused() || self.scored() || self.is_diverse() {
+            self.sources[at]
+                .depth()
+                .unwrap_or_else(|| self.depth_policy.unwrap_or_default().depth(self.top_k))
+        } else {
+            self.top_k
+        }
+    }
+
+    /// How many records source `at` returns in expansion round `round`
+    ///: its depth doubled each round, never past
+    /// `Expansion::max_candidates` and never below the depth it started at.
+    pub(crate) fn depth_in_round(&self, at: usize, round: u32) -> usize {
+        let mut depth = self.depth_of(at);
+        let cap = self
+            .diversity
+            .as_ref()
+            .map_or(depth, |d| d.expansion.max_candidates.max(depth));
+        for _ in 0..round {
+            depth = depth.saturating_mul(2).min(cap);
+        }
+        depth
+    }
+
+    /// This request with every source asking for its depth in `round`; the
+    /// request itself in round 0.
+    pub(crate) fn at_round(&self, round: u32) -> std::borrow::Cow<'_, Self> {
+        if round == 0 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut deeper = self.clone();
+        for at in 0..deeper.sources.len() {
+            let depth = Some(self.depth_in_round(at, round));
+            match &mut deeper.sources[at] {
+                SourceSpec::Dense(source) => source.depth = depth,
+                SourceSpec::Sparse(source) => source.depth = depth,
+                SourceSpec::Lookup(source) => source.depth = depth,
+            }
+        }
+        std::borrow::Cow::Owned(deeper)
+    }
+
+    /// Set [`filter`](Self::filter).
+    #[must_use]
+    pub fn filter(mut self, filter: Option<Predicate>) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Set [`exhaustive`](Self::exhaustive).
+    #[must_use]
+    pub fn exhaustive(mut self, exhaustive: bool) -> Self {
+        self.exhaustive = exhaustive;
+        self
+    }
+
+    /// Set [`trace`](Self::trace).
+    #[must_use]
+    pub fn trace(mut self, trace: TraceLevel) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    /// Set [`geo_distance`](Self::geo_distance).
+    #[must_use]
+    pub fn geo_distance(mut self, geo_distance: Option<GeoDistance>) -> Self {
+        self.geo_distance = geo_distance;
+        self
+    }
+
+    /// Add a boost to [`boosts`](Self::boosts).
+    #[must_use]
+    pub fn boost(mut self, boost: Boost) -> Self {
+        self.boosts.push(boost);
+        self
+    }
+
+    /// Add a pin to [`pins`](Self::pins).
+    #[must_use]
+    pub fn pin(mut self, pin: Pin) -> Self {
+        self.pins.push(pin);
+        self
+    }
+
+    /// Set [`base`](Self::base).
+    #[must_use]
+    pub fn base(mut self, base: Option<BaseScore>) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// Set [`min_base`](Self::min_base).
+    #[must_use]
+    pub fn min_base(mut self, min_base: Option<f32>) -> Self {
+        self.min_base = min_base;
+        self
+    }
+
+    /// Set [`min_final`](Self::min_final).
+    #[must_use]
+    pub fn min_final(mut self, min_final: Option<f32>) -> Self {
+        self.min_final = min_final;
+        self
+    }
+
+    /// Set [`explain`](Self::explain).
+    #[must_use]
+    pub fn explain(mut self, explain: bool) -> Self {
+        self.explain = explain;
+        self
+    }
+
+    /// Set [`depth_policy`](Self::depth_policy).
+    #[must_use]
+    pub fn depth_policy(mut self, depth_policy: Option<DepthPolicy>) -> Self {
+        self.depth_policy = depth_policy;
+        self
+    }
+
+    /// Set [`diversity`](Self::diversity).
+    #[must_use]
+    pub fn diversity(mut self, diversity: Option<Diversity>) -> Self {
+        self.diversity = diversity;
+        self
+    }
+
+    /// Set [`now`](Self::now).
+    #[must_use]
+    pub fn now(mut self, now: Option<i64>) -> Self {
+        self.now = now;
+        self
+    }
+
+    /// Whether scores are put on a base scale and boosted: any boost, a
+    /// named `base`, `min_base` or `min_final`. Then `score` is the final
+    /// score; otherwise it keeps the plain meaning.
+    pub(crate) fn scored(&self) -> bool {
+        !self.boosts.is_empty()
+            || self.base.is_some()
+            || self.min_base.is_some()
+            || self.min_final.is_some()
+    }
+
+    /// Whether the page is kept diverse, and so needs candidates
+    /// past the page.
+    pub(crate) fn is_diverse(&self) -> bool {
+        self.diversity.is_some()
+    }
+
+    /// Whether the answer goes through the ranking stages: scored, or any
+    /// pin, explanation or source threshold.
+    pub(crate) fn ranked(&self) -> bool {
+        self.scored()
+            || self.is_diverse()
+            || !self.pins.is_empty()
+            || self.explain
+            || self.sources.iter().any(|source| match source {
+                SourceSpec::Dense(dense) => dense.max_distance.is_some(),
+                SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
+                SourceSpec::Lookup(_) => false,
+            })
+    }
+
+    /// Check everything that can be checked without a read, in the order
+    /// `query_with` and `query_sparse` check it.
+    pub(crate) fn check(&self, schema: &Schema) -> Result<()> {
+        if self.sources.is_empty() {
+            return Err(ItzmaError::InvalidQuery("search needs a source"));
+        }
+        if self.sources.len() > MAX_SOURCES {
+            return Err(ItzmaError::InvalidQuery("search takes at most 8 sources"));
+        }
+        for source in &self.sources {
+            match source {
+                SourceSpec::Dense(dense) => {
+                    schema.validate(&dense.vector)?;
+                    dense.validate()?;
+                    check_depth(dense.depth)?;
+                    check_threshold(dense.max_distance)?;
+                }
+                SourceSpec::Sparse(sparse) => {
+                    sparse_query::validate(&sparse.vector, self.top_k)?;
+                    check_depth(sparse.depth)?;
+                    check_threshold(sparse.min_score)?;
+                }
+                SourceSpec::Lookup(lookup) => {
+                    let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+                    super::get::check_lookup(&schema.attrs, &lookup.field, &values)?;
+                    check_depth(lookup.depth)?;
+                }
+            }
+        }
+        if let Some(fusion) = &self.fusion {
+            fusion.check(self.sources.len())?;
+        }
+        if let Some(geo) = &self.geo_distance {
+            expect_geo(schema, &geo.field)?;
+            valid_point(geo.origin, "geo distance: the origin is not a valid point")?;
+        }
+        if let Some(policy) = &self.depth_policy {
+            policy.check()?;
+        }
+        self.check_ranking(schema)?;
+        self.check_diversity(schema)?;
+        if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
+            return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
+        }
+        predicate::check_filter(schema, &self.filter)
+    }
+}
+
+impl SearchRequest {
+    /// Boosts, pins, the base and the floors, before any read.
+    fn check_ranking(&self, schema: &Schema) -> Result<()> {
+        if self.boosts.len() > MAX_BOOSTS {
+            return Err(ItzmaError::InvalidQuery("search takes at most 16 boosts"));
+        }
+        for boost in &self.boosts {
+            check_boost(boost, schema)?;
+        }
+        match self.base {
+            Some(BaseScore::Similarity)
+                if self.fused()
+                    || !matches!(self.sources.as_slice(), [SourceSpec::Dense(_)])
+                    || schema.metric != crate::Metric::Cosine =>
+            {
+                return Err(ItzmaError::InvalidQuery(
+                    "similarity needs one dense source on a cosine namespace, not fused",
+                ));
+            }
+            Some(BaseScore::Rrf)
+                if !self.fused() && !matches!(self.sources.as_slice(), [SourceSpec::Lookup(_)]) =>
+            {
+                return Err(ItzmaError::InvalidQuery(
+                    "an rrf base needs several sources or reciprocal rank fusion",
+                ));
+            }
+            _ => {}
+        }
+        if [self.min_base, self.min_final]
+            .into_iter()
+            .flatten()
+            .any(|floor| !floor.is_finite())
+        {
+            return Err(ItzmaError::InvalidQuery(
+                "min_base and min_final must be finite",
+            ));
+        }
+        let mut pinned = 0usize;
+        for pin in &self.pins {
+            match pin {
+                Pin::Ids(ids) => {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    super::get::check_ids(&ids)?;
+                    pinned += ids.len();
+                }
+                Pin::Lookup { field, values } => {
+                    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+                    super::get::check_lookup(&schema.attrs, field, &values)?;
+                    pinned += values.len();
+                }
+            }
+        }
+        if pinned > super::get::MAX_GET_IDS {
+            return Err(ItzmaError::InvalidQuery(
+                "pins name at most 1,000 ids and values in all",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SearchRequest {
+    /// The diversity stage's fields, before any read.
+    fn check_diversity(&self, schema: &Schema) -> Result<()> {
+        let Some(diversity) = &self.diversity else {
+            return Ok(());
+        };
+        if let Some(group) = &diversity.group_by {
+            if group.cap == 0 {
+                return Err(ItzmaError::InvalidQuery("a group cap must be at least 1"));
+            }
+            let ty = schema
+                .attrs
+                .get(&group.field)
+                .ok_or_else(|| ItzmaError::UnknownAttr {
+                    field: group.field.clone(),
+                })?;
+            if !matches!(
+                ty,
+                crate::attrs::AttrType::Text
+                    | crate::attrs::AttrType::Number
+                    | crate::attrs::AttrType::Bool
+            ) {
+                return Err(ItzmaError::InvalidQuery(
+                    "a group field must be a string, number or bool attribute",
+                ));
+            }
+        }
+        match &diversity.fingerprint {
+            Some(Fingerprint::Field(field)) => {
+                expect_type(schema, field, crate::attrs::AttrType::Text)?;
+            }
+            Some(Fingerprint::NearDuplicate { .. }) if schema.metric == crate::Metric::Dot => {
+                return Err(ItzmaError::InvalidQuery(
+                    "near-duplicate vectors are not defined on a dot-product namespace",
+                ));
+            }
+            Some(Fingerprint::NearDuplicate { max_distance })
+                if !max_distance.is_finite() || *max_distance < 0.0 =>
+            {
+                return Err(ItzmaError::InvalidQuery(
+                    "a near-duplicate distance must be finite and not negative",
+                ));
+            }
+            _ => {}
+        }
+        if diversity
+            .mmr
+            .and_then(|mmr| mmr.lambda)
+            .is_some_and(|lambda| !(0.0..=1.0).contains(&lambda))
+        {
+            return Err(ItzmaError::InvalidQuery("lambda must be in 0 to 1"));
+        }
+        if diversity.expansion.max_candidates < self.top_k {
+            return Err(ItzmaError::InvalidQuery(
+                "max_candidates must be at least top_k",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_boost(boost: &Boost, schema: &Schema) -> Result<()> {
+    let finite = |weight: f32| {
+        weight
+            .is_finite()
+            .then_some(())
+            .ok_or(ItzmaError::InvalidQuery("a boost's weight must be finite"))
+    };
+    let positive = |value: f64, what: &'static str| {
+        (value.is_finite() && value > 0.0)
+            .then_some(())
+            .ok_or(ItzmaError::InvalidQuery(what))
+    };
+    match boost {
+        Boost::Match {
+            predicate, weight, ..
+        } => {
+            finite(*weight)?;
+            predicate::check_predicate(schema, predicate)
+        }
+        Boost::Freshness {
+            field,
+            half_life_secs,
+            weight,
+            ..
+        } => {
+            finite(*weight)?;
+            positive(
+                *half_life_secs,
+                "a freshness half life must be finite and above 0",
+            )?;
+            expect_type(schema, field, crate::attrs::AttrType::Number)
+        }
+        Boost::Proximity {
+            field,
+            origin,
+            scale_m,
+            weight,
+            ..
+        } => {
+            finite(*weight)?;
+            positive(*scale_m, "a proximity scale must be finite and above 0")?;
+            expect_geo(schema, field)?;
+            valid_point(*origin, "proximity: the origin is not a valid point")
+        }
+    }
+}
+
+fn expect_geo(schema: &Schema, field: &str) -> Result<()> {
+    expect_type(schema, field, crate::attrs::AttrType::GeoPoint)
+}
+
+fn expect_type(schema: &Schema, field: &str, want: crate::attrs::AttrType) -> Result<()> {
+    let ty = schema
+        .attrs
+        .get(field)
+        .ok_or_else(|| ItzmaError::UnknownAttr {
+            field: field.to_owned(),
+        })?;
+    if ty != want {
+        return Err(ItzmaError::AttrTypeMismatch {
+            field: field.to_owned(),
+            expected: want.name(),
+            found: ty.name(),
+        });
+    }
+    Ok(())
+}
+
+fn valid_point(point: crate::geo::GeoPoint, what: &'static str) -> Result<()> {
+    crate::geo::GeoPoint::new(point.lat, point.lon)
+        .map(|_| ())
+        .map_err(|_| ItzmaError::InvalidQuery(what))
+}
+
+/// Where a search's candidates come from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SourceSpec {
+    /// Nearest dense vectors, through each segment's index where it has one.
+    Dense(DenseSource),
+    /// Best sparse matches by dot product.
+    Sparse(SparseSource),
+    /// Records holding one of these values in an indexed key field, in
+    /// lookup order; their hits carry no distance.
+    Lookup(LookupSource),
+}
+
+impl SourceSpec {
+    /// Whether the last record of `list` is already beyond this source's own
+    /// threshold, so no record deeper down can pass it: a dense list runs
+    /// from near to far, a sparse one from high to low.
+    pub(crate) fn past_threshold(&self, list: &super::fuse::SourceList) -> bool {
+        let last = list.hits.last().and_then(|hit| hit.raw);
+        match (self, last) {
+            (Self::Dense(dense), Some(raw)) => dense.max_distance.is_some_and(|max| raw > max),
+            (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
+            _ => false,
+        }
+    }
+
+    /// The source's own `depth`, if it has one.
+    pub(crate) fn depth(&self) -> Option<usize> {
+        match self {
+            Self::Dense(dense) => dense.depth,
+            Self::Sparse(sparse) => sparse.depth,
+            Self::Lookup(lookup) => lookup.depth,
+        }
+    }
+}
+
+/// A lookup candidate source: an indexed `string` or `set<string>` field and
+/// the values to find, compared byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LookupSource {
+    /// The field.
+    pub field: String,
+    /// The values, in the order their records come back.
+    pub values: Vec<String>,
+    /// How many of its first records the source returns for fusion; see
+    /// [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+}
+
+impl LookupSource {
+    /// A source for `values` of `field`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, values: &[&str]) -> Self {
+        Self {
+            field: field.into(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+            depth: None,
+        }
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+/// A dense candidate source: the query vector and how hard the indexes work,
+/// with [`QueryOptions`](crate::QueryOptions)'s meanings and defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DenseSource {
+    /// The query vector, of the namespace's dimension.
+    pub vector: Vec<f32>,
+    /// Candidates an index proposes per hit wanted. `None` proposes every
+    /// row. At least 1.
+    #[serde(default = "default_rerank")]
+    pub rerank: Option<usize>,
+    /// Partitions to probe (SQ8) or the `ef_search` multiplier (HNSW).
+    /// `None` lets the kind choose. At least 1.
+    #[serde(default)]
+    pub nprobe: Option<usize>,
+    /// Ignore every index and scan flat.
+    #[serde(default)]
+    pub exact: bool,
+    /// How many of its best eligible records the source returns for fusion.
+    /// `None` is the request's [`DepthPolicy`]. Used only under
+    /// [`Fusion::Rrf`]; at least 1.
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// Drop a match whose distance is above this, before fusion.
+    /// In the metric's own units; equal passes. Finite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f32>,
+}
+
+// Serde's `default = "..."` needs a function.
+#[allow(clippy::unnecessary_wraps)]
+fn default_rerank() -> Option<usize> {
+    Some(DEFAULT_RERANK)
+}
+
+impl DenseSource {
+    /// A source for `vector` with the default options.
+    #[must_use]
+    pub fn new(vector: Vec<f32>) -> Self {
+        Self {
+            vector,
+            rerank: default_rerank(),
+            nprobe: None,
+            exact: false,
+            depth: None,
+            max_distance: None,
+        }
+    }
+
+    /// Set [`max_distance`](Self::max_distance).
+    #[must_use]
+    pub fn max_distance(mut self, max_distance: Option<f32>) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Set [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn rerank(mut self, rerank: Option<usize>) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Set [`nprobe`](Self::nprobe).
+    #[must_use]
+    pub fn nprobe(mut self, nprobe: Option<usize>) -> Self {
+        self.nprobe = nprobe;
+        self
+    }
+
+    /// Set [`exact`](Self::exact).
+    #[must_use]
+    pub fn exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.rerank == Some(0) {
+            return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
+        }
+        if self.nprobe == Some(0) {
+            return Err(ItzmaError::InvalidQuery("nprobe must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
+/// A sparse candidate source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SparseSource {
+    /// The query's (term id, weight) pairs; a repeated term sums.
+    pub vector: SparseVector,
+    /// How many of its best eligible records the source returns for fusion;
+    /// see [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// Drop a match whose dot product is below this, before fusion
+    ///. Equal passes. Finite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+}
+
+impl SparseSource {
+    /// A source for `vector`.
+    #[must_use]
+    pub fn new(vector: SparseVector) -> Self {
+        Self {
+            vector,
+            depth: None,
+            min_score: None,
+        }
+    }
+
+    /// Set [`min_score`](Self::min_score).
+    #[must_use]
+    pub fn min_score(mut self, min_score: Option<f32>) -> Self {
+        self.min_score = min_score;
+        self
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+fn check_threshold(threshold: Option<f32>) -> Result<()> {
+    if threshold.is_some_and(|t| !t.is_finite()) {
+        return Err(ItzmaError::InvalidQuery("a threshold must be finite"));
+    }
+    Ok(())
+}
+
+fn check_depth(depth: Option<usize>) -> Result<()> {
+    if depth == Some(0) {
+        return Err(ItzmaError::InvalidQuery(
+            "a source's depth must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+/// How several sources' lists become one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Fusion {
+    /// One source's own order and score. The default for one source;
+    /// refused for several.
+    Single,
+    /// Reciprocal rank fusion: a record's score is the sum over the sources
+    /// that returned it of `weight / (k + rank)`, rank counted from 1.
+    Rrf {
+        /// The constant `k`, at least 1. [`DEFAULT_RRF_K`] by default.
+        #[serde(default = "default_k")]
+        k: u32,
+        /// One weight per source, each finite and above 0. `None` weighs
+        /// every source 1.0.
+        #[serde(default)]
+        weights: Option<Vec<f64>>,
+    },
+}
+
+fn default_k() -> u32 {
+    DEFAULT_RRF_K
+}
+
+impl Fusion {
+    /// Reciprocal rank fusion with [`DEFAULT_RRF_K`] and equal weights.
+    #[must_use]
+    pub fn rrf() -> Self {
+        Self::Rrf {
+            k: DEFAULT_RRF_K,
+            weights: None,
+        }
+    }
+
+    pub(crate) fn check(&self, sources: usize) -> Result<()> {
+        match self {
+            Self::Single if sources > 1 => Err(ItzmaError::InvalidQuery(
+                "single fusion takes one source; use Fusion::Rrf for several",
+            )),
+            Self::Single => Ok(()),
+            Self::Rrf { k, weights } => {
+                if *k == 0 {
+                    return Err(ItzmaError::InvalidQuery("rrf k must be at least 1"));
+                }
+                if let Some(weights) = weights {
+                    if weights.len() != sources {
+                        return Err(ItzmaError::InvalidQuery("rrf takes one weight per source"));
+                    }
+                    if weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+                        return Err(ItzmaError::InvalidQuery(
+                            "rrf weights must be finite and above 0",
+                        ));
+                    }
+                    if !weights.iter().sum::<f64>().is_finite() {
+                        return Err(ItzmaError::InvalidQuery(
+                            "rrf weights must not sum past the largest number",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What a search found, and the state it read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SearchResponse {
+    /// Closest first; equal distances in id order.
+    pub hits: Vec<SearchHit>,
+    /// The manifest generation and WAL seq every returned byte came from.
+    pub snapshot: Snapshot,
+    /// How the answer was found, when [`SearchRequest::trace`] asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<super::trace::Trace>,
+    /// The epoch seconds a freshness boost with no origin measured from,
+    /// when the request had one; pass it as [`SearchRequest::now`] to
+    /// repeat the ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<i64>,
+    /// With [`SearchRequest::diversity`] capping a group, how many candidates
+    /// each returned group had in the window the sources gave. A window
+    /// count, not a count over the collection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_counts: Vec<GroupCount>,
+    /// Set when expansion stopped on a bound with the page still short, so a
+    /// short page is not mistaken for "no more eligible records".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<Bound>,
+    /// How many rounds of expansion ran. Each doubled every source's depth,
+    /// never past `Expansion::max_candidates`, so a source's final depth is
+    /// its first depth doubled this many times, capped there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
+}
+
+fn is_zero(rounds: &u32) -> bool {
+    *rounds == 0
+}
+
+/// One record a search returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SearchHit {
+    /// The record's id.
+    pub id: String,
+    /// How well it matched, higher is better: `-distance` for one dense
+    /// source, the dot product for one sparse source, the fused score when
+    /// the request fused its sources. `None` for the hit of a single lookup
+    /// source, whose order is the lookup's.
+    pub score: Option<f32>,
+    /// One per source that returned the record, in source order.
+    pub sources: Vec<SourceMatch>,
+    /// The record's attributes, as stored at the snapshot.
+    pub attrs: Option<serde_json::Value>,
+    /// With [`SearchRequest::geo_distance`], the hit's distance in metres
+    /// from its origin; `None` for a hit with no location, never 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_distance_m: Option<f64>,
+    /// With [`SearchRequest::explain`], where the score came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Explanation>,
+    /// With a capped group in [`SearchRequest::diversity`], the value of the
+    /// group field the hit was counted under; `None` for a hit with no
+    /// value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<serde_json::Value>,
+}
+
+/// What one source said of one record.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SourceMatch {
+    /// Which source, by position in [`SearchRequest::sources`].
+    pub source: usize,
+    /// The source's own value: a distance for a dense source (lower is
+    /// closer), a dot product for a sparse one (higher is better), `None` for
+    /// a lookup, which has none.
+    pub raw: Option<f32>,
+    /// The record's place in the source's list, counted from 1.
+    pub rank: u32,
+}
+
+impl SearchHit {
+    /// The hit of one dense (`sparse` false) or sparse source's `hit`, at
+    /// `rank`: both engines return the distance, which is the negated score.
+    pub(crate) fn of_engine_hit(hit: crate::search::Hit, rank: u32, sparse: bool) -> Self {
+        Self {
+            id: hit.id,
+            score: Some(-hit.distance),
+            sources: vec![SourceMatch {
+                source: 0,
+                raw: Some(if sparse { -hit.distance } else { hit.distance }),
+                rank,
+            }],
+            attrs: hit.attrs,
+            geo_distance_m: None,
+            explanation: None,
+            group: None,
+        }
+    }
+
+    /// Fill in [`geo_distance_m`](Self::geo_distance_m) from `geo`.
+    pub(crate) fn measure(&mut self, geo: &GeoDistance) {
+        self.geo_distance_m = crate::geo::point_in(self.attrs.as_ref(), &geo.field)
+            .map(|point| crate::geo::distance_m(geo.origin, point));
+    }
+}
+
+/// The state a search read: the manifest generation the answering attempt
+/// planned on and the last WAL seq its tail folded.
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The manifest generation, or zero on an older manifest. Recovery starts at one.
+    pub generation: u64,
+    /// The last WAL seq read.
+    pub seq: u64,
+}
+
+/// What a search reports about its candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TraceLevel {
+    /// Nothing, at no cost.
+    #[default]
+    Off,
+    /// Counts per source and per stage.
+    Counts,
+    /// Counts, and up to `max_per_stage` ids per source and per stage.
+    Ids {
+        /// Ids kept per source and per stage; at least 1.
+        max_per_stage: usize,
+    },
+}
+
+impl TraceLevel {
+    /// [`TraceLevel::Ids`] keeping [`DEFAULT_TRACE_IDS`] per stage.
+    #[must_use]
+    pub fn ids() -> Self {
+        Self::Ids {
+            max_per_stage: DEFAULT_TRACE_IDS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ItzmaError, Metric, Predicate, Schema};
+
+    fn schema() -> Schema {
+        Schema::new(2, Metric::L2)
+    }
+
+    #[test]
+    fn a_diverse_request_is_routed_as_ranked_and_gets_the_default_depth() {
+        use super::super::diversity::{Diversity, GroupBy};
+        let plain = SearchRequest::dense(vec![1.0, 0.0], 3);
+        assert!(!plain.is_diverse() && !plain.ranked());
+        assert_eq!(plain.depth_of(0), 3);
+        let diversity = Diversity::new().group_by(GroupBy::new("tag", 1));
+        let diverse = plain.clone().diversity(Some(diversity.clone()));
+        assert!(diverse.is_diverse() && diverse.ranked());
+        assert_eq!(diverse.depth_of(0), 20);
+        let deep = SearchRequest::dense(vec![1.0, 0.0], 30).diversity(Some(diversity));
+        assert_eq!(deep.depth_of(0), 60);
+    }
+
+    #[test]
+    fn a_request_with_no_source_is_refused_and_several_are_checked() {
+        let mut none = SearchRequest::dense(vec![1.0, 0.0], 3);
+        none.sources.clear();
+        assert!(matches!(
+            none.check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+
+        let two = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0, 1.0])));
+        assert!(two.check(&schema()).is_ok());
+        let wrong_dim = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0])));
+        assert!(
+            wrong_dim.check(&schema()).is_err(),
+            "every source is checked"
+        );
+    }
+
+    #[test]
+    fn a_dense_vector_of_the_wrong_dim_is_refused() {
+        let request = SearchRequest::dense(vec![1.0, 0.0, 0.0], 3);
+        assert!(matches!(
+            request.check(&schema()),
+            Err(ItzmaError::DimensionMismatch {
+                expected: 2,
+                got: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn zero_rerank_nprobe_or_max_per_stage_is_refused() {
+        let dense = |source: DenseSource| SearchRequest {
+            sources: vec![SourceSpec::Dense(source)],
+            ..SearchRequest::dense(vec![1.0, 0.0], 3)
+        };
+        let zero_rerank = dense(DenseSource::new(vec![1.0, 0.0]).rerank(Some(0)));
+        let zero_nprobe = dense(DenseSource::new(vec![1.0, 0.0]).nprobe(Some(0)));
+        let zero_ids =
+            SearchRequest::dense(vec![1.0, 0.0], 3).trace(TraceLevel::Ids { max_per_stage: 0 });
+        for request in [zero_rerank, zero_nprobe, zero_ids] {
+            assert!(matches!(
+                request.check(&schema()),
+                Err(ItzmaError::InvalidQuery(_))
+            ));
+        }
+        assert!(
+            SearchRequest::dense(vec![1.0, 0.0], 3)
+                .trace(TraceLevel::ids())
+                .check(&schema())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_sparse_request_is_checked_like_query_sparse() {
+        let empty = SearchRequest::sparse(Vec::new(), 3);
+        let zero_k = SearchRequest::sparse(vec![(1, 1.0)], 0);
+        for request in [empty, zero_k] {
+            assert!(matches!(
+                request.check(&schema()),
+                Err(ItzmaError::InvalidQuery(_))
+            ));
+        }
+        assert!(
+            SearchRequest::sparse(vec![(1, 1.0)], 3)
+                .check(&schema())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_filter_on_an_undeclared_field_is_refused() {
+        let request =
+            SearchRequest::dense(vec![1.0, 0.0], 3).filter(Some(Predicate::IsNull("x".into())));
+        assert!(matches!(
+            request.check(&schema()),
+            Err(ItzmaError::UnknownAttr { .. })
+        ));
+    }
+
+    #[test]
+    fn the_wire_forms_round_trip() {
+        let request = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .filter(Some(Predicate::IsNull("tag".into())))
+            .exhaustive(true)
+            .trace(TraceLevel::ids())
+            .source(SourceSpec::Sparse(
+                SparseSource::new(vec![(1, 0.5)]).depth(Some(9)),
+            ))
+            .fusion(Some(Fusion::Rrf {
+                k: 30,
+                weights: Some(vec![1.0, 2.0]),
+            }));
+        let back: SearchRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(back, request);
+
+        let response = SearchResponse {
+            hits: vec![SearchHit {
+                id: "a".into(),
+                score: Some(-0.5),
+                sources: vec![SourceMatch {
+                    source: 0,
+                    raw: Some(0.5),
+                    rank: 1,
+                }],
+                attrs: None,
+                geo_distance_m: Some(12.5),
+                explanation: None,
+                group: None,
+            }],
+            snapshot: Snapshot {
+                generation: 41,
+                seq: 902,
+            },
+            trace: None,
+            now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
+        };
+        let back: SearchResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(
+            serde_json::to_value(Snapshot {
+                generation: 41,
+                seq: 902
+            })
+            .unwrap(),
+            serde_json::json!({"generation": 41, "seq": 902})
+        );
+    }
+}

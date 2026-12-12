@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from itzma import attr
+from itzma import GeoPoint, attr
 from itzma.predicate import Expr
 
 CASES = json.loads((Path(__file__).parent / "predicate_cases.json").read_text())
@@ -37,6 +37,8 @@ BUILT: dict[str, Expr] = {
     "or_flat": attr("flag").is_true() | attr("tag").is_null() | attr("labels").is_empty(),
     "not": ~attr("flag").is_true(),
     "nested": (attr("flag").is_true() | attr("tag").is_null()) & ~attr("labels").is_empty(),
+    "geo_radius": attr("place").within(GeoPoint(48.85, 2.35), 1000),
+    "geo_box": attr("place").within_box(-10, 170, 10, -170),
 }
 
 

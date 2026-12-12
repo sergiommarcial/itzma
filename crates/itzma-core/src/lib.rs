@@ -148,6 +148,7 @@ mod fetch;
 pub mod filter;
 mod gate;
 pub mod gc;
+pub mod geo;
 mod index;
 pub mod indexer;
 pub mod inspect;
@@ -162,6 +163,7 @@ mod put;
 pub mod quant;
 mod query;
 pub mod recover;
+pub mod retrieval;
 pub mod scan;
 pub mod schema_object;
 pub mod search;
@@ -199,8 +201,19 @@ pub use put::{
     DEFAULT_FALLBACK_MAX, DEFAULT_PART_SIZE, DEFAULT_STREAM_ABOVE, DEFAULT_UPLOAD_CONCURRENCY,
     MIN_PART_SIZE, UploadOptions,
 };
-pub use query::{DEFAULT_RERANK, QueryOptions};
+pub use query::{DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, QueryOptions};
 pub use recover::RecoverReport;
+pub use retrieval::{
+    BaseExplain, BaseScore, Boost, Bound, Contribution, ContributionInput,
+    DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K,
+    DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS, Decay, DenseSource,
+    DepthPolicy, Diversity, DropReason, Expansion, Explanation, Fingerprint, Fusion, GeoDistance,
+    GetOptions, GetResult, GroupBy, GroupCount, IndexLabel, LookupOptions, LookupSource,
+    MAX_BOOSTS, MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES, MissingGroup, Mmr, Pin, Record,
+    SearchHit, SearchRequest, SearchResponse, Snapshot, SourceLabel, SourceMatch, SourcePlan,
+    SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace, TraceLevel,
+    TracedId, TracedIds, source_depth,
+};
 pub use search::Hit;
 pub use segment::Matrix;
 pub use sparse_indexer::{IndexSparseOptions, IndexSparseReport};
