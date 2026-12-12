@@ -28,7 +28,7 @@ md5 = { package = "md-5", version = "0.11" }
 object_store = "0.14"
 percent-encoding = "2"
 # The body's SHA-256 sent with every PUT, a transfer checksum.
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 # A fake HTTP client for the multipart checksum test; already in the tree

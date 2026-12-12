@@ -2408,7 +2408,7 @@ dependencies = [
  "md-5",
  "object_store",
  "percent-encoding",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tokio",
 ]
 
