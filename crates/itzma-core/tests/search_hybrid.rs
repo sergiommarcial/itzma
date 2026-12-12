@@ -432,6 +432,34 @@ async fn a_merge_and_collection_under_the_search_replan_every_source() {
 }
 
 #[tokio::test]
+async fn a_diverse_search_replans_every_source_and_every_round() {
+    use itzma_core::{Diversity, GroupBy};
+    // Two tags among the records and a cap of one per tag: the page stays
+    // short, so every attempt also runs expansion rounds.
+    let diverse = || {
+        two_sources()
+            .diversity(Some(Diversity::new().group_by(GroupBy::new("tag", 1))))
+            .trace(TraceLevel::Counts)
+    };
+    for needle in ["index-", "sparse-idx-"] {
+        for b in cas_backends() {
+            let (ns, faulty) = staged(b.store.clone()).await;
+            let fired = Arc::new(AtomicBool::new(false));
+            faulty.before_get(needle, act(b.store.clone(), true, fired.clone()));
+            let response = ns.search(&diverse()).await.unwrap();
+            assert!(fired.load(Ordering::SeqCst), "{}: no hook", b.name);
+            let trace = response.trace.as_ref().expect("a trace when asked");
+            assert_eq!(trace.attempts, 2, "{}: one replan", b.name);
+            assert_eq!(trace.snapshot, response.snapshot, "{}", b.name);
+            assert!(response.rounds > 0, "{}: the page was short", b.name);
+            let fresh = ns.search(&diverse()).await.unwrap();
+            assert_eq!(response.hits, fresh.hits, "{}: the replanned page", b.name);
+            assert_eq!(response.rounds, fresh.rounds, "{}", b.name);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_ranked_search_replans_every_source_and_its_boosts() {
     use itzma_core::predicate::TextCompare;
     let boosted = || {

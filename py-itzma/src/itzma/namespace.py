@@ -32,6 +32,7 @@ from itzma.search import (
     Base,
     Boost,
     DepthPolicy,
+    Diversity,
     Fusion,
     GeoDistance,
     Pin,
@@ -478,6 +479,7 @@ class Namespace(_Handle):
         explain: bool = False,
         now: int | None = None,
         depth_policy: DepthPolicy | None = None,
+        diversity: Diversity | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -491,6 +493,7 @@ class Namespace(_Handle):
             geo_distance,
             ranking,
             depth_policy,
+            diversity,
         )
         return SearchResponse._from_json(self._handle().search(request))
 
@@ -790,6 +793,7 @@ class AsyncNamespace(_Handle):
         explain: bool = False,
         now: int | None = None,
         depth_policy: DepthPolicy | None = None,
+        diversity: Diversity | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -803,6 +807,7 @@ class AsyncNamespace(_Handle):
             geo_distance,
             ranking,
             depth_policy,
+            diversity,
         )
         return SearchResponse._from_json(await self._handle().search_async(request))
 

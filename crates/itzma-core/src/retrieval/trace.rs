@@ -144,6 +144,11 @@ pub enum DropReason {
     PinIneligible,
     /// A pinned id, or a lookup value, that found no live record.
     PinMissing,
+    /// Its group already held the request's cap of hits.
+    GroupFull,
+    /// Another hit already had its fingerprint or a near-identical vector
+    ///.
+    Duplicate,
 }
 
 /// How a source searched.
@@ -198,6 +203,12 @@ pub enum Stage {
     /// The records the request's pins named: the eligible ones out, the
     /// rest dropped.
     Pin,
+    /// One round of expansion: the sources asked again at twice
+    /// the depth. `input` and `output` are the sources' depths, added up,
+    /// before and after.
+    Expand,
+    /// Candidates a group cap or a fingerprint passed over.
+    Diversity,
     /// Every source's kept rows ranked together and cut at `top_k`.
     Page,
     /// The page's attributes read.
@@ -463,6 +474,11 @@ pub(crate) struct RankTrace {
     pub(crate) pin_found: Vec<String>,
     pub(crate) pin_ineligible: Vec<String>,
     pub(crate) pin_missing: Vec<String>,
+    /// Whether the request has a diversity stage, and who it passed over.
+    pub(crate) diversity: bool,
+    pub(crate) diversity_dropped: Vec<(String, DropReason)>,
+    /// Each expansion round's total depth before and after.
+    pub(crate) expansions: Vec<(u64, u64)>,
 }
 
 /// The trace of a hybrid search: every engine's sources by
@@ -509,6 +525,15 @@ pub(crate) fn hybrid_trace(
             .collect()
     };
     let mut stages = Vec::new();
+    for &(before, after) in &ranking.expansions {
+        stages.push(stage(
+            Stage::Expand,
+            before,
+            after,
+            BTreeMap::new(),
+            Vec::new(),
+        ));
+    }
     if ranking.source_thresholds {
         let gone = ranking.removed.len() as u64;
         stages.push(stage(
@@ -577,6 +602,33 @@ pub(crate) fn hybrid_trace(
             ids,
         ));
         reachable.extend(ranking.pin_found.iter().map(String::as_str));
+    }
+    if ranking.diversity {
+        let reached = reachable.len() as u64;
+        let gone = ranking.diversity_dropped.len() as u64;
+        let mut dropped = BTreeMap::new();
+        for (_, reason) in &ranking.diversity_dropped {
+            *dropped.entry(*reason).or_insert(0) += 1;
+        }
+        let ids = ranking
+            .diversity_dropped
+            .iter()
+            .map(|(id, reason)| RowRecord {
+                id: id.clone(),
+                reason: Some(*reason),
+                distance: None,
+            })
+            .collect();
+        stages.push(stage(
+            Stage::Diversity,
+            reached,
+            reached.saturating_sub(gone),
+            dropped,
+            ids,
+        ));
+        for (id, _) in &ranking.diversity_dropped {
+            reachable.remove(id.as_str());
+        }
     }
     let on_page: HashSet<&str> = page.iter().map(|hit| hit.id.as_str()).collect();
     let reached = reachable.len() as u64;

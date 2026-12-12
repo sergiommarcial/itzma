@@ -1,8 +1,10 @@
 //! `Namespace::search`'s request and response.
 
 mod boost;
+pub(crate) mod diversity;
 pub(crate) mod eligible;
 pub(crate) mod exhaustive;
+pub(crate) mod finish;
 pub(crate) mod fuse;
 pub(crate) mod get;
 pub(crate) mod rank;
@@ -13,6 +15,10 @@ pub(crate) mod trace;
 pub use boost::{
     BaseExplain, BaseScore, Boost, Contribution, ContributionInput, Decay, Explanation, MAX_BOOSTS,
     Pin,
+};
+pub use diversity::{
+    Bound, DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, Diversity,
+    Expansion, Fingerprint, GroupBy, GroupCount, MissingGroup, Mmr,
 };
 pub use get::{GetOptions, GetResult, LookupOptions, MAX_GET_IDS, MAX_LOOKUP_VALUES, Record};
 pub use request::{

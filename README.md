@@ -241,6 +241,17 @@ attribute, freshness, and proximity boosts, and a final score floor. Set
 Pins place eligible records first by ID or indexed lookup. They count
 toward `top_k`, and the search filter still applies to each pin.
 
+## Diversity and expansion
+
+Diversity can cap hits per attribute value, deduplicate by a stored
+fingerprint or exact-vector distance, or use maximal marginal relevance
+(MMR) to balance relevance and similarity to selected hits. Pins are
+selected first and count toward these constraints.
+
+When diversity leaves a page short, the search can double source depths
+within the same snapshot and read budget. The response reports expansion
+rounds, group counts, and the bound that stopped a short page.
+
 ## Record lookup and geographic filters
 
 `get` returns live records by ID in the order requested. `lookup` finds live

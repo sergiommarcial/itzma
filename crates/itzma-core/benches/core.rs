@@ -1361,6 +1361,12 @@ fn hybrid_search(c: &mut Criterion, rt: &Runtime) {
                 .clone()
                 .pin(itzma_core::Pin::Ids(vec!["doc-1".into()])),
         ),
+        (
+            "diversified",
+            request.diversity(Some(
+                itzma_core::Diversity::new().mmr(itzma_core::Mmr::new()),
+            )),
+        ),
     ] {
         group.bench_function(name, |b| {
             let ns = open();

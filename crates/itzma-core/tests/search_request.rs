@@ -10,8 +10,9 @@ use common::counting::CountingStore;
 use itzma_core::geo::GeoPoint;
 use itzma_core::{
     AttrSchema, AttrType, BaseScore, Boost, DEFAULT_RRF_K, Decay, DenseSource, DepthPolicy,
-    Document, Fusion, ItzmaError, LookupSource, MAX_BOOSTS, MAX_SOURCES, Metric, Namespace, Pin,
-    Predicate, Schema, SearchRequest, SourceMatch, SourceSpec, SparseSource,
+    Diversity, Document, Expansion, Fingerprint, Fusion, GroupBy, ItzmaError, LookupSource,
+    MAX_BOOSTS, MAX_SOURCES, Metric, MissingGroup, Mmr, Namespace, Pin, Predicate, Schema,
+    SearchRequest, SourceMatch, SourceSpec, SparseSource,
 };
 use object_store::ObjectStore;
 
@@ -23,6 +24,7 @@ fn schema() -> Schema {
             .field("tag", AttrType::Text)
             .field("listed", AttrType::Number)
             .field("stock", AttrType::Bool)
+            .field("labels", AttrType::TextSet)
             .field("place", AttrType::GeoPoint)
             .indexed_field("sku", AttrType::Text),
     )
@@ -446,4 +448,92 @@ fn a_request_without_a_depth_policy_serializes_as_before() {
         with["depth_policy"],
         serde_json::json!({ "factor": 3, "min": 40 })
     );
+}
+
+fn capped(field: &str, cap: usize) -> Diversity {
+    Diversity::new().group_by(GroupBy::new(field, cap))
+}
+
+#[test]
+fn diversity_round_trips_through_json_and_defaults() {
+    let empty = Diversity::new();
+    assert_eq!(empty.expansion, Expansion::new(3, 1000));
+    let full = Diversity::new()
+        .group_by(GroupBy::new("tag", 2).missing(MissingGroup::Shared))
+        .fingerprint(Fingerprint::NearDuplicate { max_distance: 0.5 })
+        .mmr(Mmr::new().lambda(Some(0.4)))
+        .expansion(Expansion::new(1, 50));
+    let json = serde_json::to_value(&full).unwrap();
+    assert_eq!(serde_json::from_value::<Diversity>(json).unwrap(), full);
+    let sparse_json = serde_json::json!({ "group_by": { "field": "tag", "cap": 1 } });
+    let parsed: Diversity = serde_json::from_value(sparse_json).unwrap();
+    assert_eq!(parsed.group_by.unwrap().missing, MissingGroup::Own);
+    assert_eq!(parsed.expansion, Expansion::new(3, 1000));
+}
+
+#[tokio::test]
+async fn a_bad_diversity_request_is_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = namespace(counting.clone() as Arc<dyn ObjectStore>).await;
+    let with = |diversity: Diversity| one().diversity(Some(diversity));
+    let cases: Vec<(&str, SearchRequest)> = vec![
+        ("a set typed group field", with(capped("labels", 1))),
+        ("an unknown group field", with(capped("nope", 1))),
+        ("a geo point group field", with(capped("place", 1))),
+        ("a cap of zero", with(capped("tag", 0))),
+        (
+            "a fingerprint on a number",
+            with(Diversity::new().fingerprint(Fingerprint::Field("listed".to_owned()))),
+        ),
+        (
+            "a fingerprint on an unknown field",
+            with(Diversity::new().fingerprint(Fingerprint::Field("nope".to_owned()))),
+        ),
+        (
+            "a lambda above one",
+            with(Diversity::new().mmr(Mmr::new().lambda(Some(1.5)))),
+        ),
+        (
+            "a negative lambda",
+            with(Diversity::new().mmr(Mmr::new().lambda(Some(-0.1)))),
+        ),
+        (
+            "a NaN lambda",
+            with(Diversity::new().mmr(Mmr::new().lambda(Some(f32::NAN)))),
+        ),
+        (
+            "a NaN near-duplicate distance",
+            with(Diversity::new().fingerprint(Fingerprint::NearDuplicate {
+                max_distance: f32::NAN,
+            })),
+        ),
+        (
+            "a negative near-duplicate distance",
+            with(Diversity::new().fingerprint(Fingerprint::NearDuplicate { max_distance: -1.0 })),
+        ),
+        (
+            "max_candidates below top_k",
+            with(Diversity::new().expansion(Expansion::new(3, 2))),
+        ),
+    ];
+    for (what, request) in cases {
+        let before = counting.requests();
+        let err = ns.search(&request).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ItzmaError::InvalidQuery(_)
+                    | ItzmaError::UnknownAttr { .. }
+                    | ItzmaError::AttrTypeMismatch { .. }
+            ),
+            "{what}: {err:?}"
+        );
+        assert_eq!(counting.requests(), before, "{what} cost a request");
+    }
+}
+
+#[test]
+fn a_request_without_diversity_serializes_as_before() {
+    let json = serde_json::to_value(one()).unwrap();
+    assert!(json.get("diversity").is_none());
 }

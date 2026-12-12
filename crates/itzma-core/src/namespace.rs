@@ -10,7 +10,7 @@
 //! manifest is never cached, so this changes nothing about write-then-query
 //! visibility.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -40,9 +40,11 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::retrieval::diversity::{self, Bound};
+use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
 use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
 use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions};
-use crate::retrieval::rank::{self, RankSpec};
+use crate::retrieval::rank;
 use crate::retrieval::tally_store::{PathTally, TallyStore};
 use crate::retrieval::trace::Recorder;
 use crate::retrieval::{Boost, Pin};
@@ -2050,6 +2052,9 @@ impl Namespace {
             snapshot,
             trace,
             now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
         })
     }
 
@@ -2099,6 +2104,7 @@ impl Namespace {
                     attrs: record.attrs,
                     geo_distance_m: None,
                     explanation: None,
+                    group: None,
                 };
                 if let Some(geo) = &request.geo_distance {
                     hit.measure(geo);
@@ -2148,6 +2154,9 @@ impl Namespace {
             snapshot: got.snapshot,
             trace,
             now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
         })
     }
 
@@ -2190,55 +2199,32 @@ impl Namespace {
         let tracing = (!tracings.is_empty()).then_some(tracings.as_slice());
         // Read once, before any attempt, so a replan measures from the same time.
         let now = request.now.unwrap_or_else(rank::wall_clock_secs);
-        let (Gathered { lists, pins }, snapshot, attempts) =
-            self.hybrid_attempts(request, tracing).await?;
-        // Thresholds, fusion, base, boosts and floors, on lists
-        // cut by each source's own threshold; the trace below keeps the
-        // lists as the engines returned them.
-        let pinned: BTreeSet<String> = pins
-            .found
-            .iter()
-            .take(request.top_k)
-            .map(|hit| hit.id.clone())
+        let (mut gathered, snapshot, attempts) =
+            self.hybrid_attempts(request, now, tracing).await?;
+        let finished = match gathered.finished.take() {
+            Some(finished) => finished,
+            None => finish::finish(request, self.schema.metric, now, &gathered),
+        };
+        let Finished {
+            mut hits,
+            group_counts,
+            cut_lists,
+            mut rank_trace,
+        } = finished;
+        rank_trace.expansions = (1..=gathered.rounds)
+            .map(|round| {
+                let total = |round| {
+                    (0..request.sources.len())
+                        .map(|at| request.depth_in_round(at, round) as u64)
+                        .sum::<u64>()
+                };
+                (total(round - 1), total(round))
+            })
             .collect();
-        let mut cut_lists = lists.clone();
-        let thresholded = rank::apply_source_thresholds(
-            &mut cut_lists,
-            &rank::thresholds(&request.sources),
-            &pinned,
-        );
-        let spec = RankSpec {
-            boosts: &request.boosts,
-            base: rank::resolve_base(request, self.schema.metric),
-            min_base: request.min_base,
-            min_final: request.min_final,
-            now,
-            pinned: &pinned,
-            explain: request.explain,
-        };
-        let fusion = rank::resolve_request(request);
-        let ranked = rank::rank(&cut_lists, fusion.as_ref(), &spec);
-        let rank_trace = trace::RankTrace {
-            source_thresholds: rank::thresholds(&request.sources)
-                .iter()
-                .any(Option::is_some),
-            removed: thresholded
-                .removed
-                .iter()
-                .map(|(_, id)| id.clone())
-                .collect(),
-            min_base: request.min_base.is_some(),
-            below_base: ranked.below_base.clone(),
-            min_final: request.min_final.is_some(),
-            below_final: ranked.below_final.clone(),
-            pinned: !request.pins.is_empty(),
-            pin_found: pins.found.iter().map(|hit| hit.id.clone()).collect(),
-            pin_ineligible: pins.ineligible,
-            pin_missing: pins.missing,
-        };
-        let mut hits =
-            rank::place_pins(ranked, pins.found, thresholded.pinned, &spec, request.top_k);
-        hits.truncate(request.top_k);
+        let (rounds, bound) = (gathered.rounds, gathered.bound);
+        let Gathered { lists, .. } = gathered;
+        // The request as its last round ran it, for the trace's replay.
+        let deeper = request.at_round(rounds);
         if let Some(geo) = &request.geo_distance {
             hits.iter_mut().for_each(|hit| hit.measure(geo));
         }
@@ -2250,7 +2236,7 @@ impl Namespace {
                     // The engine's own list, for the replay's final bound.
                     let (top_k, engine_hits) = match served.as_slice() {
                         [at] if !request.exhaustive && *at < lists.len() => {
-                            (request.depth_of(*at), engine_hits(&lists[*at]))
+                            (deeper.depth_of(*at), engine_hits(&lists[*at]))
                         }
                         _ => (request.top_k, Vec::new()),
                     };
@@ -2277,12 +2263,16 @@ impl Namespace {
             snapshot,
             trace,
             now: request.boosts.iter().any(Boost::uses_now).then_some(now),
+            group_counts,
+            truncated: bound,
+            rounds,
         })
     }
 
     async fn hybrid_attempts(
         &self,
         request: &SearchRequest,
+        now: i64,
         tracings: Option<&[Tracing<'_>]>,
     ) -> Result<(Gathered, Snapshot, u32)> {
         let mut budget = ReadBudget::new(self.read_budget);
@@ -2306,7 +2296,7 @@ impl Namespace {
             let outcome = if request.top_k == 0 {
                 tail.get().await.map(|_| Gathered::default())
             } else {
-                self.hybrid_once(request, &plan.manifest, &tail, &budget, tracings)
+                self.hybrid_rounds(request, now, &plan.manifest, &tail, &budget, tracings)
                     .await
             };
             match outcome {
@@ -2326,6 +2316,76 @@ impl Namespace {
                     ));
                 }
             }
+        }
+    }
+
+    /// The attempt's rounds: the sources and pins once, and when the
+    /// diversity stage leaves the page short and a source could say more, again
+    /// at twice the depth, on the same manifest, tail and budget. The lists
+    /// come back from the last round, so the result is the request at that
+    /// depth.
+    async fn hybrid_rounds<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let mut round = 0u32;
+        loop {
+            if round > 0 {
+                tracings.into_iter().flatten().for_each(|t| t.paths.reset());
+            }
+            let deeper = request.at_round(round);
+            let mut gathered = self
+                .hybrid_once(&deeper, manifest, tail, budget, tracings)
+                .await?;
+            gathered.rounds = round;
+            let Some(diversity) = &request.diversity else {
+                return Ok(gathered);
+            };
+            if request.top_k == 0 {
+                return Ok(gathered);
+            }
+            let finished = finish::finish(request, self.schema.metric, now, &gathered);
+            // `None` goes on to another round, `Some` stops with that bound.
+            let stop = if finished.hits.len() >= request.top_k {
+                Some(None)
+            } else {
+                // A source whose list is shorter than its depth has said
+                // everything it has, and one whose last row is already past
+                // its own threshold cannot pass it deeper down.
+                let open: Vec<usize> = (0..request.sources.len())
+                    .filter(|&at| {
+                        gathered.lists[at].hits.len() >= request.depth_in_round(at, round)
+                            && !request.sources[at].past_threshold(&gathered.lists[at])
+                    })
+                    .collect();
+                let grows = open.iter().any(|&at| {
+                    request.depth_in_round(at, round + 1) > request.depth_in_round(at, round)
+                });
+                if open.is_empty() {
+                    Some(None)
+                } else if round as usize >= diversity.expansion.max_rounds {
+                    Some(Some(Bound::Rounds))
+                } else if !grows {
+                    Some(Some(Bound::Candidates))
+                } else {
+                    None
+                }
+            };
+            if let Some(bound) = stop {
+                gathered.bound = bound;
+                gathered.finished = Some(finished);
+                return Ok(gathered);
+            }
+            round += 1;
         }
     }
 
@@ -2369,7 +2429,76 @@ impl Namespace {
             tracings.and_then(<[Tracing<'_>]>::first),
         );
         let (lists, pins) = futures::try_join!(lists, pins)?;
-        Ok(Gathered { lists, pins })
+        let vectors = match &request.diversity {
+            Some(diversity) if diversity::needs_vectors(diversity) => {
+                self.candidate_vectors(
+                    &lists,
+                    &pins,
+                    manifest,
+                    tail,
+                    budget,
+                    tracings.and_then(<[Tracing<'_>]>::first),
+                )
+                .await?
+            }
+            _ => HashMap::new(),
+        };
+        Ok(Gathered {
+            lists,
+            pins,
+            vectors,
+            ..Gathered::default()
+        })
+    }
+
+    /// The exact vectors of every record the lists and pins hold, read once
+    /// on the attempt's manifest and tail (MMR and near-duplicates compare
+    /// them; a sparse or lookup candidate has none from its source).
+    async fn candidate_vectors<F, Fut>(
+        &self,
+        lists: &[SourceList],
+        pins: &Pinned,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+    ) -> Result<HashMap<String, Vec<f32>>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let wanted: BTreeSet<String> = lists
+            .iter()
+            .flat_map(|list| list.hits.iter().map(|hit| hit.id.clone()))
+            .chain(pins.found.iter().map(|hit| hit.id.clone()))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let options = GetOptions {
+            attrs: crate::scan::AttrColumns::None,
+            vectors: true,
+            ..GetOptions::default()
+        };
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let found =
+            get::run_wanted(&open, manifest, tail.get(), &get::Wanted::Ids(&wanted)).await?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(id, found)| match found {
+                get::Found::Doc(record) => record.vector.map(|vector| (id, vector)),
+                get::Found::Missing => None,
+            })
+            .collect())
     }
 
     /// The records the request's pins name, on the attempt's manifest and
@@ -3272,23 +3401,6 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
 fn has_sparse(ops: &[WalOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()))
-}
-
-#[derive(Default)]
-struct Gathered {
-    lists: Vec<SourceList>,
-    pins: Pinned,
-}
-
-/// What a request's pins resolved to on the attempt's snapshot.
-#[derive(Default)]
-struct Pinned {
-    /// Eligible records, each once, in pin order.
-    found: Vec<ListedHit>,
-    /// Named records the filter excludes.
-    ineligible: Vec<String>,
-    /// Named ids and lookup values that found no live record.
-    missing: Vec<String>,
 }
 
 /// Which request sources each recorder of a traced hybrid search serves: one

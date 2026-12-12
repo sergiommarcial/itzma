@@ -841,6 +841,23 @@ def build_ranked_documents(directory: Path, size: str, rng: random.Random) -> Bu
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+def build_diverse_clusters(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {
+            "id": f"first-{index:04d}",
+            "vector": [1.0 + round(rng.random() / 100, 6), 0.0],
+            "attrs": {"group": "first"},
+        }
+        for index in range(18 if size == "small" else 180)
+    ]
+    rows.extend([
+        {"id": "second", "vector": [0.0, 1.0], "attrs": {"group": "second"}},
+        {"id": "third", "vector": [-1.0, 0.0], "attrs": {"group": "third"}},
+    ])
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -929,6 +946,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
         readme="Querying",
+    ),
+    Dataset(
+        name="diverse-clusters",
+        since="0.5.0",
+        summary="A leading cluster of near-duplicate vectors and two smaller groups to exercise expansion",
+        build=build_diverse_clusters,
+        shown_by="py-itzma/tests/test_synthetic_diverse_clusters.py",
+        readme="Diversity and expansion",
     ),
     Dataset(
         name="ranked-documents",

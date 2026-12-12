@@ -200,6 +200,11 @@ pub(crate) fn defaults() -> Value {
             "parallel": crate::scan::DEFAULT_PARALLEL,
             "read_ahead": crate::scan::DEFAULT_READ_AHEAD,
         },
+        "diversity": {
+            "expansion_rounds": itzma_core::DEFAULT_EXPANSION_ROUNDS,
+            "expansion_candidates": itzma_core::DEFAULT_EXPANSION_CANDIDATES,
+            "mmr_lambda": itzma_core::DEFAULT_MMR_LAMBDA,
+        },
         "compaction": compaction_json(&CompactionOptions::default()),
         "gc": gc_json(&GcOptions::default()),
         "maintain": {

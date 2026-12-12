@@ -134,3 +134,11 @@ def test_fusion_defaults_match_the_core() -> None:
     policy = itzma.DepthPolicy()
     assert policy.min == D["fusion"]["source_depth_min"]
     assert policy.factor == D["fusion"]["source_depth_factor"]
+
+
+def test_diversity_defaults_match_the_core() -> None:
+    expansion = itzma.Expansion()
+    assert expansion.max_rounds == D["diversity"]["expansion_rounds"]
+    assert expansion.max_candidates == D["diversity"]["expansion_candidates"]
+    assert D["diversity"]["mmr_lambda"] == pytest.approx(0.7)
+    assert itzma.Mmr().lambda_ is None

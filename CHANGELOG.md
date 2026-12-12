@@ -31,6 +31,10 @@ that section into the version's notes.
   freshness and proximity boosts, pins, and optional score explanations.
   Geographic and boost calculations use the pinned `libm` implementation.
 
+- Search can cap groups, drop near-duplicates or equal fingerprints, and
+  apply maximal marginal relevance. Bounded expansion refills short pages
+  on the same snapshot and read budget.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

@@ -106,6 +106,7 @@ pub(crate) fn single_all(list: &SourceList) -> Vec<Scored> {
                     attrs: hit.attrs.clone(),
                     geo_distance_m: None,
                     explanation: None,
+                    group: None,
                 },
                 score,
             }
@@ -162,6 +163,7 @@ fn rrf(lists: &[SourceList], k: u32, weights: &[f64]) -> Vec<Scored> {
                     attrs: candidate.attrs,
                     geo_distance_m: None,
                     explanation: None,
+                    group: None,
                 },
                 score: Some(score),
             }

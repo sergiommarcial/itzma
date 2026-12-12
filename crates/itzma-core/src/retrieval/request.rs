@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
+use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
 use crate::document::{Schema, SparseVector};
 use crate::error::{ItzmaError, Result};
 use crate::predicate::{self, Predicate};
@@ -166,6 +167,11 @@ pub struct SearchRequest {
     /// is [`DepthPolicy::default`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_policy: Option<DepthPolicy>,
+    /// Cap hits per group, drop duplicate content, order by MMR and extend
+    /// the sources when that leaves the page short. Applied after
+    /// pins; a pinned record is never dropped by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diversity: Option<Diversity>,
 }
 
 /// Which `geo_point` field to measure each hit's distance on, and from where.
@@ -226,6 +232,7 @@ impl SearchRequest {
             explain: false,
             now: None,
             depth_policy: None,
+            diversity: None,
         }
     }
 
@@ -253,13 +260,46 @@ impl SearchRequest {
     /// depth, when the answer is fused or scored and so needs candidates
     /// beyond the page; otherwise `top_k`.
     pub(crate) fn depth_of(&self, at: usize) -> usize {
-        if self.fused() || self.scored() {
+        if self.fused() || self.scored() || self.is_diverse() {
             self.sources[at]
                 .depth()
                 .unwrap_or_else(|| self.depth_policy.unwrap_or_default().depth(self.top_k))
         } else {
             self.top_k
         }
+    }
+
+    /// How many records source `at` returns in expansion round `round`
+    ///: its depth doubled each round, never past
+    /// `Expansion::max_candidates` and never below the depth it started at.
+    pub(crate) fn depth_in_round(&self, at: usize, round: u32) -> usize {
+        let mut depth = self.depth_of(at);
+        let cap = self
+            .diversity
+            .as_ref()
+            .map_or(depth, |d| d.expansion.max_candidates.max(depth));
+        for _ in 0..round {
+            depth = depth.saturating_mul(2).min(cap);
+        }
+        depth
+    }
+
+    /// This request with every source asking for its depth in `round`; the
+    /// request itself in round 0.
+    pub(crate) fn at_round(&self, round: u32) -> std::borrow::Cow<'_, Self> {
+        if round == 0 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut deeper = self.clone();
+        for at in 0..deeper.sources.len() {
+            let depth = Some(self.depth_in_round(at, round));
+            match &mut deeper.sources[at] {
+                SourceSpec::Dense(source) => source.depth = depth,
+                SourceSpec::Sparse(source) => source.depth = depth,
+                SourceSpec::Lookup(source) => source.depth = depth,
+            }
+        }
+        std::borrow::Cow::Owned(deeper)
     }
 
     /// Set [`filter`](Self::filter).
@@ -339,6 +379,13 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`diversity`](Self::diversity).
+    #[must_use]
+    pub fn diversity(mut self, diversity: Option<Diversity>) -> Self {
+        self.diversity = diversity;
+        self
+    }
+
     /// Set [`now`](Self::now).
     #[must_use]
     pub fn now(mut self, now: Option<i64>) -> Self {
@@ -356,10 +403,17 @@ impl SearchRequest {
             || self.min_final.is_some()
     }
 
+    /// Whether the page is kept diverse, and so needs candidates
+    /// past the page.
+    pub(crate) fn is_diverse(&self) -> bool {
+        self.diversity.is_some()
+    }
+
     /// Whether the answer goes through the ranking stages: scored, or any
     /// pin, explanation or source threshold.
     pub(crate) fn ranked(&self) -> bool {
         self.scored()
+            || self.is_diverse()
             || !self.pins.is_empty()
             || self.explain
             || self.sources.iter().any(|source| match source {
@@ -409,6 +463,7 @@ impl SearchRequest {
             policy.check()?;
         }
         self.check_ranking(schema)?;
+        self.check_diversity(schema)?;
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -471,6 +526,65 @@ impl SearchRequest {
         if pinned > super::get::MAX_GET_IDS {
             return Err(ItzmaError::InvalidQuery(
                 "pins name at most 1,000 ids and values in all",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SearchRequest {
+    /// The diversity stage's fields, before any read.
+    fn check_diversity(&self, schema: &Schema) -> Result<()> {
+        let Some(diversity) = &self.diversity else {
+            return Ok(());
+        };
+        if let Some(group) = &diversity.group_by {
+            if group.cap == 0 {
+                return Err(ItzmaError::InvalidQuery("a group cap must be at least 1"));
+            }
+            let ty = schema
+                .attrs
+                .get(&group.field)
+                .ok_or_else(|| ItzmaError::UnknownAttr {
+                    field: group.field.clone(),
+                })?;
+            if !matches!(
+                ty,
+                crate::attrs::AttrType::Text
+                    | crate::attrs::AttrType::Number
+                    | crate::attrs::AttrType::Bool
+            ) {
+                return Err(ItzmaError::InvalidQuery(
+                    "a group field must be a string, number or bool attribute",
+                ));
+            }
+        }
+        match &diversity.fingerprint {
+            Some(Fingerprint::Field(field)) => {
+                expect_type(schema, field, crate::attrs::AttrType::Text)?;
+            }
+            Some(Fingerprint::NearDuplicate { .. }) if schema.metric == crate::Metric::Dot => {
+                return Err(ItzmaError::InvalidQuery(
+                    "near-duplicate vectors are not defined on a dot-product namespace",
+                ));
+            }
+            Some(Fingerprint::NearDuplicate { max_distance })
+                if !max_distance.is_finite() || *max_distance < 0.0 =>
+            {
+                return Err(ItzmaError::InvalidQuery(
+                    "a near-duplicate distance must be finite and not negative",
+                ));
+            }
+            _ => {}
+        }
+        if let Some(lambda) = diversity.mmr.and_then(|mmr| mmr.lambda)
+            && !(0.0..=1.0).contains(&lambda)
+        {
+            return Err(ItzmaError::InvalidQuery("lambda must be in 0 to 1"));
+        }
+        if diversity.expansion.max_candidates < self.top_k {
+            return Err(ItzmaError::InvalidQuery(
+                "max_candidates must be at least top_k",
             ));
         }
         Ok(())
@@ -566,6 +680,18 @@ pub enum SourceSpec {
 }
 
 impl SourceSpec {
+    /// Whether the last record of `list` is already beyond this source's own
+    /// threshold, so no record deeper down can pass it: a dense list runs
+    /// from near to far, a sparse one from high to low.
+    pub(crate) fn past_threshold(&self, list: &super::fuse::SourceList) -> bool {
+        let last = list.hits.last().and_then(|hit| hit.raw);
+        match (self, last) {
+            (Self::Dense(dense), Some(raw)) => dense.max_distance.is_some_and(|max| raw > max),
+            (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
+            _ => false,
+        }
+    }
+
     /// The source's own `depth`, if it has one.
     pub(crate) fn depth(&self) -> Option<usize> {
         match self {
@@ -845,6 +971,24 @@ pub struct SearchResponse {
     /// repeat the ranking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<i64>,
+    /// With [`SearchRequest::diversity`] capping a group, how many candidates
+    /// each returned group had in the window the sources gave. A window
+    /// count, not a count over the collection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_counts: Vec<GroupCount>,
+    /// Set when expansion stopped on a bound with the page still short, so a
+    /// short page is not mistaken for "no more eligible records".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<Bound>,
+    /// How many rounds of expansion ran. Each doubled every source's depth,
+    /// never past `Expansion::max_candidates`, so a source's final depth is
+    /// its first depth doubled this many times, capped there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
+}
+
+fn is_zero(rounds: &u32) -> bool {
+    *rounds == 0
 }
 
 /// One record a search returned.
@@ -869,6 +1013,11 @@ pub struct SearchHit {
     /// With [`SearchRequest::explain`], where the score came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Explanation>,
+    /// With a capped group in [`SearchRequest::diversity`], the value of the
+    /// group field the hit was counted under; `None` for a hit with no
+    /// value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<serde_json::Value>,
 }
 
 /// What one source said of one record.
@@ -899,6 +1048,7 @@ impl SearchHit {
             attrs: hit.attrs,
             geo_distance_m: None,
             explanation: None,
+            group: None,
         }
     }
 
@@ -954,6 +1104,20 @@ mod tests {
 
     fn schema() -> Schema {
         Schema::new(2, Metric::L2)
+    }
+
+    #[test]
+    fn a_diverse_request_is_routed_as_ranked_and_gets_the_default_depth() {
+        use super::super::diversity::{Diversity, GroupBy};
+        let plain = SearchRequest::dense(vec![1.0, 0.0], 3);
+        assert!(!plain.is_diverse() && !plain.ranked());
+        assert_eq!(plain.depth_of(0), 3);
+        let diversity = Diversity::new().group_by(GroupBy::new("tag", 1));
+        let diverse = plain.clone().diversity(Some(diversity.clone()));
+        assert!(diverse.is_diverse() && diverse.ranked());
+        assert_eq!(diverse.depth_of(0), 20);
+        let deep = SearchRequest::dense(vec![1.0, 0.0], 30).diversity(Some(diversity));
+        assert_eq!(deep.depth_of(0), 60);
     }
 
     #[test]
@@ -1068,6 +1232,7 @@ mod tests {
                 attrs: None,
                 geo_distance_m: Some(12.5),
                 explanation: None,
+                group: None,
             }],
             snapshot: Snapshot {
                 generation: 41,
@@ -1075,6 +1240,9 @@ mod tests {
             },
             trace: None,
             now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();

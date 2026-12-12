@@ -15,7 +15,7 @@ import json
 import math
 import operator
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -369,6 +369,117 @@ class GeoDistance:
 
 
 @dataclass(frozen=True)
+class GroupBy:
+    """At most ``cap`` hits per value of the ``field`` attribute (a string, number or
+    bool; a set type is refused). A record with no value is a group of its own unless
+    ``missing="shared"``, which puts them all in one."""
+
+    field: str
+    cap: int
+    missing: Literal["own", "shared"] = "own"
+
+    def _to_wire(self) -> dict[str, Any]:
+        if self.missing not in ("own", "shared"):
+            raise InvalidInput('missing is "own" or "shared"')
+        return {"field": self.field, "cap": _index(self.cap, "cap"), "missing": self.missing}
+
+
+@dataclass(frozen=True)
+class Fingerprint:
+    """What makes two candidates the same content: ``Fingerprint.field(name)``, equal
+    values of a string attribute the application fills with a content hash, or
+    ``Fingerprint.near_duplicate(max_distance)``, exact vectors within that distance
+    (inclusive) under the namespace's metric. The better ranked of two stays."""
+
+    _wire: dict[str, Any]
+
+    @staticmethod
+    def field(name: str) -> Fingerprint:
+        return Fingerprint({"field": name})
+
+    @staticmethod
+    def near_duplicate(max_distance: float) -> Fingerprint:
+        return Fingerprint(
+            {"near_duplicate": {"max_distance": _finite(max_distance, "max_distance")}}
+        )
+
+    def _to_wire(self) -> dict[str, Any]:
+        return self._wire
+
+
+@dataclass(frozen=True)
+class Mmr:
+    """Maximal marginal relevance: each next hit maximizes ``lambda_ * relevance - (1 -
+    lambda_) * similarity to the hits already picked``. ``lambda_`` is in [0, 1];
+    ``None`` is the core's default (0.7). Similarity is cosine of the exact vectors
+    whatever the metric, and a group cap or fingerprint still constrains the choice."""
+
+    lambda_: float | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if self.lambda_ is None:
+            return {}
+        return {"lambda": _finite(self.lambda_, "lambda_")}
+
+
+@dataclass(frozen=True)
+class Expansion:
+    """How far a short page extends its sources: up to ``max_rounds`` rounds, each
+    doubling every source's depth, and no source asked for more than
+    ``max_candidates``. ``max_rounds=0`` turns expansion off."""
+
+    max_rounds: int = 3
+    max_candidates: int = 1000
+
+    def _to_wire(self) -> dict[str, int]:
+        return {
+            "max_rounds": _index(self.max_rounds, "max_rounds"),
+            "max_candidates": _index(self.max_candidates, "max_candidates"),
+        }
+
+
+@dataclass(frozen=True)
+class Diversity:
+    """Keep a page from being right record by record and poor as a whole: a
+    cap per group, content fingerprints and MMR, applied after pins. When that leaves
+    the page short, the sources are extended in bounded rounds; the answer is the same
+    request at the final depth. ``SearchResponse.rounds`` says how many rounds ran, each
+    doubling every source's depth up to ``max_candidates``."""
+
+    group_by: GroupBy | None = None
+    fingerprint: Fingerprint | None = None
+    mmr: Mmr | None = None
+    expansion: Expansion = Expansion()
+
+    def _to_wire(self) -> dict[str, Any]:
+        for name, value, kind in (
+            ("group_by", self.group_by, GroupBy),
+            ("fingerprint", self.fingerprint, Fingerprint),
+            ("mmr", self.mmr, Mmr),
+            ("expansion", self.expansion, Expansion),
+        ):
+            if not isinstance(value, kind) and (value is not None or name == "expansion"):
+                raise InvalidInput(f"{name} is a {kind.__name__}, got {type(value).__name__}")
+        wire: dict[str, Any] = {"expansion": self.expansion._to_wire()}
+        if self.group_by is not None:
+            wire["group_by"] = self.group_by._to_wire()
+        if self.fingerprint is not None:
+            wire["fingerprint"] = self.fingerprint._to_wire()
+        if self.mmr is not None:
+            wire["mmr"] = self.mmr._to_wire()
+        return wire
+
+
+@dataclass(frozen=True)
+class GroupCount:
+    """How many candidates a returned group had in the window the sources gave: a
+    window count, not a count over the collection."""
+
+    group: Any
+    candidates: int
+
+
+@dataclass(frozen=True)
 class SourceMatch:
     """What one source said of a record: ``source`` is its position in the
     request, ``raw`` its own value (a distance for ``Dense``, a dot product
@@ -392,6 +503,7 @@ class SearchHit:
     attrs: dict[str, Any] | None
     geo_distance_m: float | None
     explanation: Explanation | None = None
+    group: Any = None
 
 
 @dataclass(frozen=True)
@@ -414,6 +526,9 @@ class SearchResponse:
     snapshot: Snapshot
     trace: dict[str, Any] | None
     now: int | None = None
+    group_counts: list[GroupCount] = field(default_factory=list)
+    truncated: Literal["rounds", "candidates"] | None = None
+    rounds: int = 0
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -433,12 +548,19 @@ class SearchResponse:
                         if hit.get("explanation") is None
                         else Explanation._from_json(hit["explanation"])
                     ),
+                    group=hit.get("group"),
                 )
                 for hit in raw["hits"]
             ],
             snapshot=Snapshot(raw["snapshot"]["generation"], raw["snapshot"]["seq"]),
             trace=raw.get("trace"),
             now=raw.get("now"),
+            group_counts=[
+                GroupCount(count["group"], count["candidates"])
+                for count in raw.get("group_counts", [])
+            ],
+            truncated=raw.get("truncated"),
+            rounds=raw.get("rounds", 0),
         )
 
 
@@ -472,6 +594,14 @@ def _depth_policy(policy: DepthPolicy | None) -> Any:
     if not isinstance(policy, DepthPolicy):
         raise InvalidInput(f"depth_policy is a DepthPolicy, got {type(policy).__name__}")
     return policy._to_wire()
+
+
+def _diversity(diversity: Diversity | None) -> dict[str, Any]:
+    if diversity is None:
+        return {}
+    if not isinstance(diversity, Diversity):
+        raise InvalidInput(f"diversity is a Diversity, got {type(diversity).__name__}")
+    return {"diversity": diversity._to_wire()}
 
 
 def _trace(trace: SearchTrace) -> Any:
@@ -530,6 +660,7 @@ def _request_json(
     geo_distance: GeoDistance | None,
     ranking: Ranking | None = None,
     depth_policy: DepthPolicy | None = None,
+    diversity: Diversity | None = None,
 ) -> str:
     """The core's ``SearchRequest`` as JSON."""
     ranking = ranking or Ranking()
@@ -544,6 +675,7 @@ def _request_json(
             "geo_distance": None if geo_distance is None else geo_distance._to_wire(),
             **ranking._to_wire(),
             "depth_policy": _depth_policy(depth_policy),
+            **_diversity(diversity),
         },
         allow_nan=False,
     )

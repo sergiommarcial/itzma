@@ -219,17 +219,17 @@ pub(crate) fn rank(
 }
 
 /// Put the pinned records first, in pin order, each once and counted in
-/// `top_k`, then the ranked hits that are left. A pinned record keeps what
+/// `top_k`, and keep the ranked hits that are left. A pinned record keeps what
 /// the ranking computed for it (its place among the hits, or among those a
 /// floor held back); one a source threshold removed keeps the matches that
 /// were removed, and one no source listed has none; both have no score.
-pub(crate) fn place_pins(
+pub(crate) fn split_pins(
     ranked: Ranked,
     pinned: Vec<ListedHit>,
     removed: BTreeMap<String, Vec<SourceMatch>>,
     spec: &RankSpec<'_>,
     top_k: usize,
-) -> Vec<SearchHit> {
+) -> Placed {
     // Slots, so a pinned hit is taken out without moving the others.
     let mut organic: Vec<Option<SearchHit>> = ranked.hits.into_iter().map(Some).collect();
     let place: HashMap<String, usize> = organic
@@ -256,6 +256,7 @@ pub(crate) fn place_pins(
                 sources,
                 attrs: pin.attrs,
                 geo_distance_m: None,
+                group: None,
                 explanation: spec.explain.then(|| Explanation {
                     base: BaseExplain {
                         kind: spec.base,
@@ -272,9 +273,31 @@ pub(crate) fn place_pins(
         }
         page.push(hit);
     }
-    let room = top_k.saturating_sub(page.len());
-    page.extend(organic.into_iter().flatten().take(room));
-    page
+    Placed {
+        pins: page,
+        rest: organic.into_iter().flatten().collect(),
+    }
+}
+
+/// The pinned records and, after them in rank order, every other candidate.
+pub(crate) struct Placed {
+    /// At most `top_k`, in pin order.
+    pub(crate) pins: Vec<SearchHit>,
+    pub(crate) rest: Vec<SearchHit>,
+}
+
+/// [`split_pins`] cut to one page: the pins, then the best of the rest.
+pub(crate) fn place_pins(
+    ranked: Ranked,
+    pinned: Vec<ListedHit>,
+    removed: BTreeMap<String, Vec<SourceMatch>>,
+    spec: &RankSpec<'_>,
+    top_k: usize,
+) -> Vec<SearchHit> {
+    let Placed { mut pins, rest } = split_pins(ranked, pinned, removed, spec, top_k);
+    let room = top_k.saturating_sub(pins.len());
+    pins.extend(rest.into_iter().take(room));
+    pins
 }
 
 /// A request with no base: the candidates in the order and with the scores
