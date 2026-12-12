@@ -309,6 +309,7 @@ pub(crate) fn validate(options: &ScanOptions, schema: &Schema) -> Result<()> {
 
 /// Refuse a projection naming a field the schema does not declare
 /// (`UnknownAttr`), or any field on a free-form namespace (`InvalidQuery`).
+/// What `scan`, `get` and `lookup` share.
 pub(crate) fn check_projection(
     attrs: &AttrColumns,
     schema: &crate::attrs::AttrSchema,

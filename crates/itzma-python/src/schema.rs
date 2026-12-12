@@ -6,7 +6,7 @@ use itzma_core::{AttrSchema, AttrType, Metric, Schema};
 use serde_json::Value;
 
 /// A typed schema. `attrs` maps field names to the type names `schema.json`
-/// uses (`bool`, `number`, `string`, `set<string>`, `set<number>`), and
+/// uses (`bool`, `number`, `string`, `set<string>`, `set<number>`, `geo_point`), and
 /// `indexed` names the fields that get an attribute index, each one in `attrs`.
 pub(crate) fn from_args(
     dim: usize,
@@ -24,7 +24,7 @@ pub(crate) fn from_args(
         let ty: AttrType = serde_json::from_value(Value::String(ty.clone())).map_err(|_| {
             format!(
                 "attribute {name:?}: unknown type {ty:?}: expected bool, number, string, \
-                 set<string> or set<number>"
+                 set<string>, set<number> or geo_point"
             )
         })?;
         fields = if indexed.contains(name) {

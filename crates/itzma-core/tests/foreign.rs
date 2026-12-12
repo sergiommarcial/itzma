@@ -146,18 +146,40 @@ async fn another_builds_index_magic_is_refused() {
 async fn a_manifest_at_a_wal_level_this_build_does_not_read_is_refused() {
     for b in cas_backends() {
         built(b.store.clone()).await;
-        manifest::update(&*b.store, "docs", |m| m.wal_format = 6)
-            .await
-            .unwrap();
+        manifest::update(&*b.store, "docs", |m| {
+            m.wal_format = itzma_core::wal::FORMAT_VERSION + 1
+        })
+        .await
+        .unwrap();
         let before = snapshot(&*b.store).await;
         let err = Namespace::open(b.store.clone(), "docs")
             .await
             .err()
             .unwrap();
         assert!(
-            matches!(err, ItzmaError::WalFormatTooNew { found: 6, .. }),
+            matches!(err, ItzmaError::WalFormatTooNew { found, .. } if found == itzma_core::wal::FORMAT_VERSION + 1),
             "{err:?}"
         );
         assert_untouched(&*b.store, &before).await;
     }
+}
+
+#[tokio::test]
+async fn reserved_wal_levels_are_refused_without_writing() {
+    let store = common::memory();
+    let ns = built(store.clone()).await;
+    for level in 6..12 {
+        let before = snapshot(&*store).await;
+        let err = ns.upgrade_wal_format(level).await.unwrap_err();
+        assert!(matches!(err, ItzmaError::UnsupportedFormat { version } if version == level));
+        assert_untouched(&*store, &before).await;
+    }
+
+    manifest::update(&*store, "docs", |m| m.wal_format = 6)
+        .await
+        .unwrap();
+    let before = snapshot(&*store).await;
+    let err = Namespace::open(store.clone(), "docs").await.err().unwrap();
+    assert!(matches!(err, ItzmaError::UnsupportedFormat { version: 6 }));
+    assert_untouched(&*store, &before).await;
 }

@@ -148,6 +148,7 @@ mod fetch;
 pub mod filter;
 mod gate;
 pub mod gc;
+pub mod geo;
 mod index;
 pub mod indexer;
 pub mod inspect;
@@ -200,12 +201,13 @@ pub use put::{
     DEFAULT_FALLBACK_MAX, DEFAULT_PART_SIZE, DEFAULT_STREAM_ABOVE, DEFAULT_UPLOAD_CONCURRENCY,
     MIN_PART_SIZE, UploadOptions,
 };
-pub use query::{DEFAULT_RERANK, QueryOptions};
+pub use query::{DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, QueryOptions};
 pub use recover::RecoverReport;
 pub use retrieval::{
-    DEFAULT_TRACE_IDS, DenseSource, DropReason, IndexLabel, SearchHit, SearchRequest,
-    SearchResponse, Snapshot, SourceLabel, SourceSpec, SourceStop, SourceTrace, SparseSource,
-    Stage, StageTrace, Trace, TraceLevel, TracedId, TracedIds,
+    DEFAULT_TRACE_IDS, DenseSource, DropReason, GeoDistance, GetOptions, GetResult, IndexLabel,
+    LookupOptions, LookupSource, MAX_GET_IDS, MAX_LOOKUP_VALUES, Record, SearchHit, SearchRequest,
+    SearchResponse, Snapshot, SourceLabel, SourcePlan, SourceSpec, SourceStop, SourceTrace,
+    SparseSource, Stage, StageTrace, Trace, TraceLevel, TracedId, TracedIds,
 };
 pub use search::Hit;
 pub use segment::Matrix;

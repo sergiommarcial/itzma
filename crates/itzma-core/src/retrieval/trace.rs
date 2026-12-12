@@ -52,6 +52,8 @@ pub struct SourceTrace {
     pub kept: u64,
     /// Why the source stopped.
     pub stop: SourceStop,
+    /// How the source searched.
+    pub plan: SourcePlan,
     /// Requests the engine sent for this source's objects. A
     /// [`CacheStore`](crate::CacheStore) hit counts; a decoded-cache hit
     /// sends nothing and counts nothing. Not part of the
@@ -84,6 +86,11 @@ pub enum SourceLabel {
     Tail,
     /// The exhaustive reference: every live record of the snapshot.
     Exhaustive,
+    /// A lookup by an indexed key field.
+    Lookup {
+        /// The field.
+        field: String,
+    },
 }
 
 impl SourceLabel {
@@ -121,6 +128,28 @@ pub enum DropReason {
     Pruned,
     /// Ranked below the page.
     OutsidePage,
+}
+
+/// How a source searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SourcePlan {
+    /// An indexed source whose attribute index resolved the filter to few
+    /// rows: it scored them directly, never reading its vector index.
+    FilterFirst {
+        /// The rows the attribute index resolved.
+        resolved: u64,
+    },
+    /// An indexed source that searched through its index, its candidates
+    /// pruned by the resolved rows when there were any.
+    Cursor {
+        /// The rows the attribute index resolved, if it resolved the filter.
+        resolved: Option<u64>,
+    },
+    /// A source read whole: a flat run, the tail, the exhaustive reference
+    /// or a lookup.
+    Flat,
 }
 
 /// Why a source stopped proposing.
@@ -212,6 +241,7 @@ pub(crate) struct SourceRecord {
     upfront: BTreeMap<DropReason, u64>,
     batches: Vec<BatchRecord>,
     stop: SourceStop,
+    plan: SourcePlan,
 }
 
 /// Per-source records of one attempt, in plan order.
@@ -239,6 +269,7 @@ impl Recorder {
                 upfront: BTreeMap::new(),
                 batches: Vec::new(),
                 stop: SourceStop::Exhausted,
+                plan: SourcePlan::Flat,
             })
             .collect();
     }
@@ -256,6 +287,13 @@ impl Recorder {
     pub(crate) fn batch(&self, at: usize, batch: BatchRecord) {
         if let Some(source) = self.lock().get_mut(at) {
             source.batches.push(batch);
+        }
+    }
+
+    /// How source `at` searched.
+    pub(crate) fn plan(&self, at: usize, plan: SourcePlan) {
+        if let Some(source) = self.lock().get_mut(at) {
+            source.plan = plan;
         }
     }
 
@@ -378,7 +416,9 @@ fn source_trace(
             }
             rows.push(row);
         }
-        if !record.replay {
+        // Filter-first scores every eligible row in one batch and stops
+        // there, whatever any bound says: nothing to replay.
+        if !record.replay || matches!(record.plan, SourcePlan::FilterFirst { .. }) {
             continue;
         }
         // The engine's own stopping rules, with the final bound for the live
@@ -412,6 +452,7 @@ fn source_trace(
         dropped,
         kept,
         stop,
+        plan: record.plan,
         requests,
         bytes,
         ids: cap.map(|cap| traced_ids(rows, cap)),

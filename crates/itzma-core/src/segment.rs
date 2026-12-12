@@ -32,7 +32,7 @@ pub(crate) use attr_rows::Stored;
 pub(crate) use columns::{Column, ColumnBlock, Field, Values};
 #[cfg(test)]
 pub(crate) use columns::{Texts, fields_of};
-pub(crate) use ranged::{DocWindow, Held, RangedSegment, WindowAttrs};
+pub(crate) use ranged::{DocWindow, Held, Located, RangedSegment, WindowAttrs};
 pub(crate) use v2::BLOCK_ROWS;
 pub(crate) use view::SegmentView;
 pub(crate) use writer::{AttrIn, Chunks, SegmentWriter, attr_json, encode_attr_block};
@@ -51,6 +51,7 @@ use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
 use crate::document::{Document, Schema};
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 
@@ -69,9 +70,6 @@ pub const FORMAT_VERSION: u32 = 3;
 pub const DEFAULT_FORMAT: u32 = 2;
 
 const MAGIC: [u8; 4] = *b"ITZS";
-/// Magic, version, dim, doc count, tombstone count.
-const FETCH_CONCURRENCY: usize = 16;
-
 /// The id of the segment covering WAL seqs `lo` through `hi`: both numbers
 /// zero-padded to 20 digits, so ids sort in range order.
 ///

@@ -127,7 +127,7 @@ pub(crate) fn classify(e: &Core) -> (Kind, Fields) {
             fields.push(("keys", Texts(keys.clone())));
             (kind, fields)
         }
-        Core::InvalidSchema(_) | Core::EmptyBatch | Core::InvalidKey(_) => {
+        Core::InvalidSchema(_) | Core::EmptyBatch | Core::InvalidKey(_) | Core::InvalidId(_) => {
             (Kind::InvalidInput, vec![])
         }
         Core::DimensionMismatch { expected, got } => (
@@ -306,6 +306,7 @@ mod tests {
                 keys: vec!["k".into()],
             },
             Core::InvalidSchema("s"),
+            Core::InvalidId("i"),
             Core::DimensionMismatch {
                 expected: 4,
                 got: 3,
@@ -426,6 +427,7 @@ mod tests {
         let expect = [
             (Core::EmptyBatch, Kind::InvalidInput),
             (Core::InvalidKey("k"), Kind::InvalidInput),
+            (Core::InvalidId("i"), Kind::InvalidInput),
             (Core::InvalidColumns("c"), Kind::InvalidInput),
             (Core::UnknownAttr { field: "f".into() }, Kind::InvalidAttrs),
             (Core::ManifestExists("a".into()), Kind::NamespaceExists),

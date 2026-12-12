@@ -48,6 +48,32 @@ pub struct SearchRequest {
     /// What to report about candidates. [`TraceLevel::Off`] by default.
     #[serde(default)]
     pub trace: TraceLevel,
+    /// Experimental. Give every hit its distance in metres from a point, as
+    /// [`SearchHit::geo_distance_m`]. Independent of any geo filter: a
+    /// request can filter one area and measure from another point.
+    #[serde(default)]
+    pub geo_distance: Option<GeoDistance>,
+}
+
+/// Which `geo_point` field to measure each hit's distance on, and from where.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GeoDistance {
+    /// The field, a declared `geo_point`.
+    pub field: String,
+    /// The point to measure from.
+    pub origin: crate::geo::GeoPoint,
+}
+
+impl GeoDistance {
+    /// Measure on `field` from `origin`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+        Self {
+            field: field.into(),
+            origin,
+        }
+    }
 }
 
 impl SearchRequest {
@@ -63,6 +89,13 @@ impl SearchRequest {
         Self::with_source(SourceSpec::Sparse(SparseSource { vector }), top_k)
     }
 
+    /// A search for the first `top_k` records holding one of `values` in the
+    /// indexed key `field`, in lookup order.
+    #[must_use]
+    pub fn lookup(field: impl Into<String>, values: &[&str], top_k: usize) -> Self {
+        Self::with_source(SourceSpec::Lookup(LookupSource::new(field, values)), top_k)
+    }
+
     fn with_source(source: SourceSpec, top_k: usize) -> Self {
         Self {
             top_k,
@@ -70,6 +103,7 @@ impl SearchRequest {
             filter: None,
             exhaustive: false,
             trace: TraceLevel::Off,
+            geo_distance: None,
         }
     }
 
@@ -94,6 +128,13 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`geo_distance`](Self::geo_distance).
+    #[must_use]
+    pub fn geo_distance(mut self, geo_distance: Option<GeoDistance>) -> Self {
+        self.geo_distance = geo_distance;
+        self
+    }
+
     /// Check everything that can be checked without a read, in the order
     /// `query_with` and `query_sparse` check it.
     pub(crate) fn check(&self, schema: &Schema) -> Result<()> {
@@ -108,6 +149,28 @@ impl SearchRequest {
                 dense.validate()?;
             }
             SourceSpec::Sparse(sparse) => sparse_query::validate(&sparse.vector, self.top_k)?,
+            SourceSpec::Lookup(lookup) => {
+                let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+                super::get::check_lookup(&schema.attrs, &lookup.field, &values)?;
+            }
+        }
+        if let Some(geo) = &self.geo_distance {
+            let ty = schema
+                .attrs
+                .get(&geo.field)
+                .ok_or_else(|| ItzmaError::UnknownAttr {
+                    field: geo.field.clone(),
+                })?;
+            if ty != crate::attrs::AttrType::GeoPoint {
+                return Err(ItzmaError::AttrTypeMismatch {
+                    field: geo.field.clone(),
+                    expected: crate::attrs::AttrType::GeoPoint.name(),
+                    found: ty.name(),
+                });
+            }
+            crate::geo::GeoPoint::new(geo.origin.lat, geo.origin.lon).map_err(|_| {
+                ItzmaError::InvalidQuery("geo distance: the origin is not a valid point")
+            })?;
         }
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
@@ -125,6 +188,31 @@ pub enum SourceSpec {
     Dense(DenseSource),
     /// Best sparse matches by dot product.
     Sparse(SparseSource),
+    /// Records holding one of these values in an indexed key field, in
+    /// lookup order; their hits carry no distance.
+    Lookup(LookupSource),
+}
+
+/// A lookup candidate source: an indexed `string` or `set<string>` field and
+/// the values to find, compared byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LookupSource {
+    /// The field.
+    pub field: String,
+    /// The values, in the order their records come back.
+    pub values: Vec<String>,
+}
+
+impl LookupSource {
+    /// A source for `values` of `field`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, values: &[&str]) -> Self {
+        Self {
+            field: field.into(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
 }
 
 /// A dense candidate source: the query vector and how hard the indexes work,
@@ -233,18 +321,30 @@ pub struct SearchHit {
     /// The record's id.
     pub id: String,
     /// Distance from the query: the metric's distance for a dense source, the
-    /// negated dot product for a sparse one. Lower is closer.
-    pub distance: f32,
+    /// negated dot product for a sparse one. Lower is closer. `None` for a
+    /// lookup hit, which has no distance.
+    pub distance: Option<f32>,
     /// The record's attributes, as stored at the snapshot.
     pub attrs: Option<serde_json::Value>,
+    /// With [`SearchRequest::geo_distance`], the hit's distance in metres
+    /// from its origin; `None` for a hit with no location, never 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_distance_m: Option<f64>,
 }
 
-impl From<SearchHit> for crate::search::Hit {
-    fn from(hit: SearchHit) -> Self {
-        Self {
-            id: hit.id,
-            distance: hit.distance,
-            attrs: hit.attrs,
+/// A search hit as a query's [`Hit`](crate::search::Hit): every hit but a
+/// lookup's, which has no distance and gives itself back.
+impl TryFrom<SearchHit> for crate::search::Hit {
+    type Error = SearchHit;
+
+    fn try_from(hit: SearchHit) -> std::result::Result<Self, SearchHit> {
+        match hit.distance {
+            Some(distance) => Ok(Self {
+                id: hit.id,
+                distance,
+                attrs: hit.attrs,
+            }),
+            None => Err(hit),
         }
     }
 }
@@ -253,9 +353,18 @@ impl From<crate::search::Hit> for SearchHit {
     fn from(hit: crate::search::Hit) -> Self {
         Self {
             id: hit.id,
-            distance: hit.distance,
+            distance: Some(hit.distance),
             attrs: hit.attrs,
+            geo_distance_m: None,
         }
+    }
+}
+
+impl SearchHit {
+    /// Fill in [`geo_distance_m`](Self::geo_distance_m) from `geo`.
+    pub(crate) fn measure(&mut self, geo: &GeoDistance) {
+        self.geo_distance_m = crate::geo::point_in(self.attrs.as_ref(), &geo.field)
+            .map(|point| crate::geo::distance_m(geo.origin, point));
     }
 }
 
@@ -401,8 +510,9 @@ mod tests {
         let response = SearchResponse {
             hits: vec![SearchHit {
                 id: "a".into(),
-                distance: 0.5,
+                distance: Some(0.5),
                 attrs: None,
+                geo_distance_m: Some(12.5),
             }],
             snapshot: Snapshot {
                 generation: 41,

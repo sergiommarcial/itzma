@@ -16,6 +16,13 @@ that section into the version's notes.
   snapshot for a dense or sparse source. Exhaustive mode scans live records
   within the read budget, and an optional trace reports candidate decisions.
 
+- Selective indexed filters can rank the matching rows first. Call
+  `get` by ID or `lookup` by indexed string or string-set value for exact
+  retrieval with a snapshot.
+- Experimental geographic points, radius and bounding-box filters, and
+  per-hit distance from an origin. Geographic namespaces use WAL gate 12
+  and typed segment column tag 5.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

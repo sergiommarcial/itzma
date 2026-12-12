@@ -13,6 +13,7 @@ import numpy as np
 
 from itzma._input import VectorLike
 from itzma.exceptions import InvalidInput, InvalidVector
+from itzma.geo import GeoPoint
 from itzma.predicate import Expr
 
 SearchTrace = Literal["off", "counts", "ids"]
@@ -56,6 +57,30 @@ class Sparse:
 
 
 @dataclass(frozen=True)
+class Lookup:
+    """Exact matches for an indexed string or string-set field."""
+
+    field: str
+    values: Sequence[str]
+
+    def _to_wire(self) -> dict[str, Any]:
+        if isinstance(self.values, str):
+            raise InvalidInput("lookup takes a list of values")
+        return {"lookup": {"field": self.field, "values": list(self.values)}}
+
+
+@dataclass(frozen=True)
+class GeoDistance:
+    """Measure each hit from an origin, using a geographic point field."""
+
+    field: str
+    origin: GeoPoint
+
+    def _to_wire(self) -> dict[str, Any]:
+        return {"field": self.field, "origin": self.origin.__itzma_attr__()}
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """The manifest generation and last WAL sequence read by the search."""
 
@@ -68,8 +93,9 @@ class SearchHit:
     """A matched record, with its distance and attributes."""
 
     id: str
-    distance: float
+    distance: float | None
     attrs: dict[str, Any] | None
+    geo_distance_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -85,7 +111,12 @@ class SearchResponse:
         raw = json.loads(text)
         return cls(
             hits=[
-                SearchHit(hit["id"], float(np.float32(hit["distance"])), hit["attrs"])
+                SearchHit(
+                    hit["id"],
+                    None if hit["distance"] is None else float(np.float32(hit["distance"])),
+                    hit["attrs"],
+                    hit.get("geo_distance_m"),
+                )
                 for hit in raw["hits"]
             ],
             snapshot=Snapshot(**raw["snapshot"]),
@@ -94,14 +125,15 @@ class SearchResponse:
 
 
 def _request_json(
-    source: Dense | Sparse,
+    source: Dense | Sparse | Lookup,
     top_k: int,
     filter: Expr | None,
     exhaustive: bool,
     trace: SearchTrace,
+    geo_distance: GeoDistance | None,
 ) -> str:
-    if not isinstance(source, (Dense, Sparse)):
-        raise InvalidInput("search takes a Dense or Sparse source")
+    if not isinstance(source, (Dense, Sparse, Lookup)):
+        raise InvalidInput("search takes a Dense, Sparse or Lookup source")
     if trace not in ("off", "counts", "ids"):
         raise InvalidInput(f"invalid search trace level {trace!r}")
     try:
@@ -114,6 +146,7 @@ def _request_json(
             "top_k": top_k,
             "filter": None if filter is None else filter.to_dict(),
             "exhaustive": exhaustive,
+            "geo_distance": None if geo_distance is None else geo_distance._to_wire(),
             "trace": {"ids": {"max_per_stage": 1000}} if trace == "ids" else trace,
         },
         allow_nan=False,

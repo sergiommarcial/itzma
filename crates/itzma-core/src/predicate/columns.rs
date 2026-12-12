@@ -36,7 +36,9 @@ impl Predicate {
             | Self::TextIn { field, .. }
             | Self::Contains { field, .. }
             | Self::ContainsAny { field, .. }
-            | Self::ContainsAll { field, .. } => {
+            | Self::ContainsAll { field, .. }
+            | Self::GeoRadius { field, .. }
+            | Self::GeoBox { field, .. } => {
                 out.insert(field);
             }
         }
@@ -119,6 +121,22 @@ impl Predicate {
             Self::ContainsAll { field, values } => {
                 sets(block, within, field, values, Quantifier::All)
             }
+            Self::GeoRadius {
+                field,
+                center,
+                radius_m,
+            } => points(block, within, field, |point| {
+                crate::geo::distance_m(*center, point) <= *radius_m
+            }),
+            Self::GeoBox {
+                field,
+                south,
+                west,
+                north,
+                east,
+            } => points(block, within, field, |point| {
+                crate::geo::in_box(point, *south, *west, *north, *east)
+            }),
             Self::IsEmpty(field) => with(block, field, |c| match &c.values {
                 Values::NumberSet { ends, .. } | Values::TextSet { ends, .. } => {
                     each_valued(block, within, c, |j| ends[j] == ends[j + 1])
@@ -258,6 +276,23 @@ fn set_rows(
     each_valued(block, within, column, |j| match how {
         Quantifier::Any => held.iter().any(|hits| has(hits, j)),
         Quantifier::All => held.iter().all(|hits| has(hits, j)),
+    })
+}
+
+fn points(
+    block: &ColumnBlock,
+    within: &Bitmap,
+    field: &str,
+    test: impl Fn(crate::geo::GeoPoint) -> bool,
+) -> Bitmap {
+    with(block, field, |column| match &column.values {
+        Values::Geo { lat, lon } => each_valued(block, within, column, |at| {
+            test(crate::geo::GeoPoint {
+                lat: lat.as_f64(at),
+                lon: lon.as_f64(at),
+            })
+        }),
+        _ => Bitmap::new(block.rows()),
     })
 }
 

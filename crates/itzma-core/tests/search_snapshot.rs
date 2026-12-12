@@ -122,7 +122,7 @@ fn assert_one_version(
         -doc.sparse.unwrap()[0].1
     };
     assert_eq!(
-        hit.distance.to_bits(),
+        hit.distance.unwrap().to_bits(),
         expected.to_bits(),
         "{what}: version {tag}"
     );
@@ -198,5 +198,39 @@ async fn a_merge_and_gc_between_retrieval_and_hydration_replan_the_whole_request
                 backend.name
             );
         }
+    }
+}
+
+/// A search for no hits still names its state; when the tail it reads for
+/// that is folded and fenced under it, it replans like any search, instead of
+/// failing on the fence.
+#[tokio::test]
+async fn a_search_for_no_hits_replans_over_a_fenced_tail() {
+    for backend in cas_backends() {
+        let (ns, faulty) = setup(backend.store.clone()).await;
+        ns.upsert(vec![vb()]).await.unwrap();
+        let store = backend.store.clone();
+        faulty.before_get("wal/00000000000000000002", async move {
+            let other = Namespace::open(store, "docs").await.unwrap();
+            other.compact(&TIGHT).await.unwrap();
+            other
+                .gc(&GcOptions {
+                    min_age: std::time::Duration::ZERO,
+                    fence_wal: true,
+                    ..GcOptions::default()
+                })
+                .await
+                .unwrap();
+        });
+        let response = ns
+            .search(&SearchRequest::dense(vec![0.0; DIM], 0))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", backend.name));
+        assert!(response.hits.is_empty());
+        assert_eq!(
+            response.snapshot.seq, 2,
+            "{}: the replanned state",
+            backend.name
+        );
     }
 }

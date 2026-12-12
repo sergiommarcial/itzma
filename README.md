@@ -215,6 +215,25 @@ print(response.snapshot, response.trace)
 Use `trace="ids"` to include a bounded list of candidate IDs alongside the
 counts. `AsyncNamespace.search` takes the same arguments.
 
+## Record lookup and geographic filters
+
+`get` returns live records by ID in the order requested. `lookup` finds live
+records by a string or string-set field declared as indexed. Lookup results
+follow the requested value order, then ID. Both return a snapshot and a list
+of missing IDs or values. Request vectors, sparse vectors, or a subset of
+attributes when needed. The asynchronous Python handle exposes the same
+methods.
+
+A geographic field is declared as `geo_point`. Filter it by a radius in
+metres or by an inclusive latitude–longitude box. A box whose west edge is
+greater than its east edge crosses the antimeridian. A missing point never
+matches those filters. Search can also report each hit's distance from a
+separate origin.
+
+Geographic points are experimental. They require WAL gate level 12.
+WAL objects keep versions 2–5, and typed segment format 3 stores points
+in column tag 5.
+
 ## Filtering
 
 Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Text`, `TextSet` or `NumberSet`. Writes are checked against the schema: an undeclared field is `UnknownAttr`, a wrong type `AttrTypeMismatch`. `null` is allowed for any field.
@@ -265,7 +284,7 @@ A document can carry a sparse vector beside its dense one: `Document::sparse`, a
 
 `Namespace::index_sparse(&IndexSparseOptions)` builds an inverted index per segment (`sparse-idx-<n>.bin`), so a query reads only its own terms' postings instead of every sparse vector. The answer is the same with or without it.
 
-A batch with a sparse vector is written as WAL version 4 (5 with a key), which needs the namespace at WAL level 5. New namespaces start there; an older one needs `upgrade_wal_format(5)`.
+A batch with a sparse vector is written as WAL version 4 (5 with a key), which needs the namespace at WAL level 5. An older namespace below level 5 needs `upgrade_wal_format(5)`.
 
 ## Compaction, garbage collection and maintenance
 
@@ -279,7 +298,7 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **`recover`** writes a new manifest for a namespace that lost its own, from `schema.json`, the segment names and the WAL. It refuses if a manifest exists, and stops with `Unrecoverable` and the keys to restore if a range has no readable copy. It does not restore indexes; run `index` and `index_sparse` again.
 
-**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 5 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
+**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 12 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
 
 ## Caching and read budgets
 

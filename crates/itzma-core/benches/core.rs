@@ -1256,6 +1256,77 @@ fn search(c: &mut Criterion, rt: &Runtime) {
     group.finish();
 }
 
+fn geographic_lookup(c: &mut Criterion, rt: &Runtime) {
+    use itzma_core::geo::GeoPoint;
+    use itzma_core::{GetOptions, IndexAttrsOptions};
+
+    let ns = OnceCell::new();
+    let open = || {
+        ns.get_or_init(|| {
+            rt.block_on(async {
+                let schema = Schema::new(DIM, Metric::L2).with_attrs(
+                    AttrSchema::new()
+                        .indexed_field("key", AttrType::Text)
+                        .field("loc", AttrType::GeoPoint),
+                );
+                let ns = Namespace::create(Arc::new(InMemory::new()), "geo", schema)
+                    .await
+                    .expect("create");
+                let mut docs = documents(&mut Rng(29), 0, 2 * BATCH);
+                for (index, doc) in docs.iter_mut().enumerate() {
+                    let key = if index < 8 { "coast" } else { "inland" };
+                    doc.attrs = Some(serde_json::json!({
+                        "key": key, "loc": {"lat": 0, "lon": if index < 8 { 179 } else { 0 }},
+                    }));
+                }
+                ns.upsert(docs).await.expect("upsert");
+                ns.upgrade_segment_format(3).await.expect("typed columns");
+                ns.compact(&CompactionOptions::default())
+                    .await
+                    .expect("compact");
+                ns.index(&IndexOptions::default().kind(IndexKind::Sq8).min_rows(1))
+                    .await
+                    .expect("index");
+                ns.index_attrs(&IndexAttrsOptions::default())
+                    .await
+                    .expect("index attrs");
+                ns
+            })
+        })
+    };
+    let mut group = c.benchmark_group("geo_lookup");
+    let probe = Rng(31).vector();
+    let center = GeoPoint::new(0.0, 179.0).expect("center");
+    let where_ = Predicate::And(vec![
+        Predicate::text("key", itzma_core::predicate::TextCompare::Eq, "coast"),
+        Predicate::geo_radius("loc", center, 120.0),
+    ]);
+    let filtered = QueryOptions::default().filter(Some(where_));
+    let options = GetOptions::default();
+    group.bench_function("filter_first", |b| {
+        let ns = open();
+        b.to_async(rt).iter(|| async {
+            black_box(ns.query_with(&probe, 10, &filtered).await.expect("query"))
+        });
+    });
+    group.bench_function("get", |b| {
+        let ns = open();
+        b.to_async(rt)
+            .iter(|| async { black_box(ns.get(&["doc-0"], &options).await.expect("get")) });
+    });
+    group.bench_function("lookup", |b| {
+        let ns = open();
+        b.to_async(rt).iter(|| async {
+            black_box(
+                ns.lookup("key", &["coast"], &options)
+                    .await
+                    .expect("lookup"),
+            )
+        });
+    });
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
     kernels(c);
     cpu(c);
@@ -1263,6 +1334,7 @@ fn benches(c: &mut Criterion) {
     upsert(c, &rt);
     query(c, &rt);
     search(c, &rt);
+    geographic_lookup(c, &rt);
     compact(c, &rt);
     sparse(c, &rt);
     filter(c, &rt);

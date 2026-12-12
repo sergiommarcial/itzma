@@ -45,13 +45,15 @@ use crate::cpu::{self, Cost, Lane};
 use crate::decoded::DecodedRef;
 use crate::document::Metric;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::index::{self, Algorithm, Candidate, Probe};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
+use crate::retrieval::eligible::{self, Ranked, Walk};
 use crate::retrieval::trace::{
-    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourceStop,
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
 };
 use crate::search::{self, Hit};
 use crate::segment::{self, Held, RangedSegment, SegmentView};
@@ -60,8 +62,6 @@ use crate::segment::{self, Held, RangedSegment, SegmentView};
 /// has measured one.
 pub const DEFAULT_RERANK: usize = 4;
 
-/// Requests in flight at once when a step fans out over blocks or ids.
-const FETCH_CONCURRENCY: usize = 16;
 /// How much bigger each batch a source is asked for grows, when it is still
 /// short of `top_k` live rows and the bound has not ruled out the rest.
 const WIDEN: usize = 8;
@@ -267,6 +267,32 @@ struct Indexed<'a> {
     /// once when the source opens. `None` when there is no filter, no
     /// attribute index for this segment, or the predicate did not resolve.
     attr_candidates: Option<Vec<u32>>,
+    /// Score `attr_candidates` directly and never read the vector index
+    ///: set when they are few.
+    filter_first: bool,
+}
+
+/// The most resolved rows an indexed source scores directly instead of
+/// searching its vector index. Measured on a 100,000-row segment
+/// of dimension 32 (`attr_index/first/`, 2026-11-24): filter-first was 17%
+/// faster at 2,000 rows and 40% slower at 5,000, so the crossover is near
+/// 3,000; this is that rounded down to a power of two. Wider vectors make
+/// scoring each row dearer and move it down.
+pub const FILTER_FIRST_MAX_ROWS: usize = 2_048;
+
+/// Under [`FILTER_FIRST_MAX_ROWS`], a source goes filter-first only when the
+/// filter is selective: its resolved rows are at most four times what the
+/// cursor proposes first, or at most one in `FILTER_FIRST_SELECTIVITY` of the
+/// segment's rows. A filter keeping 10% of a segment finds `top_k` matches
+/// in the cursor's first few batches, cheaper than scoring every match.
+pub(crate) const FILTER_FIRST_SELECTIVITY: usize = 16;
+
+/// Whether a source of `rows` rows whose filter resolved to `resolved` rows,
+/// proposing `first_batch` candidates first, goes filter-first.
+pub(crate) fn goes_filter_first(resolved: usize, rows: u64, first_batch: usize) -> bool {
+    let selective = resolved <= first_batch.saturating_mul(4)
+        || (resolved as u64).saturating_mul(FILTER_FIRST_SELECTIVITY as u64) <= rows;
+    resolved <= FILTER_FIRST_MAX_ROWS && selective
 }
 
 /// Where a hit's attributes are: already in memory, in the data object, or
@@ -472,12 +498,20 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'
                 }
                 _ => None,
             };
+            let first_batch = match q.options.rerank {
+                Some(rerank) => rerank.saturating_mul(q.top_k),
+                None => usize::MAX,
+            };
+            let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
+                goes_filter_first(rows.len(), segment.doc_count(), first_batch)
+            });
             Ok(vec![(
                 Source::Indexed(Box::new(Indexed {
                     segment,
                     algorithm,
                     index_path: index::index_path(q.namespace, id, generation),
                     attr_candidates,
+                    filter_first,
                 })),
                 1,
             )])
@@ -530,6 +564,22 @@ async fn search_indexed(
     source: &Indexed<'_>,
     bound: &crate::bound::Bound,
 ) -> Result<Vec<Scored>> {
+    if let Some(recorder) = q.trace {
+        let resolved = source
+            .attr_candidates
+            .as_ref()
+            .map(|rows| rows.len() as u64);
+        recorder.plan(
+            at,
+            match (source.filter_first, resolved) {
+                (true, Some(resolved)) => SourcePlan::FilterFirst { resolved },
+                _ => SourcePlan::Cursor { resolved },
+            },
+        );
+    }
+    if source.filter_first {
+        return search_eligible(q, sources, at, source, bound).await;
+    }
     let rows = source.segment.doc_count();
     let probe = Probe {
         store: q.store,
@@ -613,6 +663,66 @@ async fn search_indexed(
         }
         n = n.saturating_mul(WIDEN);
     }
+}
+
+/// The distance of the `top_k`-th live row, once there are that many.
+fn kth(live: &[Scored], top_k: usize) -> Option<f32> {
+    top_k
+        .checked_sub(1)
+        .and_then(|k| live.get(k))
+        .map(|s| s.distance)
+}
+
+/// Filter-first: rank the rows the attribute index resolved by
+/// their exact distance, then walk that ranking, shadow check and predicate
+/// first, until `top_k` match and the next row is strictly farther (ties are
+/// kept: they can still win on id). Attributes, the expensive part when
+/// they are heavy, are fetched only down the ranking, a chunk at a time. The
+/// vector index is never read, and the source is exhausted after.
+async fn search_eligible(
+    q: &Query<'_>,
+    sources: &[Source<'_>],
+    at: usize,
+    source: &Indexed<'_>,
+    bound: &crate::bound::Bound,
+) -> Result<Vec<Scored>> {
+    let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
+    let (ids, vectors) = futures::try_join!(
+        source.segment.ids_of(&rows),
+        source.segment.vectors_of(&rows)
+    )?;
+    let ranked = eligible::rank(
+        rows.into_iter()
+            .zip(ids)
+            .enumerate()
+            .map(|(i, (row, id))| Ranked {
+                distance: search::distance(q.metric, q.vector, vectors.row(i)),
+                row,
+                id,
+            })
+            .collect(),
+    );
+    let mut traced = q.trace.map(|_| Vec::new());
+    let mut live: Vec<Scored> = Vec::new();
+    let mut walk = Walk::new(q.top_k);
+    while let Some(range) = walk.next(&ranked, kth(&live, q.top_k)) {
+        let chunk = &ranked[range];
+        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
+        let shadow = unshadowed(sources, at, &ids).await?;
+        let kept = eligible::unshadowed_of(chunk, shadow, &mut traced);
+        for passed in eligible::passing(&source.segment, q.filter(), &kept, &mut traced).await? {
+            let entry = kept[passed.at];
+            live.push(Scored {
+                distance: entry.distance,
+                id: entry.id.clone(),
+                source: at,
+                attrs: passed.attrs.map_or(Attrs::Row(entry.row), Attrs::Have),
+            });
+        }
+    }
+    eligible::finish(q.trace, at, traced);
+    bound.offer(&live.iter().map(|s| s.distance).collect::<Vec<_>>());
+    Ok(live)
 }
 
 /// The shadow check, the predicate, and the exact rerank for one batch of
@@ -1500,6 +1610,7 @@ mod tests {
             algorithm: &bounded,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
         let options = QueryOptions::default();
         let recorder = Recorder::new(crate::retrieval::TraceLevel::Counts);
@@ -1530,6 +1641,7 @@ mod tests {
             algorithm: &stub,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
 
         // The documents have no attributes, so no one of them is `x = true`.
@@ -1646,6 +1758,7 @@ mod tests {
             algorithm: &counting,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 5;
@@ -1794,6 +1907,7 @@ mod tests {
             algorithm: &dishonest,
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
+            filter_first: false,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 3; // more than the dishonest cursor will ever truly deliver

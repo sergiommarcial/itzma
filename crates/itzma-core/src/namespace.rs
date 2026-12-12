@@ -10,6 +10,7 @@
 //! manifest is never cached, so this changes nothing about write-then-query
 //! visibility.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,6 +39,7 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions};
 use crate::retrieval::tally_store::{PathTally, TallyStore};
 use crate::retrieval::trace::Recorder;
 use crate::retrieval::{
@@ -880,12 +882,7 @@ impl Namespace {
     /// - [`ItzmaError::ManifestContention`] after 32 lost rounds.
     /// - Anything [`manifest::load`] can return.
     pub async fn upgrade_wal_format(&self, level: u32) -> Result<()> {
-        if level > wal::FORMAT_VERSION {
-            return Err(ItzmaError::WalFormatTooNew {
-                found: level,
-                supported: wal::FORMAT_VERSION,
-            });
-        }
+        wal::check_level(level)?;
         manifest::update_if(&*self.store, &self.id, |m| {
             if m.wal_format >= level {
                 return false;
@@ -1979,6 +1976,9 @@ impl Namespace {
         let [source] = request.sources.as_slice() else {
             return Err(ItzmaError::InvalidQuery("search takes one source"));
         };
+        if let SourceSpec::Lookup(lookup) = source {
+            return self.search_lookup(request, lookup).await;
+        }
         let tracing = (request.trace != TraceLevel::Off).then(|| {
             let paths = Arc::new(PathTally::default());
             let store = TallyStore::new(Arc::clone(&self.query_store), Arc::clone(&paths));
@@ -2028,9 +2028,104 @@ impl Namespace {
         let trace = tracing.map(|(paths, _, recorder)| {
             recorder.finish(request.top_k, &hits, snapshot, attempts, &paths, &self.id)
         });
+        let mut hits: Vec<SearchHit> = hits.into_iter().map(SearchHit::from).collect();
+        if let Some(geo) = &request.geo_distance {
+            hits.iter_mut().for_each(|hit| hit.measure(geo));
+        }
         Ok(SearchResponse {
-            hits: hits.into_iter().map(SearchHit::from).collect(),
+            hits,
             snapshot,
+            trace,
+        })
+    }
+
+    /// A `search` whose source is a lookup: the lookup's records in its
+    /// order, the request's filter applied to them like to any source, cut
+    /// at `top_k`. `exhaustive` changes nothing: a lookup is exact already.
+    async fn search_lookup(
+        &self,
+        request: &SearchRequest,
+        lookup: &crate::retrieval::LookupSource,
+    ) -> Result<SearchResponse> {
+        let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+        let counted = (request.trace != TraceLevel::Off).then(|| {
+            let paths = Arc::new(PathTally::default());
+            (
+                TallyStore::new(Arc::clone(&self.query_store), paths.clone()),
+                paths,
+            )
+        });
+        let traced = counted
+            .as_ref()
+            .map(|(store, paths)| (store as &dyn ObjectStore, &**paths));
+        let (got, attempts) = self
+            .lookup_attempts(&lookup.field, &values, &LookupOptions::default(), traced)
+            .await?;
+        let mut rows = Vec::new();
+        let mut hits = Vec::new();
+        for record in got.records {
+            let eligible = request
+                .filter
+                .as_ref()
+                .is_none_or(|p| p.matches(record.attrs.as_ref()));
+            rows.push(crate::retrieval::trace::RowRecord {
+                id: record.id.clone(),
+                reason: (!eligible).then_some(crate::retrieval::DropReason::Ineligible),
+                distance: None,
+            });
+            if eligible && hits.len() < request.top_k {
+                let mut hit = SearchHit {
+                    id: record.id,
+                    distance: None,
+                    attrs: record.attrs,
+                    geo_distance_m: None,
+                };
+                if let Some(geo) = &request.geo_distance {
+                    hit.measure(geo);
+                }
+                hits.push(hit);
+            }
+        }
+        let trace = (request.trace != TraceLevel::Off).then(|| {
+            let recorder = Recorder::new(request.trace);
+            recorder.begin(
+                vec![crate::retrieval::SourceLabel::Lookup {
+                    field: lookup.field.clone(),
+                }],
+                false,
+            );
+            recorder.batch(
+                0,
+                crate::retrieval::trace::BatchRecord {
+                    rows,
+                    rest_lower_bound: None,
+                    exhausted: true,
+                },
+            );
+            // The page's cut is by position; the trace's page stage reads
+            // only the ids and the count.
+            let page: Vec<Hit> = hits
+                .iter()
+                .map(|hit| Hit {
+                    id: hit.id.clone(),
+                    distance: 0.0,
+                    attrs: None,
+                })
+                .collect();
+            recorder.finish(
+                request.top_k,
+                &page,
+                got.snapshot,
+                attempts,
+                counted
+                    .as_ref()
+                    .map_or(&PathTally::default(), |(_, paths)| &**paths),
+                &self.id,
+            )
+        });
+        Ok(SearchResponse {
+            hits,
+            snapshot: got.snapshot,
             trace,
         })
     }
@@ -2050,6 +2145,9 @@ impl Namespace {
                 },
                 SourceSpec::Sparse(source) => {
                     exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&source.vector)))
+                }
+                SourceSpec::Lookup(_) => {
+                    return Err(ItzmaError::InvalidQuery("lookup is already exact"));
                 }
             });
             let open = scan::merge::Open {
@@ -2097,6 +2195,171 @@ impl Namespace {
                 let options = SparseQueryOptions::default().filter(request.filter.clone());
                 self.sparse_once(&source.vector, request.top_k, &options, read, tail)
                     .await
+            }
+            SourceSpec::Lookup(_) => Err(ItzmaError::InvalidQuery("lookup uses its own read plan")),
+        }
+    }
+
+    /// The live records with these ids, newest version first, at one
+    /// snapshot.
+    ///
+    /// Each id is looked up newest source first: the WAL tail, then the live
+    /// segments from newest to oldest, through each segment's Bloom filter
+    /// and one id block, stopping at the first source that holds it as a
+    /// document (returned) or a tombstone (missing). Records come back in the
+    /// order asked; an id asked twice comes back twice.
+    ///
+    /// # Errors
+    ///
+    /// Before any read: [`ItzmaError::InvalidQuery`] for more than
+    /// [`MAX_GET_IDS`](crate::MAX_GET_IDS) ids or for projected fields on a
+    /// namespace with no attribute schema, [`ItzmaError::InvalidId`] for an
+    /// id a write would refuse, [`ItzmaError::UnknownAttr`] for a projected
+    /// field the schema does not declare. Then the read errors of a query.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() -> itzma_core::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use itzma_core::{Document, GetOptions, Metric, Namespace, Schema};
+    /// use object_store::memory::InMemory;
+    ///
+    /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2)).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// let got = ns.get(&["a", "b"], &GetOptions::default()).await?;
+    /// assert_eq!(got.records[0].id, "a");
+    /// assert_eq!(got.missing, ["b"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get(&self, ids: &[&str], options: &GetOptions) -> Result<GetResult> {
+        get::check_ids(ids)?;
+        scan::check_projection(&options.attrs, &self.schema.attrs)?;
+        let wanted = ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>();
+        let attempt = self
+            .get_attempts(&get::Wanted::Ids(&wanted), options, None)
+            .await?;
+        let mut records = Vec::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            match attempt.found.get(id) {
+                Some(get::Found::Doc(record)) => records.push(record.clone()),
+                _ => missing.push(id.to_owned()),
+            }
+        }
+        Ok(GetResult {
+            records,
+            missing,
+            snapshot: attempt.snapshot,
+        })
+    }
+
+    /// The live records holding one of `values` in `field`, an indexed
+    /// `string` or `set<string>` attribute, at one snapshot.
+    ///
+    /// Exact and byte for byte: case folding and normalization are the
+    /// application's, which stores a normalized key beside the display
+    /// value. Keys are not unique: every live record holding a value comes
+    /// back, ordered by the value's position in `values`, then by id; a
+    /// record holding two of the values comes back once, under the first.
+    /// The newest version of a record decides, so a key changed by an update
+    /// no longer finds the record and a deleted record is never found.
+    /// `missing` lists the values that found nothing, as often as they were
+    /// asked. No values read no segment and find nothing.
+    ///
+    /// # Errors
+    ///
+    /// Before any read: [`ItzmaError::UnknownAttr`] for an undeclared field
+    /// or a projected field the schema does not declare,
+    /// [`ItzmaError::InvalidQuery`] for a field that is not an indexed
+    /// `string` or `set<string>`, or for more than
+    /// [`MAX_LOOKUP_VALUES`](crate::MAX_LOOKUP_VALUES) values. Then the read
+    /// errors of [`get`](Self::get).
+    pub async fn lookup(
+        &self,
+        field: &str,
+        values: &[&str],
+        options: &LookupOptions,
+    ) -> Result<GetResult> {
+        get::check_lookup(&self.schema.attrs, field, values)?;
+        scan::check_projection(&options.attrs, &self.schema.attrs)?;
+        let (result, _) = self.lookup_attempts(field, values, options, None).await?;
+        Ok(result)
+    }
+
+    async fn lookup_attempts(
+        &self,
+        field: &str,
+        values: &[&str],
+        options: &LookupOptions,
+        traced: Option<(&dyn ObjectStore, &PathTally)>,
+    ) -> Result<(GetResult, u32)> {
+        let full = options.clone().attrs(scan::AttrColumns::All);
+        let attempt = self
+            .get_attempts(&get::Wanted::Lookup { field, values }, &full, traced)
+            .await?;
+        let (records, missing) = get::lookup_answer(attempt.found, field, values, &options.attrs);
+        Ok((
+            GetResult {
+                records,
+                missing,
+                snapshot: attempt.snapshot,
+            },
+            attempt.attempts,
+        ))
+    }
+
+    async fn get_attempts(
+        &self,
+        wanted: &get::Wanted<'_>,
+        options: &GetOptions,
+        traced: Option<(&dyn ObjectStore, &PathTally)>,
+    ) -> Result<GetAttempt> {
+        let decoded = self.decoded();
+        let store = traced.map_or(&*self.query_store, |(store, _)| store);
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        let mut attempts = 1;
+        loop {
+            let mut reader = self.reader(&budget);
+            reader.query_store = store;
+            if let Some((_, paths)) = traced {
+                paths.reset();
+            }
+            let seq = AtomicU64::new(0);
+            let tail = async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok(state.layer.clone())
+            };
+            let open = get::GetOpen {
+                store,
+                namespace: &self.id,
+                dim: self.schema.dim,
+                budget: &budget,
+                policy: &self.read_policy,
+                decoded: decoded.as_ref(),
+                options,
+            };
+            match get::run_wanted(&open, &plan.manifest, tail, wanted).await {
+                Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    plan = self.views.replan(&self.reader(&budget), &plan, err).await?;
+                    attempts += 1;
+                }
+                result => {
+                    return Ok(GetAttempt {
+                        found: result?,
+                        snapshot: Snapshot {
+                            generation: plan.manifest.generation,
+                            seq: seq.load(Ordering::Relaxed),
+                        },
+                        attempts,
+                    });
+                }
             }
         }
     }
@@ -2376,6 +2639,12 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
 fn has_sparse(ops: &[WalOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()))
+}
+
+struct GetAttempt {
+    found: BTreeMap<String, get::Found>,
+    snapshot: Snapshot,
+    attempts: u32,
 }
 
 /// Storage and tracing borrowed by one read attempt.

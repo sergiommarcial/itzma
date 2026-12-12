@@ -41,6 +41,10 @@ pub enum AttrType {
     /// An array of numbers, matched as a set.
     #[serde(rename = "set<number>")]
     NumberSet,
+    /// Experimental. A point on the sphere, `{"lat": <number>, "lon": <number>}` with
+    /// exactly those keys. Never indexed.
+    #[serde(rename = "geo_point")]
+    GeoPoint,
 }
 
 impl AttrType {
@@ -52,6 +56,7 @@ impl AttrType {
             Self::Text => "string",
             Self::TextSet => "set<string>",
             Self::NumberSet => "set<number>",
+            Self::GeoPoint => "geo_point",
         }
     }
 }
@@ -260,6 +265,14 @@ impl AttrSchema {
                 "attribute field names must match [A-Za-z0-9_]{1,64}",
             ));
         }
+        if fields
+            .values()
+            .any(|decl| decl.indexed && decl.ty == AttrType::GeoPoint)
+        {
+            return Err(ItzmaError::InvalidSchema(
+                "a geo_point field cannot be indexed because geographic indexing is unavailable",
+            ));
+        }
         Ok(())
     }
 
@@ -306,6 +319,20 @@ fn check_value(field: &str, ty: AttrType, value: &Value) -> Result<()> {
         (AttrType::NumberSet, Value::Array(items)) => {
             check_len(items)?;
             items.iter().all(Value::is_number)
+        }
+        (AttrType::GeoPoint, Value::Object(map)) => {
+            match (map.len(), map.get("lat"), map.get("lon")) {
+                (2, Some(Value::Number(lat)), Some(Value::Number(lon))) => {
+                    let (Some(lat), Some(lon)) = (lat.as_f64(), lon.as_f64()) else {
+                        return Err(ItzmaError::InvalidAttrs(
+                            "a geo point's numbers must be finite",
+                        ));
+                    };
+                    crate::geo::GeoPoint::new(lat, lon)?;
+                    true
+                }
+                _ => false,
+            }
         }
         _ => false,
     };

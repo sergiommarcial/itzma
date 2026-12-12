@@ -275,29 +275,36 @@ pub async fn load(store: &dyn ObjectStore, namespace: &str) -> Result<(Manifest,
         version: result.meta.version.clone(),
     };
     let bytes = result.bytes().await?;
-    let manifest: Manifest =
-        serde_json::from_slice(&bytes).map_err(|source| ItzmaError::Serde {
-            path: path.to_string(),
-            source,
-        })?;
-    if manifest.format_version != FORMAT_VERSION {
+    let manifest = decode_checked(&path, &bytes)?;
+    Ok((manifest, version))
+}
+
+/// Apply format gates before decoding fields a newer build may have added.
+fn decode_checked(path: &Path, bytes: &[u8]) -> Result<Manifest> {
+    let serde = |source| ItzmaError::Serde {
+        path: path.to_string(),
+        source,
+    };
+    #[derive(Deserialize)]
+    struct Levels {
+        format_version: u32,
+        wal_format: u32,
+    }
+    let levels: Levels = serde_json::from_slice(bytes).map_err(serde)?;
+    if levels.format_version != FORMAT_VERSION {
         return Err(ItzmaError::UnsupportedFormat {
-            version: manifest.format_version,
+            version: levels.format_version,
         });
     }
-    if manifest.wal_format > wal::FORMAT_VERSION {
-        return Err(ItzmaError::WalFormatTooNew {
-            found: manifest.wal_format,
-            supported: wal::FORMAT_VERSION,
-        });
-    }
+    wal::check_level(levels.wal_format)?;
+    let manifest: Manifest = serde_json::from_slice(bytes).map_err(serde)?;
     if manifest.segment_format > segment::FORMAT_VERSION {
         return Err(ItzmaError::SegmentFormatTooNew {
             found: manifest.segment_format,
             supported: segment::FORMAT_VERSION,
         });
     }
-    Ok((manifest, version))
+    Ok(manifest)
 }
 
 /// Atomically change the manifest, unless the closure declines.
@@ -437,6 +444,19 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_newer_wal_level_is_refused_before_the_schema_is_parsed() {
+        let mut json =
+            serde_json::to_value(Manifest::new(Schema::new(2, crate::Metric::L2))).unwrap();
+        json["wal_format"] = 99.into();
+        json["schema"]["attrs"] = serde_json::json!({"where": "geo_polygon_from_the_future"});
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let err = decode_checked(&manifest_path("docs"), &bytes).unwrap_err();
+        assert!(
+            matches!(err, ItzmaError::WalFormatTooNew { found: 99, .. }),
+            "{err:?}"
+        );
+    }
     #[test]
     fn a_fresh_manifest_has_an_empty_attr_indexes_map() {
         let m = Manifest::new(Schema::new(3, crate::document::Metric::L2));

@@ -181,6 +181,7 @@ impl Predicate {
                     }
                 })
             }),
+            Self::GeoRadius { .. } | Self::GeoBox { .. } => Tri::Maybe,
             Self::IsEmpty(field) => with(block, field, |e| match e.stats {
                 ZoneStats::NumberSet { empties, .. } | ZoneStats::TextSet { empties, .. } => {
                     count_verdict(usize::from(empties), block.rows)

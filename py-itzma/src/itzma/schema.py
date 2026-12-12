@@ -24,6 +24,7 @@ class AttrType(str, Enum):
     STRING = "string"
     SET_STRING = "set<string>"
     SET_NUMBER = "set<number>"
+    GEO_POINT = "geo_point"
 
 
 @dataclass(frozen=True)

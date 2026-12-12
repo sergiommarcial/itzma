@@ -40,20 +40,20 @@ use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
+use crate::retrieval::eligible::{self, Ranked, Walk, dropped};
 use crate::retrieval::trace::{
-    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourceStop,
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
 };
 use crate::search::Hit;
 use crate::segment::{Held, RangedSegment};
 use crate::sparse;
+use crate::sparse::SparseRows;
 use crate::sparse_index::{self, TermDirectory};
-
-/// Requests in flight at once when a step fans out over segments or ids.
-const FETCH_CONCURRENCY: usize = 16;
 
 /// Settings for [`Namespace::query_sparse`](crate::Namespace::query_sparse).
 ///
@@ -182,6 +182,7 @@ enum Source<'a> {
 }
 
 struct Indexed<'a> {
+    id: &'a str,
     segment: RangedSegment<'a>,
     index_path: Path,
     dir: Arc<TermDirectory>,
@@ -189,6 +190,9 @@ struct Indexed<'a> {
     /// once when the source opens. `None` when there is no filter, no
     /// attribute index for this segment, or the predicate did not resolve.
     attr_candidates: Option<Vec<u32>>,
+    /// Score `attr_candidates` directly and never read the postings
+    ///: set when they are few.
+    filter_first: bool,
 }
 
 /// Where a hit's attributes are: already in memory, or in the data object.
@@ -353,11 +357,16 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Source<'a>> {
                 }
                 _ => None,
             };
+            let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
+                crate::query::goes_filter_first(rows.len(), segment.doc_count(), q.top_k)
+            });
             Ok(Source::Indexed(Box::new(Indexed {
+                id,
                 segment,
                 index_path,
                 dir,
                 attr_candidates,
+                filter_first,
             })))
         }
         Step::Flat(ids) => Ok(Source::Flat(Arc::new(
@@ -397,6 +406,22 @@ async fn evaluate_indexed(
     source: &Indexed<'_>,
     weights: &HashMap<u32, f32>,
 ) -> Result<Vec<Scored>> {
+    if let Some(recorder) = q.trace {
+        let resolved = source
+            .attr_candidates
+            .as_ref()
+            .map(|rows| rows.len() as u64);
+        recorder.plan(
+            at,
+            match (source.filter_first, resolved) {
+                (true, Some(resolved)) => SourcePlan::FilterFirst { resolved },
+                _ => SourcePlan::Cursor { resolved },
+            },
+        );
+    }
+    if source.filter_first {
+        return evaluate_eligible(q, sources, at, source, weights).await;
+    }
     // Ascending term id, not the map's order: a row's score is summed in the
     // order its terms' postings come, float addition is not associative, and
     // a `HashMap`'s order changes from run to run. Ascending is the order of
@@ -538,15 +563,75 @@ async fn evaluate_indexed(
     Ok(kept)
 }
 
-/// Record a row dropped for `reason` when tracing.
-fn dropped(traced: &mut Option<Vec<RowRecord>>, id: &str, reason: DropReason) {
-    if let Some(traced) = traced {
-        traced.push(RowRecord {
-            id: id.to_owned(),
-            reason: Some(reason),
-            distance: None,
-        });
+/// Filter-first: score every row the attribute index resolved
+/// from its own sparse vector, never reading the postings, then walk that
+/// ranking (shadow check, predicate) until `top_k` match and the next row
+/// scores strictly less; attributes are fetched only down the ranking. A row
+/// sharing no term with the query is not a candidate, as on every sparse
+/// path.
+async fn evaluate_eligible(
+    q: &Query<'_>,
+    sources: &[Source<'_>],
+    at: usize,
+    source: &Indexed<'_>,
+    weights: &HashMap<u32, f32>,
+) -> Result<Vec<Scored>> {
+    let mut traced: Option<Vec<RowRecord>> = q.trace.map(|_| Vec::new());
+    let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
+    let sparse_rows = async {
+        match SparseRows::open(
+            q.store,
+            q.namespace,
+            source.id,
+            source.segment.doc_count(),
+            q.budget,
+        )
+        .await?
+        {
+            Some(sparse_rows) => sparse_rows.rows_at(&rows).await,
+            None => Ok(vec![None; rows.len()]),
+        }
+    };
+    let (ids, terms) = futures::try_join!(source.segment.ids_of(&rows), sparse_rows)?;
+    let ranked = eligible::rank(
+        rows.iter()
+            .zip(ids)
+            .zip(terms)
+            .filter_map(|((&row, id), terms)| {
+                let score = score(weights, terms.as_ref()?)?;
+                Some(Ranked {
+                    distance: -score,
+                    row,
+                    id,
+                })
+            })
+            .collect(),
+    );
+    let mut kept: Vec<Scored> = Vec::new();
+    let mut walk = Walk::new(q.top_k);
+    while let Some(range) = walk.next(
+        &ranked,
+        q.top_k
+            .checked_sub(1)
+            .and_then(|k| kept.get(k))
+            .map(|s| s.distance),
+    ) {
+        let chunk = &ranked[range];
+        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
+        let live = unshadowed(sources, at, &ids).await?;
+        let survivors = eligible::unshadowed_of(chunk, live, &mut traced);
+        for passed in eligible::passing(&source.segment, q.filter, &survivors, &mut traced).await? {
+            let entry = survivors[passed.at];
+            kept.push(Scored {
+                distance: entry.distance,
+                id: entry.id.clone(),
+                source: at,
+                attrs: passed.attrs.map_or(Attrs::Row(entry.row), Attrs::Have),
+            });
+        }
     }
+    eligible::finish(q.trace, at, traced);
+    Ok(kept)
 }
 
 /// Sum `weight * doc_weight` per row over every term's postings, in the

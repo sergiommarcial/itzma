@@ -191,6 +191,7 @@ pub(crate) fn defaults() -> Value {
         "filter": serde_json::to_value(FilterOptions::default()).unwrap_or_default(),
         "index": serde_json::to_value(IndexOptions::default()).unwrap_or_default(),
         "index_sparse": serde_json::to_value(IndexSparseOptions::default()).unwrap_or_default(),
+        "get": serde_json::to_value(itzma_core::GetOptions::default()).unwrap_or_default(),
         "index_attrs": serde_json::to_value(IndexAttrsOptions::default()).unwrap_or_default(),
         "scan": {
             "batch_rows": itzma_core::scan::DEFAULT_SCAN_BATCH_ROWS,

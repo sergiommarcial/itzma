@@ -25,10 +25,18 @@ from itzma.reports import (
     MaintenanceReport,
     parse_maintenance,
 )
-from itzma.results import FilterPage, Hits
+from itzma.results import FilterPage, GetResult, Hits
 from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
-from itzma.search import Dense, SearchResponse, SearchTrace, Sparse, _request_json
+from itzma.search import (
+    Dense,
+    GeoDistance,
+    Lookup,
+    SearchResponse,
+    SearchTrace,
+    Sparse,
+    _request_json,
+)
 from itzma.store import Cache, FetchPolicy, Store
 
 
@@ -86,6 +94,29 @@ def _sparse_options(filter: Expr | None) -> str:
 
 def _filter_options(limit: int, after: str | None) -> str:
     return json.dumps({"limit": limit, "after": after})
+
+
+def _get_options(
+    attrs: bool | Sequence[str],
+    vectors: bool,
+    sparse: bool,
+) -> str:
+    if isinstance(attrs, str):
+        raise InvalidQuery("attrs takes True, False or a list of field names, not one string")
+    wire: Any = "All" if attrs is True else "None" if attrs is False else {"Fields": list(attrs)}
+    return json.dumps(
+        {
+            "attrs": wire,
+            "vectors": vectors,
+            "sparse": sparse,
+        }
+    )
+
+
+def _keys(what: str, values: Iterable[str]) -> list[str]:
+    if isinstance(values, str):
+        raise InvalidInput(f"{what} takes a list, not one string")
+    return list(values)
 
 
 def _index_options(kind: str, min_rows: int, nlist: int | None, rebuild: bool) -> str:
@@ -427,15 +458,16 @@ class Namespace(_Handle):
 
     def search(
         self,
-        source: Dense | Sparse,
+        source: Dense | Sparse | Lookup,
         top_k: int = 10,
         *,
         filter: Expr | None = None,
         exhaustive: bool = False,
         trace: SearchTrace = "off",
+        geo_distance: GeoDistance | None = None,
     ) -> SearchResponse:
         """Search one source and return its hits, snapshot, and optional trace."""
-        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace)
+        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace, geo_distance)
         return SearchResponse._from_json(self._handle().search(request))
 
     def query_sparse(
@@ -465,6 +497,36 @@ class Namespace(_Handle):
         """Build and publish an index for each live segment that has none."""
         options = _index_options(kind, min_rows, nlist, rebuild)
         return IndexReport(**json.loads(self._handle().index(options)))
+
+    def get(
+        self,
+        ids: Iterable[str],
+        *,
+        attrs: bool | Sequence[str] = True,
+        vectors: bool = False,
+        sparse: bool = False,
+    ) -> GetResult:
+        """The live records with these ids (at most 1,000), newest version
+        winning, in the order asked; ids with none are in ``missing``.
+        ``attrs`` is ``True`` (all), ``False`` (none) or field names."""
+        options = _get_options(attrs, vectors, sparse)
+        return GetResult._from_json(self._handle().get(_keys("get", ids), options))
+
+    def lookup(
+        self,
+        field: str,
+        values: Iterable[str],
+        *,
+        attrs: bool | Sequence[str] = True,
+        vectors: bool = False,
+        sparse: bool = False,
+    ) -> GetResult:
+        """The live records whose indexed string (or string set) ``field``
+        equals one of ``values`` (at most 1,000), by value asked then id;
+        values matching nothing are in ``missing``. Exact, read through
+        attribute indexes where ``index_attrs`` built them."""
+        options = _get_options(attrs, vectors, sparse)
+        return GetResult._from_json(self._handle().lookup(field, _keys("lookup", values), options))
 
     def index_attrs(self, *, rebuild: bool = False) -> IndexAttrsReport:
         """Build and publish an attribute index for each segment, over the
@@ -688,15 +750,16 @@ class AsyncNamespace(_Handle):
 
     async def search(
         self,
-        source: Dense | Sparse,
+        source: Dense | Sparse | Lookup,
         top_k: int = 10,
         *,
         filter: Expr | None = None,
         exhaustive: bool = False,
         trace: SearchTrace = "off",
+        geo_distance: GeoDistance | None = None,
     ) -> SearchResponse:
         """Search one source and return its hits, snapshot, and optional trace."""
-        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace)
+        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace, geo_distance)
         return SearchResponse._from_json(await self._handle().search_async(request))
 
     async def query_sparse(
@@ -726,6 +789,32 @@ class AsyncNamespace(_Handle):
         """Build and publish an index for each live segment that has none."""
         options = _index_options(kind, min_rows, nlist, rebuild)
         return IndexReport(**json.loads(await self._handle().index_async(options)))
+
+    async def get(
+        self,
+        ids: Iterable[str],
+        *,
+        attrs: bool | Sequence[str] = True,
+        vectors: bool = False,
+        sparse: bool = False,
+    ) -> GetResult:
+        """Records by id; see ``Namespace.get``."""
+        options = _get_options(attrs, vectors, sparse)
+        return GetResult._from_json(await self._handle().get_async(_keys("get", ids), options))
+
+    async def lookup(
+        self,
+        field: str,
+        values: Iterable[str],
+        *,
+        attrs: bool | Sequence[str] = True,
+        vectors: bool = False,
+        sparse: bool = False,
+    ) -> GetResult:
+        """Records by an indexed key field; see ``Namespace.lookup``."""
+        options = _get_options(attrs, vectors, sparse)
+        raw = await self._handle().lookup_async(field, _keys("lookup", values), options)
+        return GetResult._from_json(raw)
 
     async def index_attrs(self, *, rebuild: bool = False) -> IndexAttrsReport:
         """Build and publish an attribute index for each segment, over the

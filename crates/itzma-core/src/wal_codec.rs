@@ -416,6 +416,15 @@ fn write_value(column: &AttrColumn, row: usize, out: &mut Vec<u8>) {
         }
         AttrColumn::I64 { values, .. } => json_number(out, &values[row]),
         AttrColumn::F64 { values, .. } => json_number(out, &values[row]),
+        // The object a row write gives: serde_json's map is sorted, so `lat`
+        // comes first.
+        AttrColumn::GeoPoint { lat, lon, .. } => {
+            out.extend_from_slice(b"{\"lat\":");
+            json_number(out, &lat[row]);
+            out.extend_from_slice(b",\"lon\":");
+            json_number(out, &lon[row]);
+            out.push(b'}');
+        }
         AttrColumn::Text { bytes, offsets, .. } => {
             json_str(out, AttrColumn::text(bytes, offsets, row));
         }
@@ -1825,9 +1834,10 @@ mod column_tests {
         I64Set,
         F64Set,
         TextSet,
+        Geo,
     }
 
-    const KINDS: [Kind; 8] = [
+    const KINDS: [Kind; 9] = [
         Kind::Null,
         Kind::Bool,
         Kind::I64,
@@ -1836,6 +1846,7 @@ mod column_tests {
         Kind::I64Set,
         Kind::F64Set,
         Kind::TextSet,
+        Kind::Geo,
     ];
 
     #[derive(Clone)]
@@ -1848,6 +1859,7 @@ mod column_tests {
         I64Set(Vec<Option<i64>>),
         F64Set(Vec<Option<f64>>),
         TextSet(Vec<Option<String>>),
+        Geo(f64, f64),
     }
 
     fn cell(rng: &mut Rng, kind: Kind) -> Cell {
@@ -1873,6 +1885,10 @@ mod column_tests {
                 (0..items)
                     .map(|_| (!null_item(rng)).then(|| rng.text(0, 5)))
                     .collect(),
+            ),
+            Kind::Geo => Cell::Geo(
+                (rng.below(180_001) as f64 - 90_000.0) / 1_000.0,
+                (rng.below(360_001) as f64 - 180_000.0) / 1_000.0,
             ),
         }
     }
@@ -1900,6 +1916,7 @@ mod column_tests {
                     .map(|s| s.clone().map_or(Value::Null, Value::String))
                     .collect(),
             ),
+            Cell::Geo(lat, lon) => serde_json::json!({ "lat": float(*lat), "lon": float(*lon) }),
         }
     }
 
@@ -1913,6 +1930,7 @@ mod column_tests {
         let mut ints = Vec::new();
         let mut floats = Vec::new();
         let mut bools = Vec::new();
+        let (mut lats, mut lons) = (Vec::new(), Vec::new());
         for c in cells {
             match c {
                 // A null row still takes a slot in a scalar column's values;
@@ -1921,8 +1939,16 @@ mod column_tests {
                     Kind::Bool => bools.push(false),
                     Kind::I64 => ints.push(0),
                     Kind::F64 => floats.push(0.0),
+                    Kind::Geo => {
+                        lats.push(0.0);
+                        lons.push(0.0);
+                    }
                     _ => {}
                 },
+                Cell::Geo(lat, lon) => {
+                    lats.push(*lat);
+                    lons.push(*lon);
+                }
                 Cell::Bool(b) => bools.push(*b),
                 Cell::I64(i) => ints.push(*i),
                 Cell::F64(f) => floats.push(*f),
@@ -1989,6 +2015,11 @@ mod column_tests {
                 items_valid,
                 bytes,
                 byte_offsets,
+            },
+            Kind::Geo => AttrColumn::GeoPoint {
+                valid,
+                lat: lats,
+                lon: lons,
             },
         }
     }

@@ -180,7 +180,10 @@ async fn a_filter_is_traced_as_ineligible() {
 #[tokio::test]
 async fn pruning_is_traced() {
     let ns = populated(common::memory()).await;
-    let request = SearchRequest::dense(vec![0.1; DIM], 10).filter(rare());
+    // With top_k 1 the rare filter is not selective enough for filter-first
+    //, so the indexed sources search through their cursors and
+    // prune their candidates by the attribute index.
+    let request = SearchRequest::dense(vec![0.1; DIM], 1).filter(rare());
     let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
     let pruned: u64 = trace
         .sources
@@ -403,4 +406,58 @@ async fn labels_follow_their_sources_over_mixed_versions() {
             backend.name
         );
     }
+}
+
+/// The trace says how each source searched: filter-first where the attribute
+/// index left few rows, the cursor where it left many or none, flat for the
+/// tail and unindexed runs.
+#[tokio::test]
+async fn the_trace_names_each_sources_plan() {
+    let ns = populated(common::memory()).await;
+    let rare = SearchRequest::dense(vec![0.1; DIM], 10).filter(rare());
+    let (_, trace) = traced(&ns, &rare, TraceLevel::Counts).await;
+    for source in &trace.sources {
+        match &source.source {
+            SourceLabel::Segment { .. } => {
+                assert!(
+                    matches!(source.plan, itzma_core::SourcePlan::FilterFirst { .. }),
+                    "{source:?}"
+                );
+                assert_eq!(source.stop, itzma_core::SourceStop::Exhausted, "{source:?}");
+            }
+            _ => assert_eq!(source.plan, itzma_core::SourcePlan::Flat, "{source:?}"),
+        }
+    }
+    let unfiltered = SearchRequest::dense(vec![0.1; DIM], 10);
+    let (_, trace) = traced(&ns, &unfiltered, TraceLevel::Counts).await;
+    let indexed = trace
+        .sources
+        .iter()
+        .find(|s| matches!(s.source, SourceLabel::Segment { .. }))
+        .unwrap();
+    assert_eq!(
+        indexed.plan,
+        itzma_core::SourcePlan::Cursor { resolved: None }
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_trace_counts_what_it_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = populated(counting.clone() as Arc<dyn ObjectStore>).await;
+    let request = SearchRequest::lookup("tag", &["rare"], 5);
+    counting.reset();
+    let (response, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+    assert_eq!(response.hits.len(), 5);
+    let paths = counting.paths();
+    let counted = paths
+        .iter()
+        .filter(|p| p.contains("/segments/") || p.contains("/wal/"))
+        .count();
+    let [source] = trace.sources.as_slice() else {
+        panic!("one source: {:?}", trace.sources);
+    };
+    assert!(counted > 0);
+    assert_eq!(source.requests as usize, counted, "{paths:?}");
+    assert!(source.bytes > 0);
 }

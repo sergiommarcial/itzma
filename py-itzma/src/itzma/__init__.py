@@ -18,6 +18,7 @@ from itzma.exceptions import (
     ReadBudgetExceeded,
     StoreError,
 )
+from itzma.geo import GeoPoint
 from itzma.maintenance import Maintainer, Maintenance
 from itzma.namespace import AsyncNamespace, Namespace
 from itzma.predicate import Attr, Expr, attr
@@ -29,10 +30,19 @@ from itzma.reports import (
     IndexSparseReport,
     MaintenanceReport,
 )
-from itzma.results import FilterPage, Hit, Hits, Row
+from itzma.results import FilterPage, GetResult, Hit, Hits, Record, Row
 from itzma.scan import AsyncScanReader, ScanReader
 from itzma.schema import AttrType, Metric, Schema
-from itzma.search import Dense, SearchHit, SearchResponse, SearchTrace, Snapshot, Sparse
+from itzma.search import (
+    Dense,
+    GeoDistance,
+    Lookup,
+    SearchHit,
+    SearchResponse,
+    SearchTrace,
+    Snapshot,
+    Sparse,
+)
 from itzma.store import Cache, FetchPolicy, Gate, Store
 
 __all__ = [
@@ -46,17 +56,22 @@ __all__ = [
     "FetchPolicy",
     "FilterPage",
     "Gate",
+    "GeoDistance",
+    "GeoPoint",
+    "GetResult",
     "GcReport",
     "Hit",
     "Hits",
     "IndexAttrsReport",
     "IndexReport",
     "IndexSparseReport",
+    "Lookup",
     "Maintainer",
     "Maintenance",
     "MaintenanceReport",
     "Metric",
     "Namespace",
+    "Record",
     "Row",
     "ScanReader",
     "Schema",

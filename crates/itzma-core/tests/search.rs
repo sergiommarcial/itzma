@@ -60,7 +60,11 @@ async fn assert_search_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .search(&SearchRequest::dense(query, 10).filter(filter.clone()))
             .await
             .unwrap();
-        let new: Vec<itzma_core::Hit> = new.hits.into_iter().map(Into::into).collect();
+        let new: Vec<itzma_core::Hit> = new
+            .hits
+            .into_iter()
+            .map(|h| h.try_into().unwrap())
+            .collect();
         assert_eq!(new, old, "{stage}: dense, filter {filter:?}");
 
         let sparse = vec![(3, 1.0), (8, 2.0), (3, 3.0)];
@@ -76,7 +80,11 @@ async fn assert_search_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .search(&SearchRequest::sparse(sparse, 10).filter(filter.clone()))
             .await
             .unwrap();
-        let new: Vec<itzma_core::Hit> = new.hits.into_iter().map(Into::into).collect();
+        let new: Vec<itzma_core::Hit> = new
+            .hits
+            .into_iter()
+            .map(|h| h.try_into().unwrap())
+            .collect();
         assert_eq!(new, old, "{stage}: sparse, filter {filter:?}");
     }
 }
@@ -235,7 +243,11 @@ async fn assert_exhaustive_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .await
             .unwrap();
         let ids = |hits: &[itzma_core::Hit]| hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
-        let oracle_hits: Vec<itzma_core::Hit> = oracle.hits.into_iter().map(Into::into).collect();
+        let oracle_hits: Vec<itzma_core::Hit> = oracle
+            .hits
+            .into_iter()
+            .map(|h| h.try_into().unwrap())
+            .collect();
         assert_eq!(
             ids(&oracle_hits),
             ids(&exact),
@@ -268,7 +280,11 @@ async fn assert_exhaustive_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             )
             .await
             .unwrap();
-        let oracle_hits: Vec<itzma_core::Hit> = oracle.hits.into_iter().map(Into::into).collect();
+        let oracle_hits: Vec<itzma_core::Hit> = oracle
+            .hits
+            .into_iter()
+            .map(|h| h.try_into().unwrap())
+            .collect();
         assert_eq!(
             ids(&oracle_hits),
             ids(&engine),

@@ -116,6 +116,16 @@ pub enum AttrColumn {
         /// One more than the items: offsets into `bytes`.
         byte_offsets: Vec<u32>,
     },
+    /// Geographic points, Arrow's struct of two `float64`
+    /// children `lat` and `lon`. A valid point must be finite and in range.
+    GeoPoint {
+        /// Which rows are not `null`.
+        valid: Vec<bool>,
+        /// One latitude a row.
+        lat: Vec<f64>,
+        /// One longitude a row.
+        lon: Vec<f64>,
+    },
 }
 
 /// The sparse vectors of a [`DocColumns`] batch: row `i`'s terms
@@ -437,6 +447,9 @@ impl AttrColumn {
             AttrColumn::Bool { valid, values } => valid.len() == rows && values.len() == rows,
             AttrColumn::I64 { valid, values } => valid.len() == rows && values.len() == rows,
             AttrColumn::F64 { valid, values } => valid.len() == rows && values.len() == rows,
+            AttrColumn::GeoPoint { valid, lat, lon } => {
+                valid.len() == rows && lat.len() == rows && lon.len() == rows
+            }
             AttrColumn::Text {
                 valid,
                 bytes,
@@ -506,6 +519,7 @@ impl AttrColumn {
             AttrColumn::Text { .. } => ("string", AttrType::Text),
             AttrColumn::I64Set { .. } | AttrColumn::F64Set { .. } => ("array", AttrType::NumberSet),
             AttrColumn::TextSet { .. } => ("array", AttrType::TextSet),
+            AttrColumn::GeoPoint { .. } => ("object", AttrType::GeoPoint),
         };
         for row in (0..rows).filter(|&row| !self.is_null(row)) {
             let Some((offsets, items_valid)) = self.set_parts() else {
@@ -544,6 +558,16 @@ impl AttrColumn {
             } => (0..valid.len()).filter(|&row| valid[row]).all(|row| {
                 run_range(offsets, row).all(|i| !items_valid[i] || values[i].is_finite())
             }),
+            AttrColumn::GeoPoint { valid, lat, lon } => {
+                for row in (0..valid.len()).filter(|&row| valid[row]) {
+                    if lat[row].is_finite() && lon[row].is_finite() {
+                        crate::geo::GeoPoint::new(lat[row], lon[row])?;
+                    }
+                }
+                (0..valid.len())
+                    .filter(|&row| valid[row])
+                    .all(|row| lat[row].is_finite() && lon[row].is_finite())
+            }
             _ => true,
         };
         if finite {
@@ -592,6 +616,11 @@ impl AttrColumn {
             AttrColumn::F64 { .. } => AttrColumn::F64 {
                 valid,
                 values: vec![0.0; rows],
+            },
+            AttrColumn::GeoPoint { .. } => AttrColumn::GeoPoint {
+                valid,
+                lat: vec![0.0; rows],
+                lon: vec![0.0; rows],
             },
             AttrColumn::Text { .. } => AttrColumn::Text {
                 valid,
@@ -665,6 +694,18 @@ impl AttrColumn {
             ) => {
                 valid.extend(v);
                 values.extend(x);
+            }
+            (
+                AttrColumn::GeoPoint { valid, lat, lon },
+                AttrColumn::GeoPoint {
+                    valid: v,
+                    lat: la,
+                    lon: lo,
+                },
+            ) => {
+                valid.extend(v);
+                lat.extend(la);
+                lon.extend(lo);
             }
             (
                 AttrColumn::Text {
@@ -766,6 +807,11 @@ impl AttrColumn {
                 valid.shrink_to_fit();
                 values.shrink_to_fit();
             }
+            AttrColumn::GeoPoint { valid, lat, lon } => {
+                valid.shrink_to_fit();
+                lat.shrink_to_fit();
+                lon.shrink_to_fit();
+            }
             AttrColumn::Text {
                 valid,
                 bytes,
@@ -832,6 +878,11 @@ impl AttrColumn {
             AttrColumn::F64 { valid, values } => AttrColumn::F64 {
                 valid: valid.split_off(at),
                 values: values.split_off(at),
+            },
+            AttrColumn::GeoPoint { valid, lat, lon } => AttrColumn::GeoPoint {
+                valid: valid.split_off(at),
+                lat: lat.split_off(at),
+                lon: lon.split_off(at),
             },
             AttrColumn::Text {
                 valid,
@@ -900,6 +951,7 @@ impl AttrColumn {
             AttrColumn::Bool { valid, .. }
             | AttrColumn::I64 { valid, .. }
             | AttrColumn::F64 { valid, .. }
+            | AttrColumn::GeoPoint { valid, .. }
             | AttrColumn::Text { valid, .. }
             | AttrColumn::I64Set { valid, .. }
             | AttrColumn::F64Set { valid, .. }

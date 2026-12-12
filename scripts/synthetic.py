@@ -790,6 +790,25 @@ def build_flat_search(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
 
 
+def build_geo_catalogue(directory: Path, size: str, rng: random.Random) -> Built:
+    """A catalogue with points on either side of the antimeridian."""
+    rows = [
+        {"id": "east", "vector": [0.0], "attrs": {"key": "coast", "loc": {"lat": 0, "lon": 179}}},
+        {"id": "west", "vector": [1.0], "attrs": {"key": "coast", "loc": {"lat": 0, "lon": -179}}},
+        {"id": "missing", "vector": [0.0], "attrs": {"key": "coast"}},
+    ]
+    for number in range(300 if size == "small" else 10_000):
+        rows.append(
+            {
+                "id": f"inland-{number:06d}",
+                "vector": [round(rng.random(), 6)],
+                "attrs": {"key": "inland", "loc": {"lat": 45, "lon": 0}},
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -878,6 +897,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
         readme="Querying",
+    ),
+    Dataset(
+        name="geo-catalogue",
+        since="0.5.0",
+        summary="An indexed catalogue with points on both sides of the antimeridian and a missing location",
+        build=build_geo_catalogue,
+        shown_by="py-itzma/tests/test_synthetic_geo_catalogue.py",
+        readme="Record lookup and geographic filters",
     ),
     Dataset(
         name="search-snapshots",
