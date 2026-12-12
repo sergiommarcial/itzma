@@ -2340,7 +2340,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "itzma-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "itzma-python"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "itzma-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "itzma-store-aws"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "itzma-store-azure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "itzma-store-gcs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
