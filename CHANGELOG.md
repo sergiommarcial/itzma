@@ -27,6 +27,10 @@ that section into the version's notes.
   rank fusion. Each source shares one snapshot and read budget, and each
   hit reports its score and contributing ranks.
 
+- Ranking adds source thresholds, base and final score floors, attribute,
+  freshness and proximity boosts, pins, and optional score explanations.
+  Geographic and boost calculations use the pinned `libm` implementation.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

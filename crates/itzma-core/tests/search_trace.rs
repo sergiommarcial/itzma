@@ -657,3 +657,149 @@ async fn an_exhaustive_hybrid_counts_its_one_pass_once() {
         counting.bytes()
     );
 }
+
+fn ranked_request() -> SearchRequest {
+    use itzma_core::{Boost, Pin, SourceSpec, SparseSource};
+    SearchRequest::dense(vec![0.1; DIM], 10)
+        .source(SourceSpec::Sparse(
+            SparseSource::new(vec![(3, 1.0), (8, 2.0)]).min_score(Some(1.5)),
+        ))
+        .boost(Boost::Match {
+            predicate: Predicate::Text {
+                field: "tag".into(),
+                op: TextCompare::Eq,
+                value: "rare".into(),
+            },
+            weight: 0.2,
+            label: None,
+        })
+        .min_base(Some(0.45))
+        .min_final(Some(0.9))
+        .filter(rare())
+        // One eligible, one the filter excludes, one nobody holds.
+        .pin(Pin::Ids(vec![
+            "b-0010".to_owned(),
+            "b-0001".to_owned(),
+            "nope".to_owned(),
+        ]))
+}
+
+#[tokio::test]
+async fn a_ranked_trace_accounts_for_every_stage_and_names_what_each_dropped() {
+    let ns = populated(common::memory()).await;
+    let ids = TraceLevel::Ids {
+        max_per_stage: 10_000,
+    };
+    let (response, trace) = traced(&ns, &ranked_request(), ids).await;
+    let stages: Vec<Stage> = trace.stages.iter().map(|s| s.stage).collect();
+    assert_eq!(
+        stages,
+        [
+            Stage::SourceThreshold,
+            Stage::Fuse,
+            Stage::BaseThreshold,
+            Stage::FinalThreshold,
+            Stage::Pin,
+            Stage::Page,
+            Stage::Hydrate
+        ],
+        "{trace:?}"
+    );
+    for stage in &trace.stages {
+        let gone: u64 = stage.dropped.values().sum();
+        assert_eq!(stage.input - stage.output, gone, "{stage:?}");
+    }
+    let [threshold, fuse, base, last, pin, page, _] = trace.stages.as_slice() else {
+        panic!("{trace:?}");
+    };
+    assert!(
+        dropped(&threshold.dropped, DropReason::BelowThreshold) > 0,
+        "{threshold:?}"
+    );
+    assert_eq!(
+        fuse.input, threshold.output,
+        "fuse sees what the thresholds left"
+    );
+    assert_eq!(base.input, fuse.output);
+    assert!(
+        dropped(&base.dropped, DropReason::BelowThreshold) > 0,
+        "{base:?}"
+    );
+    assert_eq!(last.input, base.output);
+    assert!(
+        dropped(&last.dropped, DropReason::BelowThreshold) > 0,
+        "{last:?}"
+    );
+    assert_eq!((pin.input, pin.output), (3, 1));
+    assert_eq!(dropped(&pin.dropped, DropReason::PinIneligible), 1);
+    assert_eq!(dropped(&pin.dropped, DropReason::PinMissing), 1);
+    let named: Vec<(&str, Option<DropReason>)> = pin
+        .ids
+        .as_ref()
+        .unwrap()
+        .ids
+        .iter()
+        .map(|t| (t.id.as_str(), t.reason))
+        .collect();
+    assert!(
+        named.contains(&("b-0001", Some(DropReason::PinIneligible))),
+        "{named:?}"
+    );
+    assert!(
+        named.contains(&("nope", Some(DropReason::PinMissing))),
+        "{named:?}"
+    );
+    assert_eq!(page.output, response.hits.len() as u64);
+    assert_eq!(response.hits[0].id, "b-0010");
+}
+
+#[tokio::test]
+async fn a_request_with_no_ranking_stage_adds_none_to_its_trace() {
+    use itzma_core::{Boost, SourceSpec, SparseSource};
+    let ns = populated(common::memory()).await;
+    let boosted = SearchRequest::dense(vec![0.1; DIM], 10)
+        .source(SourceSpec::Sparse(SparseSource::new(vec![(3, 1.0)])))
+        .boost(Boost::Match {
+            predicate: Predicate::Text {
+                field: "tag".into(),
+                op: TextCompare::Eq,
+                value: "rare".into(),
+            },
+            weight: 0.2,
+            label: None,
+        });
+    let (_, trace) = traced(&ns, &boosted, TraceLevel::Counts).await;
+    let stages: Vec<Stage> = trace.stages.iter().map(|s| s.stage).collect();
+    assert_eq!(stages, [Stage::Fuse, Stage::Page, Stage::Hydrate]);
+}
+
+#[tokio::test]
+async fn a_ranked_trace_is_the_same_on_every_run() {
+    let base = common::memory();
+    populated(base.clone()).await;
+    let jittered = Latency::jittered(base, std::time::Duration::from_millis(3), 13);
+    let ns = Arc::new(
+        Namespace::open(jittered as Arc<dyn ObjectStore>, "docs")
+            .await
+            .unwrap(),
+    );
+    let request = ranked_request().trace(TraceLevel::ids());
+    let mut first: Option<Trace> = None;
+    for concurrent in 1..=4 {
+        let runs = (0..concurrent).map(|_| {
+            let (ns, request) = (Arc::clone(&ns), request.clone());
+            tokio::spawn(async move { ns.search(&request).await.unwrap() })
+        });
+        for run in futures::future::join_all(runs).await {
+            let mut trace = run.unwrap().trace.unwrap();
+            for source in &mut trace.sources {
+                source.requests = 0;
+                source.bytes = 0;
+            }
+            match &first {
+                None => first = Some(trace),
+                Some(first) => assert_eq!(&trace, first),
+            }
+        }
+    }
+}

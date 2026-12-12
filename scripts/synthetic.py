@@ -823,6 +823,24 @@ def build_hybrid_documents(directory: Path, size: str, rng: random.Random) -> Bu
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+def build_ranked_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {"id": "near", "vector": [0.1], "attrs": {"time": 100, "loc": {"lat": 0, "lon": 0}}},
+        {"id": "fresh", "vector": [0.4], "attrs": {"time": 1000, "loc": {"lat": 3, "lon": 1}}},
+        {"id": "pinned", "vector": [9.0], "attrs": {"time": 50, "loc": {"lat": 16, "lon": 20}}},
+    ]
+    for number in range(40 if size == "small" else 4_000):
+        rows.append(
+            {
+                "id": f"older-{number:06d}",
+                "vector": [10.0 + rng.random()],
+                "attrs": {"time": number % 40, "loc": {"lat": 40, "lon": 1}},
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -911,6 +929,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
         readme="Querying",
+    ),
+    Dataset(
+        name="ranked-documents",
+        since="0.5.0",
+        summary="Dense vectors, timestamps, and points for score boosts, thresholds, and pins",
+        build=build_ranked_documents,
+        shown_by="py-itzma/tests/test_synthetic_ranked_documents.py",
+        readme="Ranking controls",
     ),
     Dataset(
         name="hybrid-documents",

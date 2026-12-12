@@ -1,9 +1,12 @@
-"""Searching with several sources and fusing their lists.
+"""Searching with several sources, fusing their lists and ranking the result.
 
 A source is a ``Dense`` vector, a ``Sparse`` query or a ``Lookup`` of key
 values. ``Namespace.search`` runs them on one snapshot with one filter and
 fuses their lists with reciprocal rank fusion (``Rrf``); every hit says which
-sources returned it and where.
+sources returned it and where. ``boosts`` (``Match``, ``Freshness``,
+``Proximity``) add explained terms to a base relevance, ``pins`` put named
+records first when they are eligible, and each source can drop weak matches
+by its own score.
 """
 
 from __future__ import annotations
@@ -53,6 +56,21 @@ def _weight(value: Any) -> float:
     return weight
 
 
+def _finite(value: Any, what: str) -> float:
+    """A finite number as a ``float``; anything else is a refused query."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise InvalidInput(f"{what} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise InvalidQuery(f"{what} must be finite, got {value!r}")
+    return number
+
+
+def _optional_finite(value: Any, what: str) -> float | None:
+    return None if value is None else _finite(value, what)
+
+
 def _f32(value: float | None) -> float | None:
     """A value the core computed as ``f32`` as the Python float ``Hit`` has,
     not the shortest decimal JSON printed for it."""
@@ -77,7 +95,10 @@ class Dense:
     proposes every row, so the answer equals a flat scan), ``nprobe`` the
     index partitions to read (``None`` lets the index choose) and ``exact``
     ignores indexes. ``depth`` is how many of its best eligible records the
-    source gives fusion (``None``: ``max(2 * top_k, 20)``).
+    source gives fusion (``None``: the request's ``DepthPolicy``, by default
+    ``max(2 * top_k, 20)``). ``max_distance``
+    drops a match whose distance is above it, before fusion, in the metric's
+    own units (equal passes).
     """
 
     vector: Any
@@ -85,6 +106,7 @@ class Dense:
     nprobe: int | None = None
     exact: bool = False
     depth: int | None = None
+    max_distance: float | None = None
 
     def _to_wire(self) -> dict[str, Any]:
         return {
@@ -94,6 +116,7 @@ class Dense:
                 "nprobe": _int(self.nprobe, "nprobe"),
                 "exact": bool(self.exact),
                 "depth": _int(self.depth, "depth"),
+                "max_distance": _optional_finite(self.max_distance, "max_distance"),
             }
         }
 
@@ -101,13 +124,22 @@ class Dense:
 @dataclass(frozen=True)
 class Sparse:
     """The records with the highest dot product against ``terms``, a mapping
-    or list of ``(term id, weight)``. ``depth`` as for ``Dense``."""
+    or list of ``(term id, weight)``. ``depth`` as for ``Dense``;
+    ``min_score`` drops a match whose dot product is below it, before fusion
+    (equal passes)."""
 
     terms: Mapping[int, float] | Sequence[tuple[int, float]]
     depth: int | None = None
+    min_score: float | None = None
 
     def _to_wire(self) -> dict[str, Any]:
-        return {"sparse": {"vector": _terms(self.terms), "depth": _int(self.depth, "depth")}}
+        return {
+            "sparse": {
+                "vector": _terms(self.terms),
+                "depth": _int(self.depth, "depth"),
+                "min_score": _optional_finite(self.min_score, "min_score"),
+            }
+        }
 
 
 @dataclass(frozen=True)
@@ -136,6 +168,24 @@ Source = Dense | Sparse | Lookup
 
 
 @dataclass(frozen=True)
+class DepthPolicy:
+    """How deep a source goes when it names no ``depth``: ``max(factor * top_k, min)``.
+
+    The default is ``max(2 * top_k, 20)``. On BEIR scifact the fused answer's
+    nDCG@10 was best at depth 10 and 20 and no better deeper, while the cost
+    grew; the factor leaves room for boosts and pins. One dataset says little
+    about another, so measure with ``examples/hybrid_recall.rs``. Applies to a
+    fused or boosted request; a plain one-source search returns ``top_k``.
+    """
+
+    factor: int = 2
+    min: int = 20
+
+    def _to_wire(self) -> dict[str, int]:
+        return {"factor": _index(self.factor, "factor"), "min": _index(self.min, "min")}
+
+
+@dataclass(frozen=True)
 class Rrf:
     """Reciprocal rank fusion: a record's score is the sum over the sources
     that returned it of ``weight / (k + rank)``, rank counted from 1.
@@ -153,6 +203,157 @@ class Rrf:
 
 
 Fusion = Rrf | Literal["single"]
+
+
+@dataclass(frozen=True)
+class Match:
+    """A boost adding ``weight`` to a record ``predicate`` (an ``attr()``
+    expression) is true for; a negative weight buries it. ``label`` names the
+    term in an explanation (``"match"`` when ``None``)."""
+
+    predicate: Any
+    weight: float
+    label: str | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        return {
+            "match": {
+                "predicate": self.predicate.to_dict(),
+                "weight": _finite(self.weight, "a boost weight"),
+                "label": self.label,
+            }
+        }
+
+
+@dataclass(frozen=True)
+class Freshness:
+    """A boost adding ``weight * 0.5 ** (age / half_life_secs)`` for the
+    ``number`` field ``field`` holding epoch seconds. ``origin`` is the time
+    age is measured from (``None``: the search's ``now``, which the response
+    reports). A record with no value adds nothing."""
+
+    field: str
+    half_life_secs: float
+    weight: float
+    origin: int | None = None
+    label: str | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        return {
+            "freshness": {
+                "field": self.field,
+                "origin": _int(self.origin, "origin"),
+                "half_life_secs": _finite(self.half_life_secs, "half_life_secs"),
+                "weight": _finite(self.weight, "a boost weight"),
+                "label": self.label,
+            }
+        }
+
+
+Decay = Literal["exponential", "gaussian", "linear"]
+
+
+@dataclass(frozen=True)
+class Proximity:
+    """A boost adding ``weight * decay(distance / scale_m)`` for the
+    ``geo_point`` field ``field``, the distance in metres from ``origin``
+    (experimental, like every geo feature). ``decay`` is ``"exponential"``,
+    ``"gaussian"`` or ``"linear"``. A record with no location adds nothing."""
+
+    field: str
+    origin: GeoPoint
+    scale_m: float
+    weight: float
+    decay: Decay = "exponential"
+    label: str | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if self.decay not in ("exponential", "gaussian", "linear"):
+            raise InvalidInput('decay is "exponential", "gaussian" or "linear"')
+        return {
+            "proximity": {
+                "field": self.field,
+                "origin": {"lat": self.origin.lat, "lon": self.origin.lon},
+                "scale_m": _finite(self.scale_m, "scale_m"),
+                "decay": self.decay,
+                "weight": _finite(self.weight, "a boost weight"),
+                "label": self.label,
+            }
+        }
+
+
+Boost = Match | Freshness | Proximity
+
+
+@dataclass(frozen=True)
+class PinIds:
+    """Put the records with these ids first, in this order, when they are
+    eligible (the filter still applies to them)."""
+
+    ids: Sequence[str]
+
+    def _to_wire(self) -> dict[str, Any]:
+        if isinstance(self.ids, str):
+            raise InvalidInput("a pin takes a list of ids, not one string")
+        return {"ids": list(self.ids)}
+
+
+@dataclass(frozen=True)
+class PinLookup:
+    """Put the records holding one of ``values`` in the indexed key field
+    ``field`` first, in value order then id, when they are eligible."""
+
+    field: str
+    values: Sequence[str]
+
+    def _to_wire(self) -> dict[str, Any]:
+        if isinstance(self.values, str):
+            raise InvalidInput("a pin takes a list of values, not one string")
+        return {"lookup": {"field": self.field, "values": list(self.values)}}
+
+
+Pin = PinIds | PinLookup
+
+Base = Literal["similarity", "min_max", "rrf"]
+
+
+@dataclass(frozen=True)
+class Contribution:
+    """One boost's term for one hit: its ``label``, what it was computed from
+    (``input`` is ``{"matched": bool}``, ``{"distance_m": x}``,
+    ``{"age_secs": x}`` or ``"missing"``) and what it ``value`` added."""
+
+    label: str
+    input: Any
+    value: float
+
+
+@dataclass(frozen=True)
+class Explanation:
+    """Where a hit's score came from: the ``base`` relevance (``base_kind``
+    names its normalization, ``None`` when the request asked for none), each
+    boost's ``contributions`` in order, the ``final_score``, and whether a
+    pin put the hit where it is. Values are ``None`` for a hit no source
+    scored."""
+
+    base_kind: str | None
+    base: float | None
+    contributions: list[Contribution]
+    final_score: float | None
+    pinned: bool
+
+    @staticmethod
+    def _from_json(raw: Mapping[str, Any]) -> Explanation:
+        return Explanation(
+            base_kind=raw["base"]["kind"],
+            base=_f32(raw["base"]["value"]),
+            contributions=[
+                Contribution(c["label"], c["input"], _f32(c["value"]) or 0.0)
+                for c in raw["contributions"]
+            ],
+            final_score=_f32(raw["final_score"]),
+            pinned=raw["pinned"],
+        )
 
 
 @dataclass(frozen=True)
@@ -190,6 +391,7 @@ class SearchHit:
     sources: list[SourceMatch]
     attrs: dict[str, Any] | None
     geo_distance_m: float | None
+    explanation: Explanation | None = None
 
 
 @dataclass(frozen=True)
@@ -205,11 +407,13 @@ SearchTrace = Literal["off", "counts", "ids"] | int
 
 @dataclass(frozen=True)
 class SearchResponse:
-    """The hits, their snapshot, and the trace when requested."""
+    """The hits, their snapshot and, when asked for, the ``trace`` as the core
+    reports it."""
 
     hits: list[SearchHit]
     snapshot: Snapshot
     trace: dict[str, Any] | None
+    now: int | None = None
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -224,11 +428,17 @@ class SearchResponse:
                     ],
                     attrs=hit["attrs"],
                     geo_distance_m=hit.get("geo_distance_m"),
+                    explanation=(
+                        None
+                        if hit.get("explanation") is None
+                        else Explanation._from_json(hit["explanation"])
+                    ),
                 )
                 for hit in raw["hits"]
             ],
             snapshot=Snapshot(raw["snapshot"]["generation"], raw["snapshot"]["seq"]),
             trace=raw.get("trace"),
+            now=raw.get("now"),
         )
 
 
@@ -256,6 +466,14 @@ def _fusion(fusion: Fusion | None) -> Any:
     raise InvalidInput('fusion is an Rrf, "single" or None')
 
 
+def _depth_policy(policy: DepthPolicy | None) -> Any:
+    if policy is None:
+        return None
+    if not isinstance(policy, DepthPolicy):
+        raise InvalidInput(f"depth_policy is a DepthPolicy, got {type(policy).__name__}")
+    return policy._to_wire()
+
+
 def _trace(trace: SearchTrace) -> Any:
     if trace in ("off", "counts"):
         return trace
@@ -266,6 +484,42 @@ def _trace(trace: SearchTrace) -> Any:
     raise InvalidInput('trace is "off", "counts" or a number of ids to keep per stage')
 
 
+@dataclass(frozen=True)
+class Ranking:
+    """The ranking part of a search request: what ``search``'s
+    ``boosts``, ``pins``, ``base``, ``min_base``, ``min_final``, ``explain``
+    and ``now`` keywords hold."""
+
+    boosts: Sequence[Boost] = ()
+    pins: Sequence[Pin] = ()
+    base: Base | None = None
+    min_base: float | None = None
+    min_final: float | None = None
+    explain: bool = False
+    now: int | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        for boost in self.boosts:
+            if not isinstance(boost, (Match, Freshness, Proximity)):
+                raise InvalidInput(
+                    f"a boost is a Match, Freshness or Proximity, got {type(boost).__name__}"
+                )
+        for pin in self.pins:
+            if not isinstance(pin, (PinIds, PinLookup)):
+                raise InvalidInput(f"a pin is a PinIds or PinLookup, got {type(pin).__name__}")
+        if self.base not in (None, "similarity", "min_max", "rrf"):
+            raise InvalidInput('base is "similarity", "min_max" or "rrf"')
+        return {
+            "boosts": [boost._to_wire() for boost in self.boosts],
+            "pins": [pin._to_wire() for pin in self.pins],
+            "base": self.base,
+            "min_base": _optional_finite(self.min_base, "min_base"),
+            "min_final": _optional_finite(self.min_final, "min_final"),
+            "explain": bool(self.explain),
+            "now": _int(self.now, "now"),
+        }
+
+
 def _request_json(
     sources: Source | Sequence[Source],
     top_k: int,
@@ -274,8 +528,11 @@ def _request_json(
     exhaustive: bool,
     trace: SearchTrace,
     geo_distance: GeoDistance | None,
+    ranking: Ranking | None = None,
+    depth_policy: DepthPolicy | None = None,
 ) -> str:
     """The core's ``SearchRequest`` as JSON."""
+    ranking = ranking or Ranking()
     return json.dumps(
         {
             "top_k": _index(top_k, "top_k"),
@@ -285,6 +542,8 @@ def _request_json(
             "exhaustive": exhaustive,
             "trace": _trace(trace),
             "geo_distance": None if geo_distance is None else geo_distance._to_wire(),
+            **ranking._to_wire(),
+            "depth_policy": _depth_policy(depth_policy),
         },
         allow_nan=False,
     )

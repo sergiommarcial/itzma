@@ -432,6 +432,71 @@ async fn a_merge_and_collection_under_the_search_replan_every_source() {
 }
 
 #[tokio::test]
+async fn a_ranked_search_replans_every_source_and_its_boosts() {
+    use itzma_core::predicate::TextCompare;
+    let boosted = || {
+        two_sources().boost(itzma_core::Boost::Match {
+            predicate: Predicate::text("tag", TextCompare::Eq, "b"),
+            weight: 0.5,
+            label: Some("is b".to_owned()),
+        })
+    };
+    for needle in ["index-", "sparse-idx-"] {
+        for b in cas_backends() {
+            let (ns, faulty) = staged(b.store.clone()).await;
+            let fired = Arc::new(AtomicBool::new(false));
+            faulty.before_get(needle, act(b.store.clone(), true, fired.clone()));
+            let response = ns
+                .search(&boosted().explain(true).trace(TraceLevel::Counts))
+                .await
+                .unwrap();
+            assert!(fired.load(Ordering::SeqCst), "{}: no hook", b.name);
+            assert_eq!(response.trace.as_ref().unwrap().attempts, 2, "{}", b.name);
+            consistent(&response, &format!("{} {needle}", b.name));
+            let hit = response.hits.iter().find(|h| h.id == "sku-7").unwrap();
+            let line = &hit.explanation.as_ref().unwrap().contributions[0];
+            assert_eq!(
+                line.input,
+                itzma_core::ContributionInput::Matched(true),
+                "{}: the boost read version B",
+                b.name
+            );
+            let fresh = ns.search(&boosted().explain(true)).await.unwrap();
+            assert_eq!(
+                response.hits, fresh.hits,
+                "{}: the replanned answer",
+                b.name
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pin_reads_the_state_every_source_read() {
+    for b in cas_backends() {
+        let (ns, faulty) = staged(b.store.clone()).await;
+        let fired = Arc::new(AtomicBool::new(false));
+        faulty.before_get("index-", act(b.store.clone(), true, fired.clone()));
+        let request = two_sources().pin(itzma_core::Pin::Ids(vec!["sku-7".to_owned()]));
+        let response = ns.search(&request).await.unwrap();
+        assert!(fired.load(Ordering::SeqCst), "{}: no hook", b.name);
+        assert_eq!(response.hits[0].id, "sku-7", "{}", b.name);
+        assert_eq!(
+            response.hits[0].attrs,
+            version("b", 0.02).attrs,
+            "{}: the pin read the replanned state",
+            b.name
+        );
+        assert_eq!(
+            response.hits.iter().filter(|h| h.id == "sku-7").count(),
+            1,
+            "{}",
+            b.name
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_depth_below_top_k_gives_a_shorter_page_and_no_error() {
     let ns = world(common::memory()).await;
     let query = Lcg(3).vector(DIM);

@@ -11,9 +11,9 @@ use itzma_core::compaction::DEFAULT_MAX_SEGMENT_BYTES;
 use itzma_core::geo::GeoPoint;
 use itzma_core::predicate::TextCompare;
 use itzma_core::{
-    AttrSchema, AttrType, CompactionOptions, DenseSource, Document, IndexAttrsOptions,
-    IndexOptions, IndexSparseOptions, LookupSource, Metric, Namespace, Predicate, Schema,
-    SearchRequest, SourceSpec, SparseSource,
+    AttrSchema, AttrType, Boost, CompactionOptions, Decay, DenseSource, Document,
+    IndexAttrsOptions, IndexOptions, IndexSparseOptions, LookupSource, Metric, Namespace,
+    Predicate, Schema, SearchRequest, SourceSpec, SparseSource,
 };
 use object_store::ObjectStore;
 
@@ -141,6 +141,10 @@ const EXPECTED: u64 = 0x9a5a481fbb47e909;
 /// sources named by identity, so a permuted request compares equal.
 type Shape = Vec<(String, u32, Vec<(usize, Option<u32>, u32)>)>;
 
+fn filter_again(filter: &Option<Predicate>) -> Option<Predicate> {
+    filter.clone()
+}
+
 fn shape(hits: &[itzma_core::SearchHit], order: &[usize]) -> Shape {
     hits.iter()
         .map(|hit| {
@@ -176,7 +180,7 @@ pub async fn hybrid_is_the_same_on_every_pool_size_and_source_order() {
         value: "even".into(),
     });
     let mut text = String::new();
-    for filter in [None, even] {
+    for filter in [None, even.clone()] {
         let mut baseline: Option<Shape> = None;
         for order in [
             [0, 1, 2],
@@ -204,6 +208,53 @@ pub async fn hybrid_is_the_same_on_every_pool_size_and_source_order() {
             match &baseline {
                 None => baseline = Some(got),
                 Some(first) => assert_eq!(&got, first, "{order:?}"),
+            }
+        }
+        // The ranking stages on top: boosts and a floor change nothing about
+        // which order the sources came in, or between the paths.
+        let mut ranked_baseline: Option<Shape> = None;
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut request = SearchRequest::dense(query.clone(), 10)
+                .filter(filter_again(&filter))
+                .boost(Boost::Proximity {
+                    field: "loc".to_owned(),
+                    origin: GeoPoint::new(40.5, -3.5).unwrap(),
+                    scale_m: 50_000.0,
+                    decay: Decay::Gaussian,
+                    weight: 0.05,
+                    label: None,
+                })
+                .boost(Boost::Match {
+                    predicate: Predicate::Text {
+                        field: "tag".into(),
+                        op: TextCompare::Eq,
+                        value: "even".into(),
+                    },
+                    weight: 0.01,
+                    label: None,
+                })
+                .min_base(Some(0.01));
+            request.sources = order.iter().map(|&i| sources[i].clone()).collect();
+            request.fusion = Some(itzma_core::Fusion::Rrf {
+                k: 7,
+                weights: Some(order.iter().map(|&i| weights[i]).collect()),
+            });
+            let hits = ns.search(&request).await.unwrap().hits;
+            let reference = ns
+                .search(&request.clone().exhaustive(true))
+                .await
+                .unwrap()
+                .hits;
+            let got = shape(&hits, &order);
+            assert!(!got.is_empty(), "{order:?}: ranked answer");
+            assert_eq!(
+                got,
+                shape(&reference, &order),
+                "{order:?}: ranked reference"
+            );
+            match &ranked_baseline {
+                None => ranked_baseline = Some(got),
+                Some(first) => assert_eq!(&got, first, "ranked {order:?}"),
             }
         }
         for (id, bits, _) in baseline.unwrap() {

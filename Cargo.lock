@@ -2347,6 +2347,7 @@ dependencies = [
  "chrono",
  "criterion",
  "futures",
+ "libm",
  "lru 0.19.2",
  "object_store",
  "rayon",

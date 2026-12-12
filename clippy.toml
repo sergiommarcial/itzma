@@ -1,0 +1,11 @@
+# Maths whose last bit differs between targets feeds scores, distances and
+# graph shapes; those go through the `libm` crate. sqrt, abs and the
+# basic operations are exactly rounded everywhere and are fine.
+disallowed-methods = [
+    { path = "f64::exp", reason = "use libm::exp: the target's own exp rounds differently on some platforms" },
+    { path = "f64::exp2", reason = "use libm::exp2" },
+    { path = "f64::ln", reason = "use libm::log" },
+    { path = "f64::sin", reason = "use libm::sin" },
+    { path = "f64::cos", reason = "use libm::cos" },
+    { path = "f64::asin", reason = "use libm::asin" },
+]

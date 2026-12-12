@@ -70,10 +70,10 @@ pub fn distance_m(a: GeoPoint, b: GeoPoint) -> f64 {
     let (phi_a, phi_b) = (a.lat.to_radians(), b.lat.to_radians());
     let d_phi = phi_b - phi_a;
     let d_lambda = shorter_way(b.lon - a.lon).to_radians();
-    let s_phi = (d_phi / 2.0).sin();
-    let s_lambda = (d_lambda / 2.0).sin();
+    let s_phi = libm::sin(d_phi / 2.0);
+    let s_lambda = libm::sin(d_lambda / 2.0);
     let h = s_phi * s_phi + cos_lat(a.lat) * cos_lat(b.lat) * s_lambda * s_lambda;
-    2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin()
+    2.0 * EARTH_RADIUS_M * libm::asin(h.sqrt().min(1.0))
 }
 
 /// The cosine of a latitude, exactly 0 at the poles: `f64` gives about
@@ -83,7 +83,7 @@ fn cos_lat(lat: f64) -> f64 {
     if lat.abs() == 90.0 {
         0.0
     } else {
-        lat.to_radians().cos()
+        libm::cos(lat.to_radians())
     }
 }
 

@@ -16,6 +16,8 @@ categories = ["database-implementations", "data-structures"]
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
+# Fixed rounding for geographic distance and ranked search across platforms.
+libm = "=0.2.16"
 # The RAM tier of the tiered read cache (cache.rs). Bounds by entry
 # count, not bytes, so CacheStore tracks used bytes itself. At least 0.18.2,
 # which fixes RUSTSEC-2026-0002 and RUSTSEC-2026-0253.

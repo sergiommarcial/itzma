@@ -7,10 +7,11 @@ mod common;
 use std::sync::Arc;
 
 use common::counting::CountingStore;
+use itzma_core::geo::GeoPoint;
 use itzma_core::{
-    AttrSchema, AttrType, DEFAULT_RRF_K, DenseSource, Document, Fusion, ItzmaError, LookupSource,
-    MAX_SOURCES, Metric, Namespace, Predicate, Schema, SearchRequest, SourceMatch, SourceSpec,
-    SparseSource,
+    AttrSchema, AttrType, BaseScore, Boost, DEFAULT_RRF_K, Decay, DenseSource, DepthPolicy,
+    Document, Fusion, ItzmaError, LookupSource, MAX_BOOSTS, MAX_SOURCES, Metric, Namespace, Pin,
+    Predicate, Schema, SearchRequest, SourceMatch, SourceSpec, SparseSource,
 };
 use object_store::ObjectStore;
 
@@ -20,6 +21,9 @@ fn schema() -> Schema {
     Schema::new(DIM, Metric::L2).with_attrs(
         AttrSchema::new()
             .field("tag", AttrType::Text)
+            .field("listed", AttrType::Number)
+            .field("stock", AttrType::Bool)
+            .field("place", AttrType::GeoPoint)
             .indexed_field("sku", AttrType::Text),
     )
 }
@@ -173,4 +177,273 @@ async fn a_single_source_hit_has_its_score_and_one_match() {
         .collect();
     assert_eq!(ranks, vec![("d3".into(), None, 1), ("d1".into(), None, 2)]);
     assert!(lookup.hits.iter().all(|h| h.sources[0].raw.is_none()));
+}
+
+fn here() -> GeoPoint {
+    GeoPoint::new(10.0, 10.0).unwrap()
+}
+
+fn proximity(field: &str) -> Boost {
+    Boost::Proximity {
+        field: field.to_owned(),
+        origin: here(),
+        scale_m: 10_000.0,
+        decay: Decay::Exponential,
+        weight: 0.1,
+        label: None,
+    }
+}
+
+fn freshness(field: &str) -> Boost {
+    Boost::Freshness {
+        field: field.to_owned(),
+        origin: None,
+        half_life_secs: 86_400.0,
+        weight: 0.1,
+        label: None,
+    }
+}
+
+fn one() -> SearchRequest {
+    SearchRequest::dense(vec![0.0; DIM], 3)
+}
+
+#[tokio::test]
+async fn a_bad_ranking_request_is_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = namespace(counting.clone() as Arc<dyn ObjectStore>).await;
+    let mut many = one();
+    for _ in 0..=MAX_BOOSTS {
+        many = many.boost(proximity("place"));
+    }
+    let weighted = |weight: f32| {
+        one().boost(Boost::Match {
+            predicate: Predicate::is_true("stock"),
+            weight,
+            label: None,
+        })
+    };
+    let prox = |scale_m: f64, weight: f32, origin: GeoPoint| {
+        one().boost(Boost::Proximity {
+            field: "place".to_owned(),
+            origin,
+            scale_m,
+            decay: Decay::Linear,
+            weight,
+            label: None,
+        })
+    };
+    let fresh = |half_life_secs: f64| {
+        one().boost(Boost::Freshness {
+            field: "listed".to_owned(),
+            origin: None,
+            half_life_secs,
+            weight: 0.1,
+            label: None,
+        })
+    };
+    let bad_origin = GeoPoint {
+        lat: 91.0,
+        lon: 0.0,
+    };
+    let cases: Vec<(&str, SearchRequest)> = vec![
+        ("17 boosts", many),
+        ("a NaN weight", weighted(f32::NAN)),
+        ("an infinite weight", weighted(f32::INFINITY)),
+        ("a NaN scale", prox(f64::NAN, 0.1, here())),
+        ("a zero scale", prox(0.0, 0.1, here())),
+        ("a negative scale", prox(-1.0, 0.1, here())),
+        (
+            "an infinite proximity weight",
+            prox(1.0, f32::INFINITY, here()),
+        ),
+        ("an origin at latitude 91", prox(1.0, 0.1, bad_origin)),
+        ("a zero half life", fresh(0.0)),
+        ("a NaN half life", fresh(f64::NAN)),
+        ("freshness on a text field", one().boost(freshness("tag"))),
+        (
+            "freshness on an undeclared field",
+            one().boost(freshness("nope")),
+        ),
+        (
+            "proximity on a number field",
+            one().boost(proximity("listed")),
+        ),
+        (
+            "a match on an undeclared field",
+            one().boost(Boost::Match {
+                predicate: Predicate::is_true("nope"),
+                weight: 1.0,
+                label: None,
+            }),
+        ),
+        ("similarity on L2", one().base(Some(BaseScore::Similarity))),
+        (
+            "rrf base with one source and no fusion",
+            one().base(Some(BaseScore::Rrf)),
+        ),
+        ("a NaN min_base", one().min_base(Some(f32::NAN))),
+        (
+            "an infinite min_final",
+            one().min_final(Some(f32::INFINITY)),
+        ),
+        (
+            "a NaN max_distance",
+            SearchRequest::dense(vec![0.0; DIM], 3).source(SourceSpec::Dense(
+                DenseSource::new(vec![0.0; DIM]).max_distance(Some(f32::NAN)),
+            )),
+        ),
+        (
+            "a NaN min_score",
+            SearchRequest::sparse(vec![(1, 1.0)], 3).source(SourceSpec::Sparse(
+                SparseSource::new(vec![(1, 1.0)]).min_score(Some(f32::NAN)),
+            )),
+        ),
+        ("an empty pin id", one().pin(Pin::Ids(vec![String::new()]))),
+        (
+            "1001 pinned ids",
+            one().pin(Pin::Ids((0..1001).map(|i| format!("p{i}")).collect())),
+        ),
+        (
+            "a pin lookup on an unindexed field",
+            one().pin(Pin::Lookup {
+                field: "tag".to_owned(),
+                values: vec!["x".to_owned()],
+            }),
+        ),
+    ];
+    counting.reset();
+    for (what, request) in cases {
+        let err = ns.search(&request).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ItzmaError::InvalidQuery(_)
+                    | ItzmaError::UnknownAttr { .. }
+                    | ItzmaError::AttrTypeMismatch { .. }
+                    | ItzmaError::InvalidAttrs(..)
+                    | ItzmaError::InvalidId(..)
+            ),
+            "{what}: {err:?}"
+        );
+    }
+    assert_eq!(counting.requests(), 0);
+}
+
+#[test]
+fn a_request_with_no_ranking_serializes_as_before() {
+    let json = serde_json::to_value(one()).unwrap();
+    let keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for key in [
+        "boosts",
+        "pins",
+        "base",
+        "min_base",
+        "min_final",
+        "explain",
+        "now",
+    ] {
+        assert!(!keys.contains(&key), "{key} leaked into a plain request");
+    }
+    let old = serde_json::json!({
+        "top_k": 3,
+        "sources": [{ "dense": { "vector": [0.0, 0.0, 0.0, 0.0] } }],
+    });
+    let request: SearchRequest = serde_json::from_value(old).unwrap();
+    assert!(request.boosts.is_empty() && request.pins.is_empty() && !request.explain);
+    assert_eq!(request.now, None);
+}
+
+#[tokio::test]
+async fn rrf_weights_whose_sum_overflows_are_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = namespace(counting.clone() as Arc<dyn ObjectStore>).await;
+    counting.reset();
+    let huge = Fusion::Rrf {
+        k: DEFAULT_RRF_K,
+        weights: Some(vec![1e308, 1e308]),
+    };
+    let err = ns.search(&two().fusion(Some(huge))).await.unwrap_err();
+    assert!(matches!(err, ItzmaError::InvalidQuery(_)), "{err:?}");
+    assert_eq!(counting.requests(), 0);
+}
+
+#[test]
+fn the_default_depth_policy_is_twice_top_k_and_at_least_twenty() {
+    let policy = DepthPolicy::default();
+    assert_eq!((policy.factor, policy.min), (2, 20));
+    assert_eq!(policy.depth(3), 20);
+    assert_eq!(policy.depth(10), 20);
+    assert_eq!(policy.depth(50), 100);
+    assert_eq!(itzma_core::source_depth(10, None), 20);
+    assert_eq!(itzma_core::source_depth(10, Some(7)), 7);
+}
+
+#[tokio::test]
+async fn a_depth_policy_sets_the_depth_of_every_source_that_names_none() {
+    use itzma_core::{Stage, TraceLevel};
+    let ns = namespace(Arc::new(object_store::memory::InMemory::new())).await;
+    // The fuse stage's input is the lists' total length: what the sources
+    // returned. Six documents, each in both lists.
+    let listed = |request: SearchRequest| async {
+        let response = ns.search(&request.trace(TraceLevel::Counts)).await.unwrap();
+        let trace = response.trace.unwrap();
+        let fuse = trace
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Fuse)
+            .unwrap();
+        fuse.input
+    };
+    let base = || SearchRequest::dense(vec![0.0; DIM], 1).source(sparse());
+    assert_eq!(
+        listed(base()).await,
+        12,
+        "the default depth of 20 reaches all six"
+    );
+    let tight = base().depth_policy(Some(DepthPolicy::new(1, 2)));
+    assert_eq!(listed(tight).await, 4, "two per source");
+    // A source's own depth still wins.
+    let own = SearchRequest::dense(vec![0.0; DIM], 1)
+        .source(SourceSpec::Sparse(
+            SparseSource::new(vec![(1, 1.0)]).depth(Some(6)),
+        ))
+        .depth_policy(Some(DepthPolicy::new(1, 2)));
+    assert_eq!(
+        listed(own).await,
+        8,
+        "two from the dense source, six from its own"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_depth_policy_is_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = namespace(counting.clone() as Arc<dyn ObjectStore>).await;
+    counting.reset();
+    for (factor, min) in [(0, 20), (2, 0)] {
+        let request = two().depth_policy(Some(DepthPolicy::new(factor, min)));
+        let err = ns.search(&request).await.unwrap_err();
+        assert!(
+            matches!(err, ItzmaError::InvalidQuery(_)),
+            "{factor} {min}: {err:?}"
+        );
+    }
+    assert_eq!(counting.requests(), 0);
+}
+
+#[test]
+fn a_request_without_a_depth_policy_serializes_as_before() {
+    let json = serde_json::to_value(two()).unwrap();
+    assert!(json.get("depth_policy").is_none());
+    let with = serde_json::to_value(two().depth_policy(Some(DepthPolicy::new(3, 40)))).unwrap();
+    assert_eq!(
+        with["depth_policy"],
+        serde_json::json!({ "factor": 3, "min": 40 })
+    );
 }

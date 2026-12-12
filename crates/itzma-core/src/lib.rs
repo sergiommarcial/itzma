@@ -204,11 +204,13 @@ pub use put::{
 pub use query::{DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, QueryOptions};
 pub use recover::RecoverReport;
 pub use retrieval::{
-    DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS, DenseSource, DropReason, Fusion,
-    GeoDistance, GetOptions, GetResult, IndexLabel, LookupOptions, LookupSource, MAX_GET_IDS,
-    MAX_LOOKUP_VALUES, MAX_SOURCES, Record, SearchHit, SearchRequest, SearchResponse, Snapshot,
-    SourceLabel, SourceMatch, SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage,
-    StageTrace, Trace, TraceLevel, TracedId, TracedIds, source_depth,
+    BaseExplain, BaseScore, Boost, Contribution, ContributionInput, DEFAULT_RRF_K,
+    DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS, Decay, DenseSource,
+    DepthPolicy, DropReason, Explanation, Fusion, GeoDistance, GetOptions, GetResult, IndexLabel,
+    LookupOptions, LookupSource, MAX_BOOSTS, MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES, Pin,
+    Record, SearchHit, SearchRequest, SearchResponse, Snapshot, SourceLabel, SourceMatch,
+    SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace,
+    TraceLevel, TracedId, TracedIds, source_depth,
 };
 pub use search::Hit;
 pub use segment::Matrix;

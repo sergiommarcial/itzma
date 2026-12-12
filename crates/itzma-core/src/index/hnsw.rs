@@ -461,11 +461,11 @@ fn build_graph(matrix: &[f32], dim: usize, rows: usize, metric: Metric) -> Resul
     let mut nodes: Vec<BuildNode> = Vec::with_capacity(rows);
     let mut entry_point: Option<u32> = None;
     let mut rng = Lcg(0x5eed);
-    let m_l = 1.0 / (M.max(2) as f64).ln();
+    let m_l = 1.0 / libm::log(M.max(2) as f64);
     let mut scratch = BuildScratch::default();
 
     for row in 0..rows as u32 {
-        let level = (-rng.next_f64().ln() * m_l).floor() as usize;
+        let level = (-libm::log(rng.next_f64()) * m_l).floor() as usize;
         let Some(mut ep) = entry_point else {
             nodes.push(BuildNode {
                 neighbors: vec![Vec::new(); level + 1],

@@ -230,6 +230,17 @@ response = ns.search([Dense(vector), Sparse({7: 1.0})], top_k=10)
 print(response.hits[0].sources)
 ```
 
+## Ranking controls
+
+Search can reject candidates using a dense source's maximum distance or a
+sparse source's minimum score. Ranking can apply a base relevance floor,
+attribute, freshness, and proximity boosts, and a final score floor. Set
+`explain=True` in Python to see how the hit's score was produced. Supply
+`now` to reproduce freshness calculations.
+
+Pins place eligible records first by ID or indexed lookup. They count
+toward `top_k`, and the search filter still applies to each pin.
+
 ## Record lookup and geographic filters
 
 `get` returns live records by ID in the order requested. `lookup` finds live

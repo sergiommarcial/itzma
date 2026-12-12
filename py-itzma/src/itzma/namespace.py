@@ -28,7 +28,19 @@ from itzma.reports import (
 from itzma.results import FilterPage, GetResult, Hits
 from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
-from itzma.search import Fusion, GeoDistance, SearchResponse, SearchTrace, Source, _request_json
+from itzma.search import (
+    Base,
+    Boost,
+    DepthPolicy,
+    Fusion,
+    GeoDistance,
+    Pin,
+    Ranking,
+    SearchResponse,
+    SearchTrace,
+    Source,
+    _request_json,
+)
 from itzma.store import Cache, FetchPolicy, Store
 
 
@@ -458,10 +470,27 @@ class Namespace(_Handle):
         trace: SearchTrace = "off",
         geo_distance: GeoDistance | None = None,
         fusion: Fusion | None = None,
+        boosts: Sequence[Boost] = (),
+        pins: Sequence[Pin] = (),
+        base: Base | None = None,
+        min_base: float | None = None,
+        min_final: float | None = None,
+        explain: bool = False,
+        now: int | None = None,
+        depth_policy: DepthPolicy | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
+        ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
         request = _request_json(
-            sources, _top_k(top_k), filter, fusion, exhaustive, trace, geo_distance
+            sources,
+            _top_k(top_k),
+            filter,
+            fusion,
+            exhaustive,
+            trace,
+            geo_distance,
+            ranking,
+            depth_policy,
         )
         return SearchResponse._from_json(self._handle().search(request))
 
@@ -753,10 +782,27 @@ class AsyncNamespace(_Handle):
         trace: SearchTrace = "off",
         geo_distance: GeoDistance | None = None,
         fusion: Fusion | None = None,
+        boosts: Sequence[Boost] = (),
+        pins: Sequence[Pin] = (),
+        base: Base | None = None,
+        min_base: float | None = None,
+        min_final: float | None = None,
+        explain: bool = False,
+        now: int | None = None,
+        depth_policy: DepthPolicy | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
+        ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
         request = _request_json(
-            sources, _top_k(top_k), filter, fusion, exhaustive, trace, geo_distance
+            sources,
+            _top_k(top_k),
+            filter,
+            fusion,
+            exhaustive,
+            trace,
+            geo_distance,
+            ranking,
+            depth_policy,
         )
         return SearchResponse._from_json(await self._handle().search_async(request))
 

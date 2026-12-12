@@ -220,9 +220,16 @@ pub(crate) fn check_filter(
     schema: &crate::document::Schema,
     filter: &Option<Predicate>,
 ) -> Result<()> {
-    let Some(predicate) = filter else {
-        return Ok(());
-    };
+    filter
+        .as_ref()
+        .map_or(Ok(()), |predicate| check_predicate(schema, predicate))
+}
+
+/// [`check_filter`] for a predicate that is there.
+pub(crate) fn check_predicate(
+    schema: &crate::document::Schema,
+    predicate: &Predicate,
+) -> Result<()> {
     if schema.attrs.is_free_form() {
         return Err(ItzmaError::InvalidQuery(
             "this namespace has no attribute schema, so there is nothing to filter on",

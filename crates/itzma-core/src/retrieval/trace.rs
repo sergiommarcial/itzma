@@ -136,6 +136,14 @@ pub enum DropReason {
     Pruned,
     /// Ranked below the page.
     OutsidePage,
+    /// Below a threshold or a floor of the request: a source's
+    /// `max_distance` or `min_score`, `min_base` or `min_final`; the stage
+    /// says which.
+    BelowThreshold,
+    /// A pinned record the request's filter excludes.
+    PinIneligible,
+    /// A pinned id, or a lookup value, that found no live record.
+    PinMissing,
 }
 
 /// How a source searched.
@@ -178,9 +186,18 @@ pub enum SourceStop {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Stage {
+    /// Matches a source's own threshold removed, before fusion.
+    SourceThreshold,
     /// The sources' lists deduplicated by id and fused: one
     /// record, however many sources returned it. Only in a hybrid search.
     Fuse,
+    /// Candidates whose base relevance is below `min_base`.
+    BaseThreshold,
+    /// Candidates whose final score is below `min_final`.
+    FinalThreshold,
+    /// The records the request's pins named: the eligible ones out, the
+    /// rest dropped.
+    Pin,
     /// Every source's kept rows ranked together and cut at `top_k`.
     Page,
     /// The page's attributes read.
@@ -430,16 +447,37 @@ pub(crate) struct SourceTraces {
     kept_ids: Vec<RowRecord>,
 }
 
-/// The trace of a hybrid search: every engine's sources by request
-/// source, then the fuse stage (the lists in, the distinct ids out), the
-/// page and the hydration.
+/// What the ranking stages after fusion did, for the trace.
+#[derive(Debug, Default)]
+pub(crate) struct RankTrace {
+    /// Whether any source has a threshold, and the matches they removed.
+    pub(crate) source_thresholds: bool,
+    pub(crate) removed: Vec<String>,
+    /// Whether `min_base` and `min_final` are set, and who they dropped.
+    pub(crate) min_base: bool,
+    pub(crate) below_base: Vec<String>,
+    pub(crate) min_final: bool,
+    pub(crate) below_final: Vec<String>,
+    /// Whether the request pins, and what its pins resolved to.
+    pub(crate) pinned: bool,
+    pub(crate) pin_found: Vec<String>,
+    pub(crate) pin_ineligible: Vec<String>,
+    pub(crate) pin_missing: Vec<String>,
+}
+
+/// The trace of a hybrid search: every engine's sources by
+/// request source, the thresholds, the fuse stage (the lists in, the
+/// distinct ids out), the floors and pins, the page and the hydration. A
+/// stage appears only when the request asked for what it does. `lists` are
+/// the sources' lists after their thresholds, and `listed` their length
+/// before.
 pub(crate) fn hybrid_trace(
     level: TraceLevel,
     parts: Vec<SourceTraces>,
     lists: &[SourceList],
     page: &[SearchHit],
-    snapshot: Snapshot,
-    attempts: u32,
+    ranking: &RankTrace,
+    (snapshot, attempts): (Snapshot, u32),
 ) -> Trace {
     let cap = match level {
         TraceLevel::Ids { max_per_stage } => Some(max_per_stage),
@@ -454,8 +492,95 @@ pub(crate) fn hybrid_trace(
         .collect();
     let fused = distinct.len() as u64;
     let output = page.len() as u64;
+    let stage = |stage, input, output, dropped, ids: Vec<RowRecord>| StageTrace {
+        stage,
+        input,
+        output,
+        dropped,
+        ids: cap.map(|cap| traced_ids(ids, cap)),
+    };
+    let rows = |ids: &[String], reason| -> Vec<RowRecord> {
+        ids.iter()
+            .map(|id| RowRecord {
+                id: id.clone(),
+                reason: Some(reason),
+                distance: None,
+            })
+            .collect()
+    };
+    let mut stages = Vec::new();
+    if ranking.source_thresholds {
+        let gone = ranking.removed.len() as u64;
+        stages.push(stage(
+            Stage::SourceThreshold,
+            listed + gone,
+            listed,
+            counted(DropReason::BelowThreshold, gone),
+            rows(&ranking.removed, DropReason::BelowThreshold),
+        ));
+    }
+    stages.push(stage(
+        Stage::Fuse,
+        listed,
+        fused,
+        BTreeMap::new(),
+        Vec::new(),
+    ));
+    let mut left = fused;
+    for (on, stage_kind, ids) in [
+        (ranking.min_base, Stage::BaseThreshold, &ranking.below_base),
+        (
+            ranking.min_final,
+            Stage::FinalThreshold,
+            &ranking.below_final,
+        ),
+    ] {
+        if on {
+            let gone = ids.len() as u64;
+            stages.push(stage(
+                stage_kind,
+                left,
+                left - gone,
+                counted(DropReason::BelowThreshold, gone),
+                rows(ids, DropReason::BelowThreshold),
+            ));
+            left -= gone;
+        }
+    }
+    // What can reach the page: the candidates the floors left and every
+    // pinned record, which skips the floors.
+    let below: HashSet<&str> = ranking
+        .below_base
+        .iter()
+        .chain(&ranking.below_final)
+        .map(String::as_str)
+        .collect();
+    let mut reachable: std::collections::BTreeSet<&str> = distinct
+        .into_iter()
+        .filter(|id| !below.contains(id))
+        .collect();
+    if ranking.pinned {
+        let (found, ineligible, missing) = (
+            ranking.pin_found.len() as u64,
+            ranking.pin_ineligible.len() as u64,
+            ranking.pin_missing.len() as u64,
+        );
+        let mut dropped = counted(DropReason::PinIneligible, ineligible);
+        dropped.extend(counted(DropReason::PinMissing, missing));
+        let mut ids = rows(&ranking.pin_ineligible, DropReason::PinIneligible);
+        ids.extend(rows(&ranking.pin_missing, DropReason::PinMissing));
+        stages.push(stage(
+            Stage::Pin,
+            found + ineligible + missing,
+            found,
+            dropped,
+            ids,
+        ));
+        reachable.extend(ranking.pin_found.iter().map(String::as_str));
+    }
     let on_page: HashSet<&str> = page.iter().map(|hit| hit.id.as_str()).collect();
-    let cut: Vec<RowRecord> = distinct
+    let reached = reachable.len() as u64;
+    let cut: Vec<RowRecord> = reachable
         .into_iter()
         .filter(|id| !on_page.contains(id))
         .map(|id| RowRecord {
@@ -464,28 +589,25 @@ pub(crate) fn hybrid_trace(
             distance: None,
         })
         .collect();
-    let stage = |stage, input, output, dropped, ids: Vec<RowRecord>| StageTrace {
-        stage,
-        input,
+    stages.push(stage(
+        Stage::Page,
+        reached,
         output,
-        dropped,
-        ids: cap.map(|cap| traced_ids(ids, cap)),
-    };
+        counted(DropReason::OutsidePage, reached.saturating_sub(output)),
+        cut,
+    ));
+    stages.push(stage(
+        Stage::Hydrate,
+        output,
+        output,
+        BTreeMap::new(),
+        Vec::new(),
+    ));
     Trace {
         snapshot,
         attempts,
         sources,
-        stages: vec![
-            stage(Stage::Fuse, listed, fused, BTreeMap::new(), Vec::new()),
-            stage(
-                Stage::Page,
-                fused,
-                output,
-                counted(DropReason::OutsidePage, fused.saturating_sub(output)),
-                cut,
-            ),
-            stage(Stage::Hydrate, output, output, BTreeMap::new(), Vec::new()),
-        ],
+        stages,
     }
 }
 

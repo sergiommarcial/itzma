@@ -1354,7 +1354,13 @@ fn hybrid_search(c: &mut Criterion, rt: &Runtime) {
         .source(SourceSpec::Sparse(SparseSource::new(vec![(3, 1.0)])));
     for (name, request) in [
         ("standard", request.clone()),
-        ("exhaustive", request.exhaustive(true)),
+        ("exhaustive", request.clone().exhaustive(true)),
+        (
+            "pinned",
+            request
+                .clone()
+                .pin(itzma_core::Pin::Ids(vec!["doc-1".into()])),
+        ),
     ] {
         group.bench_function(name, |b| {
             let ns = open();

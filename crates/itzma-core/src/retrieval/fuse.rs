@@ -60,9 +60,57 @@ pub(crate) fn resolve(fusion: Option<&Fusion>, sources: usize) -> ResolvedFusion
     }
 }
 
+/// A fused candidate and the `f64` score its hit's `f32` one was cut from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Scored {
+    pub(crate) hit: SearchHit,
+    pub(crate) score: Option<f64>,
+}
+
 /// The answer of `lists` under `fusion`, at most `top_k` hits, best first.
+#[cfg(test)]
 pub(crate) fn fuse(lists: &[SourceList], fusion: &ResolvedFusion, top_k: usize) -> Vec<SearchHit> {
-    rrf(lists, fusion.k, &fusion.weights, top_k)
+    fuse_all(lists, fusion)
+        .into_iter()
+        .take(top_k)
+        .map(|scored| scored.hit)
+        .collect()
+}
+
+/// Every candidate of `lists` under `fusion`, best first, none cut: what the
+/// ranking stages work on.
+pub(crate) fn fuse_all(lists: &[SourceList], fusion: &ResolvedFusion) -> Vec<Scored> {
+    rrf(lists, fusion.k, &fusion.weights)
+}
+
+/// One list's records in its own order and score, without fusion: `-raw`
+/// for a dense list, `raw` for a sparse one, none for a lookup.
+pub(crate) fn single_all(list: &SourceList) -> Vec<Scored> {
+    list.hits
+        .iter()
+        .enumerate()
+        .map(|(at, hit)| {
+            let score = hit.raw.map(|raw| match list.kind {
+                SourceKind::Dense => -f64::from(raw),
+                SourceKind::Sparse | SourceKind::Lookup => f64::from(raw),
+            });
+            Scored {
+                hit: SearchHit {
+                    id: hit.id.clone(),
+                    score: score.map(|s| s as f32),
+                    sources: vec![SourceMatch {
+                        source: 0,
+                        raw: hit.raw,
+                        rank: at as u32 + 1,
+                    }],
+                    attrs: hit.attrs.clone(),
+                    geo_distance_m: None,
+                    explanation: None,
+                },
+                score,
+            }
+        })
+        .collect()
 }
 
 /// A record being fused: its terms, where it was listed and its attributes.
@@ -74,12 +122,12 @@ struct Candidate {
 
 /// The sum of `terms`, taken in ascending order so it is the same whatever
 /// order the sources came in: addition in `f64` is not associative.
-fn sum_terms(terms: &mut [f64]) -> f64 {
+pub(crate) fn sum_terms(terms: &mut [f64]) -> f64 {
     terms.sort_by(f64::total_cmp);
     terms.iter().sum()
 }
 
-fn rrf(lists: &[SourceList], k: u32, weights: &[f64], top_k: usize) -> Vec<SearchHit> {
+fn rrf(lists: &[SourceList], k: u32, weights: &[f64]) -> Vec<Scored> {
     let mut candidates: BTreeMap<&str, Candidate> = BTreeMap::new();
     for (source, list) in lists.iter().enumerate() {
         let weight = weights.get(source).copied().unwrap_or(1.0);
@@ -102,25 +150,30 @@ fn rrf(lists: &[SourceList], k: u32, weights: &[f64], top_k: usize) -> Vec<Searc
             });
         }
     }
-    let mut hits: Vec<SearchHit> = candidates
+    let mut scored: Vec<Scored> = candidates
         .into_iter()
         .map(|(id, mut candidate)| {
             let score = sum_terms(&mut candidate.terms);
-            SearchHit {
-                id: id.to_owned(),
-                score: Some(score as f32),
-                sources: candidate.sources,
-                attrs: candidate.attrs,
-                geo_distance_m: None,
+            Scored {
+                hit: SearchHit {
+                    id: id.to_owned(),
+                    score: Some(score as f32),
+                    sources: candidate.sources,
+                    attrs: candidate.attrs,
+                    geo_distance_m: None,
+                    explanation: None,
+                },
+                score: Some(score),
             }
         })
         .collect();
-    hits.sort_by(|a, b| {
-        let (a_score, b_score) = (a.score.unwrap_or(0.0), b.score.unwrap_or(0.0));
-        b_score.total_cmp(&a_score).then_with(|| a.id.cmp(&b.id))
+    scored.sort_by(|a, b| {
+        let (a_score, b_score) = (a.hit.score.unwrap_or(0.0), b.hit.score.unwrap_or(0.0));
+        b_score
+            .total_cmp(&a_score)
+            .then_with(|| a.hit.id.cmp(&b.hit.id))
     });
-    hits.truncate(top_k);
-    hits
+    scored
 }
 
 #[cfg(test)]
@@ -347,5 +400,34 @@ mod tests {
             ),
             rrf_of(5, &[2.0, 0.5])
         );
+    }
+
+    #[test]
+    fn fuse_all_is_fuse_before_the_cut() {
+        let dense = list(SourceKind::Dense, &[("a", Some(0.1)), ("b", Some(0.2))]);
+        let sparse = list(SourceKind::Sparse, &[("b", Some(9.0)), ("c", Some(1.0))]);
+        let fusion = rrf_of(60, &[1.0, 1.0]);
+        let all = fuse_all(&[dense.clone(), sparse.clone()], &fusion);
+        let cut = fuse(&[dense, sparse], &fusion, 2);
+        assert_eq!(all.len(), 3);
+        let first: Vec<SearchHit> = all.iter().take(2).map(|s| s.hit.clone()).collect();
+        assert_eq!(first, cut);
+        // The f64 score the f32 one was cut from.
+        let top = all[0].score.unwrap();
+        assert_eq!(top, 1.0 / 62.0 + 1.0 / 61.0);
+        assert_eq!(all[0].hit.score, Some(top as f32));
+    }
+
+    #[test]
+    fn single_all_keeps_one_lists_order_and_native_scores() {
+        let dense = list(SourceKind::Dense, &[("a", Some(0.5)), ("b", Some(2.0))]);
+        let all = single_all(&dense);
+        assert_eq!(all[0].score, Some(-0.5));
+        assert_eq!(all[1].hit.sources[0].rank, 2);
+        let sparse = single_all(&list(SourceKind::Sparse, &[("a", Some(3.0))]));
+        assert_eq!(sparse[0].hit.score, Some(3.0));
+        let lookup = single_all(&list(SourceKind::Lookup, &[("a", None)]));
+        assert_eq!(lookup[0].hit.score, None);
+        assert_eq!(lookup[0].score, None);
     }
 }

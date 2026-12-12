@@ -126,3 +126,11 @@ def test_maintenance_lease_defaults_match_the_core() -> None:
 def test_maintenance_is_on_by_default(cls: type, method: str) -> None:
     default = inspect.signature(getattr(cls, method)).parameters["maintenance"].default
     assert default == itzma.Maintenance()
+
+
+def test_fusion_defaults_match_the_core() -> None:
+    assert itzma.Rrf().k == D["fusion"]["rrf_k"]
+    assert itzma.Dense([0.0]).rerank == D["query"]["rerank"]
+    policy = itzma.DepthPolicy()
+    assert policy.min == D["fusion"]["source_depth_min"]
+    assert policy.factor == D["fusion"]["source_depth_factor"]
