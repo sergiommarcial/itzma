@@ -448,9 +448,9 @@ pub(crate) fn select(
             }
             if let (Some(theirs), Some(mine), Some(Fingerprint::NearDuplicate { max_distance })) =
                 (other.vector, vector, &diversity.fingerprint)
-                && crate::search::distance(metric, theirs, mine) <= *max_distance
             {
-                other.near_duplicate = true;
+                other.near_duplicate |=
+                    crate::search::distance(metric, theirs, mine) <= *max_distance;
             }
         }
     };
@@ -543,9 +543,10 @@ pub(crate) fn select(
     }
     let mut counted: HashSet<&str> = HashSet::new();
     for (hit, key) in page.iter().zip(&page_groups) {
-        if let (Some(value), Some(key)) = (&hit.group, key)
-            && counted.insert(key)
-        {
+        let (Some(value), Some(key)) = (&hit.group, key) else {
+            continue;
+        };
+        if counted.insert(key) {
             selection.group_counts.push(GroupCount {
                 group: value.clone(),
                 candidates: counts.get(key).copied().unwrap_or(0),

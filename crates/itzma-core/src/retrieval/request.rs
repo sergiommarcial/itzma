@@ -577,8 +577,10 @@ impl SearchRequest {
             }
             _ => {}
         }
-        if let Some(lambda) = diversity.mmr.and_then(|mmr| mmr.lambda)
-            && !(0.0..=1.0).contains(&lambda)
+        if diversity
+            .mmr
+            .and_then(|mmr| mmr.lambda)
+            .is_some_and(|lambda| !(0.0..=1.0).contains(&lambda))
         {
             return Err(ItzmaError::InvalidQuery("lambda must be in 0 to 1"));
         }
