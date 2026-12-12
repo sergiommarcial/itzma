@@ -17,6 +17,18 @@ use std::sync::Arc;
 
 const DIM: usize = 8;
 
+/// A search's hits as the engines' [`Hit`](itzma_core::Hit)s: the distance is
+/// the negated score.
+fn engine_hits(hits: Vec<itzma_core::SearchHit>) -> Vec<itzma_core::Hit> {
+    hits.into_iter()
+        .map(|h| itzma_core::Hit {
+            id: h.id,
+            distance: -h.score.unwrap(),
+            attrs: h.attrs,
+        })
+        .collect()
+}
+
 const TIGHT: CompactionOptions = CompactionOptions {
     max_segments: 1,
     max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
@@ -60,11 +72,7 @@ async fn assert_search_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .search(&SearchRequest::dense(query, 10).filter(filter.clone()))
             .await
             .unwrap();
-        let new: Vec<itzma_core::Hit> = new
-            .hits
-            .into_iter()
-            .map(|h| h.try_into().unwrap())
-            .collect();
+        let new: Vec<itzma_core::Hit> = engine_hits(new.hits);
         assert_eq!(new, old, "{stage}: dense, filter {filter:?}");
 
         let sparse = vec![(3, 1.0), (8, 2.0), (3, 3.0)];
@@ -80,11 +88,7 @@ async fn assert_search_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .search(&SearchRequest::sparse(sparse, 10).filter(filter.clone()))
             .await
             .unwrap();
-        let new: Vec<itzma_core::Hit> = new
-            .hits
-            .into_iter()
-            .map(|h| h.try_into().unwrap())
-            .collect();
+        let new: Vec<itzma_core::Hit> = engine_hits(new.hits);
         assert_eq!(new, old, "{stage}: sparse, filter {filter:?}");
     }
 }
@@ -243,11 +247,7 @@ async fn assert_exhaustive_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             .await
             .unwrap();
         let ids = |hits: &[itzma_core::Hit]| hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
-        let oracle_hits: Vec<itzma_core::Hit> = oracle
-            .hits
-            .into_iter()
-            .map(|h| h.try_into().unwrap())
-            .collect();
+        let oracle_hits: Vec<itzma_core::Hit> = engine_hits(oracle.hits);
         assert_eq!(
             ids(&oracle_hits),
             ids(&exact),
@@ -280,11 +280,7 @@ async fn assert_exhaustive_agrees(ns: &Namespace, rng: &mut Lcg, stage: &str) {
             )
             .await
             .unwrap();
-        let oracle_hits: Vec<itzma_core::Hit> = oracle
-            .hits
-            .into_iter()
-            .map(|h| h.try_into().unwrap())
-            .collect();
+        let oracle_hits: Vec<itzma_core::Hit> = engine_hits(oracle.hits);
         assert_eq!(
             ids(&oracle_hits),
             ids(&engine),

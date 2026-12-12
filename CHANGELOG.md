@@ -23,6 +23,10 @@ that section into the version's notes.
   per-hit distance from an origin. Geographic namespaces use WAL gate 12
   and typed segment column tag 5.
 
+- Hybrid search combines dense, sparse, and lookup sources by reciprocal
+  rank fusion. Each source shares one snapshot and read budget, and each
+  hit reports its score and contributing ranks.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

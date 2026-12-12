@@ -304,7 +304,7 @@ async fn a_lookup_search_equals_lookup() {
             let hits = ns.search(&request).await.unwrap().hits;
             let hit_ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
             assert_eq!(hit_ids, ids(&got), "{}: exhaustive {exhaustive}", b.name);
-            assert!(hits.iter().all(|h| h.distance.is_none()));
+            assert!(hits.iter().all(|h| h.score.is_none()));
         }
         let only_b = Some(Predicate::Text {
             field: "note".into(),

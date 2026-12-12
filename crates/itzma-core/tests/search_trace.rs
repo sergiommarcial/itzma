@@ -461,3 +461,199 @@ async fn a_lookup_trace_counts_what_it_read() {
     assert_eq!(source.requests as usize, counted, "{paths:?}");
     assert!(source.bytes > 0);
 }
+
+fn hybrid_request() -> SearchRequest {
+    use itzma_core::{LookupSource, SourceSpec, SparseSource};
+    SearchRequest::dense(vec![0.1; DIM], 10)
+        .source(SourceSpec::Sparse(SparseSource::new(vec![
+            (3, 1.0),
+            (8, 2.0),
+        ])))
+        .source(SourceSpec::Lookup(LookupSource::new("tag", &["rare"])))
+}
+
+fn per_request_source(trace: &Trace, request_source: usize) -> Vec<&itzma_core::SourceTrace> {
+    trace
+        .sources
+        .iter()
+        .filter(|s| s.request_source == request_source)
+        .collect()
+}
+
+#[tokio::test]
+async fn every_row_a_hybrid_source_proposed_is_kept_or_dropped() {
+    let ns = populated(common::memory()).await;
+    for request in [hybrid_request(), hybrid_request().filter(rare())] {
+        let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+        for at in 0..3 {
+            let sources = per_request_source(&trace, at);
+            assert!(!sources.is_empty(), "request source {at}: {trace:?}");
+            for source in sources {
+                let gone = dropped(&source.dropped, DropReason::Shadowed)
+                    + dropped(&source.dropped, DropReason::Ineligible)
+                    + dropped(&source.dropped, DropReason::Pruned);
+                assert_eq!(source.proposed, source.kept + gone, "{source:?}");
+            }
+        }
+        assert!(trace.sources.iter().all(|s| s.request_source < 3));
+    }
+}
+
+#[tokio::test]
+async fn the_fuse_stage_accounts_for_the_lists() {
+    let ns = populated(common::memory()).await;
+    let mut request = hybrid_request();
+    for source in &mut request.sources {
+        match source {
+            itzma_core::SourceSpec::Dense(dense) => dense.depth = Some(50),
+            itzma_core::SourceSpec::Sparse(sparse) => sparse.depth = Some(50),
+            itzma_core::SourceSpec::Lookup(lookup) => lookup.depth = Some(50),
+            _ => {}
+        }
+    }
+    let (response, trace) = traced(
+        &ns,
+        &request,
+        TraceLevel::Ids {
+            max_per_stage: 1_000,
+        },
+    )
+    .await;
+    let stages: Vec<Stage> = trace.stages.iter().map(|s| s.stage).collect();
+    assert_eq!(stages, [Stage::Fuse, Stage::Page, Stage::Hydrate]);
+    let (fuse, page) = (&trace.stages[0], &trace.stages[1]);
+    let kept: u64 = trace.sources.iter().map(|s| s.kept).sum();
+    assert!(fuse.output < fuse.input, "the lists overlap: {fuse:?}");
+    assert!(fuse.input <= kept, "{fuse:?} against {kept} kept");
+    assert_eq!(page.input, fuse.output);
+    assert_eq!(page.output, response.hits.len() as u64);
+    assert_eq!(
+        dropped(&page.dropped, DropReason::OutsidePage),
+        fuse.output - page.output
+    );
+    let cut = page.ids.as_ref().unwrap();
+    assert_eq!(
+        cut.ids.len() as u64 + cut.omitted,
+        fuse.output - page.output
+    );
+    assert!(
+        cut.ids
+            .iter()
+            .all(|row| response.hits.iter().all(|h| h.id != row.id))
+    );
+}
+
+#[tokio::test]
+async fn a_one_source_trace_keeps_its_phase_0_shape() {
+    let ns = populated(common::memory()).await;
+    let (_, trace) = traced(
+        &ns,
+        &SearchRequest::dense(vec![0.1; DIM], 10),
+        TraceLevel::Counts,
+    )
+    .await;
+    assert!(trace.sources.iter().all(|s| s.request_source == 0));
+    let stages: Vec<Stage> = trace.stages.iter().map(|s| s.stage).collect();
+    assert_eq!(stages, [Stage::Page, Stage::Hydrate]);
+}
+
+#[tokio::test]
+async fn an_exhaustive_hybrid_trace_has_a_source_per_scorer() {
+    let ns = populated(common::memory()).await;
+    let (_, trace) = traced(&ns, &hybrid_request().exhaustive(true), TraceLevel::Counts).await;
+    let scored: Vec<_> = trace
+        .sources
+        .iter()
+        .filter(|s| s.source == SourceLabel::Exhaustive)
+        .collect();
+    let mut at: Vec<usize> = scored.iter().map(|s| s.request_source).collect();
+    at.sort_unstable();
+    assert_eq!(at, [0, 1], "{trace:?}");
+    assert!(
+        trace
+            .sources
+            .iter()
+            .any(|s| matches!(s.source, SourceLabel::Lookup { .. }) && s.request_source == 2)
+    );
+}
+
+#[tokio::test]
+async fn hybrid_requests_and_bytes_are_counted_per_source() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = populated(counting.clone() as Arc<dyn ObjectStore>).await;
+    let request = hybrid_request();
+    counting.reset();
+    let (_, trace) = traced(&ns, &request, TraceLevel::Counts).await;
+    let paths = counting.paths();
+    let counted = paths
+        .iter()
+        .filter(|p| p.contains("/segments/") || p.contains("/wal/"))
+        .count();
+    let total: u64 = trace.sources.iter().map(|s| s.requests).sum();
+    assert_eq!(total as usize, counted, "{paths:?}");
+    for at in 0..3 {
+        let own: u64 = per_request_source(&trace, at)
+            .iter()
+            .map(|s| s.requests)
+            .sum();
+        assert!(own > 0, "request source {at} read nothing: {trace:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_hybrid_trace_is_the_same_on_every_run() {
+    let base = common::memory();
+    near_and_far(base.clone()).await;
+    let jittered = Latency::jittered(base, std::time::Duration::from_millis(3), 11);
+    let ns = Arc::new(
+        Namespace::open(jittered as Arc<dyn ObjectStore>, "docs")
+            .await
+            .unwrap(),
+    );
+    let request = SearchRequest::dense(vec![0.0; DIM], 10)
+        .source(itzma_core::SourceSpec::Sparse(
+            itzma_core::SparseSource::new(vec![(1, 1.0)]),
+        ))
+        .trace(TraceLevel::ids());
+    let mut first: Option<Trace> = None;
+    for concurrent in 1..=6 {
+        let runs = (0..concurrent).map(|_| {
+            let (ns, request) = (Arc::clone(&ns), request.clone());
+            tokio::spawn(async move { ns.search(&request).await.unwrap() })
+        });
+        for run in futures::future::join_all(runs).await {
+            let mut trace = run.unwrap().trace.unwrap();
+            for source in &mut trace.sources {
+                source.requests = 0;
+                source.bytes = 0;
+            }
+            match &first {
+                None => first = Some(trace),
+                Some(first) => assert_eq!(&trace, first),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_exhaustive_hybrid_counts_its_one_pass_once() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = populated(counting.clone() as Arc<dyn ObjectStore>).await;
+    counting.reset();
+    let (_, trace) = traced(&ns, &hybrid_request().exhaustive(true), TraceLevel::Counts).await;
+    let paths = counting.paths();
+    let counted = paths
+        .iter()
+        .filter(|p| p.contains("/segments/") || p.contains("/wal/"))
+        .count();
+    let total: u64 = trace.sources.iter().map(|s| s.requests).sum();
+    assert_eq!(total as usize, counted, "{paths:?}");
+    let bytes: u64 = trace.sources.iter().map(|s| s.bytes).sum();
+    // Everything but the manifest, which is no source's.
+    assert!(bytes <= counting.bytes(), "{bytes} of {}", counting.bytes());
+    assert!(
+        bytes * 100 >= counting.bytes() * 99,
+        "{bytes} of {}",
+        counting.bytes()
+    );
+}

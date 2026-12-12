@@ -28,15 +28,7 @@ from itzma.reports import (
 from itzma.results import FilterPage, GetResult, Hits
 from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
-from itzma.search import (
-    Dense,
-    GeoDistance,
-    Lookup,
-    SearchResponse,
-    SearchTrace,
-    Sparse,
-    _request_json,
-)
+from itzma.search import Fusion, GeoDistance, SearchResponse, SearchTrace, Source, _request_json
 from itzma.store import Cache, FetchPolicy, Store
 
 
@@ -458,16 +450,19 @@ class Namespace(_Handle):
 
     def search(
         self,
-        source: Dense | Sparse | Lookup,
+        sources: Source | Sequence[Source],
         top_k: int = 10,
         *,
         filter: Expr | None = None,
         exhaustive: bool = False,
         trace: SearchTrace = "off",
         geo_distance: GeoDistance | None = None,
+        fusion: Fusion | None = None,
     ) -> SearchResponse:
-        """Search one source and return its hits, snapshot, and optional trace."""
-        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace, geo_distance)
+        """Search one or several sources with optional rank fusion."""
+        request = _request_json(
+            sources, _top_k(top_k), filter, fusion, exhaustive, trace, geo_distance
+        )
         return SearchResponse._from_json(self._handle().search(request))
 
     def query_sparse(
@@ -750,16 +745,19 @@ class AsyncNamespace(_Handle):
 
     async def search(
         self,
-        source: Dense | Sparse | Lookup,
+        sources: Source | Sequence[Source],
         top_k: int = 10,
         *,
         filter: Expr | None = None,
         exhaustive: bool = False,
         trace: SearchTrace = "off",
         geo_distance: GeoDistance | None = None,
+        fusion: Fusion | None = None,
     ) -> SearchResponse:
-        """Search one source and return its hits, snapshot, and optional trace."""
-        request = _request_json(source, _top_k(top_k), filter, exhaustive, trace, geo_distance)
+        """Search one or several sources with optional rank fusion."""
+        request = _request_json(
+            sources, _top_k(top_k), filter, fusion, exhaustive, trace, geo_distance
+        )
         return SearchResponse._from_json(await self._handle().search_async(request))
 
     async def query_sparse(

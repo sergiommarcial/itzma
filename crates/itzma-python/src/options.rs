@@ -191,6 +191,7 @@ pub(crate) fn defaults() -> Value {
         "filter": serde_json::to_value(FilterOptions::default()).unwrap_or_default(),
         "index": serde_json::to_value(IndexOptions::default()).unwrap_or_default(),
         "index_sparse": serde_json::to_value(IndexSparseOptions::default()).unwrap_or_default(),
+        "fusion": {"rrf_k": itzma_core::DEFAULT_RRF_K, "source_depth_min": itzma_core::DEFAULT_SOURCE_DEPTH_MIN},
         "get": serde_json::to_value(itzma_core::GetOptions::default()).unwrap_or_default(),
         "index_attrs": serde_json::to_value(IndexAttrsOptions::default()).unwrap_or_default(),
         "scan": {

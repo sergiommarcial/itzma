@@ -11,12 +11,31 @@ use crate::sparse_query;
 /// How many ids [`TraceLevel::ids`] keeps per stage.
 pub const DEFAULT_TRACE_IDS: usize = 1_000;
 
+/// The `k` of reciprocal rank fusion when a request does not choose one
+/// (Cormack, Clarke and Buettcher, 2009).
+pub const DEFAULT_RRF_K: u32 = 60;
+
+/// The most sources one search takes. Each source is a query's worth of
+/// reads at its depth, so more than this is a mistake.
+pub const MAX_SOURCES: usize = 8;
+
+/// The fewest records a source returns for fusion when a request gives no
+/// depth: a source's default depth is `max(2 * top_k, DEFAULT_SOURCE_DEPTH_MIN)`.
+pub const DEFAULT_SOURCE_DEPTH_MIN: usize = 20;
+
+/// How many of its best eligible records a source returns for fusion:
+/// `depth`, or `max(2 * top_k, 20)` when a request gives none.
+#[must_use]
+pub fn source_depth(top_k: usize, depth: Option<usize>) -> usize {
+    depth.unwrap_or_else(|| top_k.saturating_mul(2).max(DEFAULT_SOURCE_DEPTH_MIN))
+}
+
 /// One search: a candidate source, the predicate every candidate must pass,
 /// the state to read, and what to report about how the answer was found.
 ///
-/// A search takes one source.
-/// Build one with [`SearchRequest::dense`] or [`SearchRequest::sparse`] and
-/// the setters.
+/// Build one with [`SearchRequest::dense`], [`SearchRequest::sparse`] or
+/// [`SearchRequest::lookup`], add sources with [`SearchRequest::source`] and
+/// choose how their lists combine with [`SearchRequest::fusion`].
 ///
 /// # Examples
 ///
@@ -32,8 +51,12 @@ pub const DEFAULT_TRACE_IDS: usize = 1_000;
 pub struct SearchRequest {
     /// How many hits to return at most.
     pub top_k: usize,
-    /// Where candidates come from. Exactly one source.
+    /// Where candidates come from: one to [`MAX_SOURCES`].
     pub sources: Vec<SourceSpec>,
+    /// How several sources' lists become one. `None` is [`Fusion::Single`]
+    /// for one source and reciprocal rank fusion for several.
+    #[serde(default)]
+    pub fusion: Option<Fusion>,
     /// Keep only records whose attributes match. Checked against
     /// the attribute schema before any read; no record that fails it is ever
     /// returned.
@@ -86,7 +109,7 @@ impl SearchRequest {
     /// A search for the `top_k` best sparse matches of `vector`.
     #[must_use]
     pub fn sparse(vector: SparseVector, top_k: usize) -> Self {
-        Self::with_source(SourceSpec::Sparse(SparseSource { vector }), top_k)
+        Self::with_source(SourceSpec::Sparse(SparseSource::new(vector)), top_k)
     }
 
     /// A search for the first `top_k` records holding one of `values` in the
@@ -100,11 +123,32 @@ impl SearchRequest {
         Self {
             top_k,
             sources: vec![source],
+            fusion: None,
             filter: None,
             exhaustive: false,
             trace: TraceLevel::Off,
             geo_distance: None,
         }
+    }
+
+    /// Add a candidate source.
+    #[must_use]
+    pub fn source(mut self, source: SourceSpec) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Set [`fusion`](Self::fusion).
+    #[must_use]
+    pub fn fusion(mut self, fusion: Option<Fusion>) -> Self {
+        self.fusion = fusion;
+        self
+    }
+
+    /// Whether the answer is fused: several sources, or reciprocal rank
+    /// fusion asked for by name.
+    pub(crate) fn fused(&self) -> bool {
+        self.sources.len() > 1 || matches!(self.fusion, Some(Fusion::Rrf { .. }))
     }
 
     /// Set [`filter`](Self::filter).
@@ -138,21 +182,32 @@ impl SearchRequest {
     /// Check everything that can be checked without a read, in the order
     /// `query_with` and `query_sparse` check it.
     pub(crate) fn check(&self, schema: &Schema) -> Result<()> {
-        let [source] = self.sources.as_slice() else {
-            return Err(ItzmaError::InvalidQuery(
-                "search takes one source until hybrid search",
-            ));
-        };
-        match source {
-            SourceSpec::Dense(dense) => {
-                schema.validate(&dense.vector)?;
-                dense.validate()?;
+        if self.sources.is_empty() {
+            return Err(ItzmaError::InvalidQuery("search needs a source"));
+        }
+        if self.sources.len() > MAX_SOURCES {
+            return Err(ItzmaError::InvalidQuery("search takes at most 8 sources"));
+        }
+        for source in &self.sources {
+            match source {
+                SourceSpec::Dense(dense) => {
+                    schema.validate(&dense.vector)?;
+                    dense.validate()?;
+                    check_depth(dense.depth)?;
+                }
+                SourceSpec::Sparse(sparse) => {
+                    sparse_query::validate(&sparse.vector, self.top_k)?;
+                    check_depth(sparse.depth)?;
+                }
+                SourceSpec::Lookup(lookup) => {
+                    let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
+                    super::get::check_lookup(&schema.attrs, &lookup.field, &values)?;
+                    check_depth(lookup.depth)?;
+                }
             }
-            SourceSpec::Sparse(sparse) => sparse_query::validate(&sparse.vector, self.top_k)?,
-            SourceSpec::Lookup(lookup) => {
-                let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
-                super::get::check_lookup(&schema.attrs, &lookup.field, &values)?;
-            }
+        }
+        if let Some(fusion) = &self.fusion {
+            fusion.check(self.sources.len())?;
         }
         if let Some(geo) = &self.geo_distance {
             let ty = schema
@@ -193,6 +248,17 @@ pub enum SourceSpec {
     Lookup(LookupSource),
 }
 
+impl SourceSpec {
+    /// The source's own `depth`, if it has one.
+    pub(crate) fn depth(&self) -> Option<usize> {
+        match self {
+            Self::Dense(dense) => dense.depth,
+            Self::Sparse(sparse) => sparse.depth,
+            Self::Lookup(lookup) => lookup.depth,
+        }
+    }
+}
+
 /// A lookup candidate source: an indexed `string` or `set<string>` field and
 /// the values to find, compared byte for byte.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +268,10 @@ pub struct LookupSource {
     pub field: String,
     /// The values, in the order their records come back.
     pub values: Vec<String>,
+    /// How many of its first records the source returns for fusion; see
+    /// [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
 }
 
 impl LookupSource {
@@ -211,7 +281,15 @@ impl LookupSource {
         Self {
             field: field.into(),
             values: values.iter().map(|v| (*v).to_owned()).collect(),
+            depth: None,
         }
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
     }
 }
 
@@ -233,6 +311,11 @@ pub struct DenseSource {
     /// Ignore every index and scan flat.
     #[serde(default)]
     pub exact: bool,
+    /// How many of its best eligible records the source returns for fusion.
+    /// `None` is [`source_depth`]'s default. Used only under
+    /// [`Fusion::Rrf`]; at least 1.
+    #[serde(default)]
+    pub depth: Option<usize>,
 }
 
 // Serde's `default = "..."` needs a function.
@@ -250,6 +333,7 @@ impl DenseSource {
             rerank: default_rerank(),
             nprobe: None,
             exact: false,
+            depth: None,
         }
     }
 
@@ -274,6 +358,13 @@ impl DenseSource {
         self
     }
 
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         if self.rerank == Some(0) {
             return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
@@ -291,13 +382,97 @@ impl DenseSource {
 pub struct SparseSource {
     /// The query's (term id, weight) pairs; a repeated term sums.
     pub vector: SparseVector,
+    /// How many of its best eligible records the source returns for fusion;
+    /// see [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
 }
 
 impl SparseSource {
     /// A source for `vector`.
     #[must_use]
     pub fn new(vector: SparseVector) -> Self {
-        Self { vector }
+        Self {
+            vector,
+            depth: None,
+        }
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+fn check_depth(depth: Option<usize>) -> Result<()> {
+    if depth == Some(0) {
+        return Err(ItzmaError::InvalidQuery(
+            "a source's depth must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+/// How several sources' lists become one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Fusion {
+    /// One source's own order and score. The default for one source;
+    /// refused for several.
+    Single,
+    /// Reciprocal rank fusion: a record's score is the sum over the sources
+    /// that returned it of `weight / (k + rank)`, rank counted from 1.
+    Rrf {
+        /// The constant `k`, at least 1. [`DEFAULT_RRF_K`] by default.
+        #[serde(default = "default_k")]
+        k: u32,
+        /// One weight per source, each finite and above 0. `None` weighs
+        /// every source 1.0.
+        #[serde(default)]
+        weights: Option<Vec<f64>>,
+    },
+}
+
+fn default_k() -> u32 {
+    DEFAULT_RRF_K
+}
+
+impl Fusion {
+    /// Reciprocal rank fusion with [`DEFAULT_RRF_K`] and equal weights.
+    #[must_use]
+    pub fn rrf() -> Self {
+        Self::Rrf {
+            k: DEFAULT_RRF_K,
+            weights: None,
+        }
+    }
+
+    pub(crate) fn check(&self, sources: usize) -> Result<()> {
+        match self {
+            Self::Single if sources > 1 => Err(ItzmaError::InvalidQuery(
+                "single fusion takes one source; use Fusion::Rrf for several",
+            )),
+            Self::Single => Ok(()),
+            Self::Rrf { k, weights } => {
+                if *k == 0 {
+                    return Err(ItzmaError::InvalidQuery("rrf k must be at least 1"));
+                }
+                if let Some(weights) = weights {
+                    if weights.len() != sources {
+                        return Err(ItzmaError::InvalidQuery("rrf takes one weight per source"));
+                    }
+                    if weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+                        return Err(ItzmaError::InvalidQuery(
+                            "rrf weights must be finite and above 0",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -320,10 +495,13 @@ pub struct SearchResponse {
 pub struct SearchHit {
     /// The record's id.
     pub id: String,
-    /// Distance from the query: the metric's distance for a dense source, the
-    /// negated dot product for a sparse one. Lower is closer. `None` for a
-    /// lookup hit, which has no distance.
-    pub distance: Option<f32>,
+    /// How well it matched, higher is better: `-distance` for one dense
+    /// source, the dot product for one sparse source, the fused score when
+    /// the request fused its sources. `None` for the hit of a single lookup
+    /// source, whose order is the lookup's.
+    pub score: Option<f32>,
+    /// One per source that returned the record, in source order.
+    pub sources: Vec<SourceMatch>,
     /// The record's attributes, as stored at the snapshot.
     pub attrs: Option<serde_json::Value>,
     /// With [`SearchRequest::geo_distance`], the hit's distance in metres
@@ -332,35 +510,36 @@ pub struct SearchHit {
     pub geo_distance_m: Option<f64>,
 }
 
-/// A search hit as a query's [`Hit`](crate::search::Hit): every hit but a
-/// lookup's, which has no distance and gives itself back.
-impl TryFrom<SearchHit> for crate::search::Hit {
-    type Error = SearchHit;
-
-    fn try_from(hit: SearchHit) -> std::result::Result<Self, SearchHit> {
-        match hit.distance {
-            Some(distance) => Ok(Self {
-                id: hit.id,
-                distance,
-                attrs: hit.attrs,
-            }),
-            None => Err(hit),
-        }
-    }
+/// What one source said of one record.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SourceMatch {
+    /// Which source, by position in [`SearchRequest::sources`].
+    pub source: usize,
+    /// The source's own value: a distance for a dense source (lower is
+    /// closer), a dot product for a sparse one (higher is better), `None` for
+    /// a lookup, which has none.
+    pub raw: Option<f32>,
+    /// The record's place in the source's list, counted from 1.
+    pub rank: u32,
 }
 
-impl From<crate::search::Hit> for SearchHit {
-    fn from(hit: crate::search::Hit) -> Self {
+impl SearchHit {
+    /// The hit of one dense (`sparse` false) or sparse source's `hit`, at
+    /// `rank`: both engines return the distance, which is the negated score.
+    pub(crate) fn of_engine_hit(hit: crate::search::Hit, rank: u32, sparse: bool) -> Self {
         Self {
             id: hit.id,
-            distance: Some(hit.distance),
+            score: Some(-hit.distance),
+            sources: vec![SourceMatch {
+                source: 0,
+                raw: Some(if sparse { -hit.distance } else { hit.distance }),
+                rank,
+            }],
             attrs: hit.attrs,
             geo_distance_m: None,
         }
     }
-}
 
-impl SearchHit {
     /// Fill in [`geo_distance_m`](Self::geo_distance_m) from `geo`.
     pub(crate) fn measure(&mut self, geo: &GeoDistance) {
         self.geo_distance_m = crate::geo::point_in(self.attrs.as_ref(), &geo.field)
@@ -373,8 +552,7 @@ impl SearchHit {
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// The manifest generation, or zero for a manifest without a counter.
-    /// Recovery of a lost manifest starts the counter again at one.
+    /// The manifest generation, or zero on an older manifest. Recovery starts at one.
     pub generation: u64,
     /// The last WAL seq read.
     pub seq: u64,
@@ -417,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_with_no_source_or_two_is_refused() {
+    fn a_request_with_no_source_is_refused_and_several_are_checked() {
         let mut none = SearchRequest::dense(vec![1.0, 0.0], 3);
         none.sources.clear();
         assert!(matches!(
@@ -425,13 +603,15 @@ mod tests {
             Err(ItzmaError::InvalidQuery(_))
         ));
 
-        let mut two = SearchRequest::dense(vec![1.0, 0.0], 3);
-        two.sources
-            .push(SourceSpec::Dense(DenseSource::new(vec![0.0, 1.0])));
-        assert!(matches!(
-            two.check(&schema()),
-            Err(ItzmaError::InvalidQuery(_))
-        ));
+        let two = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0, 1.0])));
+        assert!(two.check(&schema()).is_ok());
+        let wrong_dim = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0])));
+        assert!(
+            wrong_dim.check(&schema()).is_err(),
+            "every source is checked"
+        );
     }
 
     #[test]
@@ -502,7 +682,14 @@ mod tests {
         let request = SearchRequest::dense(vec![1.0, 0.0], 3)
             .filter(Some(Predicate::IsNull("tag".into())))
             .exhaustive(true)
-            .trace(TraceLevel::ids());
+            .trace(TraceLevel::ids())
+            .source(SourceSpec::Sparse(
+                SparseSource::new(vec![(1, 0.5)]).depth(Some(9)),
+            ))
+            .fusion(Some(Fusion::Rrf {
+                k: 30,
+                weights: Some(vec![1.0, 2.0]),
+            }));
         let back: SearchRequest =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(back, request);
@@ -510,7 +697,12 @@ mod tests {
         let response = SearchResponse {
             hits: vec![SearchHit {
                 id: "a".into(),
-                distance: Some(0.5),
+                score: Some(-0.5),
+                sources: vec![SourceMatch {
+                    source: 0,
+                    raw: Some(0.5),
+                    rank: 1,
+                }],
                 attrs: None,
                 geo_distance_m: Some(12.5),
             }],

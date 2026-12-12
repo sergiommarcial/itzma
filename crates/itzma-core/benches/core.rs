@@ -1327,6 +1327,44 @@ fn geographic_lookup(c: &mut Criterion, rt: &Runtime) {
     group.finish();
 }
 
+fn hybrid_search(c: &mut Criterion, rt: &Runtime) {
+    use itzma_core::{SourceSpec, SparseSource};
+
+    let ns = OnceCell::new();
+    let open = || {
+        ns.get_or_init(|| {
+            rt.block_on(async {
+                let ns = Namespace::create(Arc::new(InMemory::new()), "hybrid", SCHEMA)
+                    .await
+                    .expect("create");
+                let mut docs = documents(&mut Rng(41), 0, 2 * BATCH);
+                for (at, doc) in docs.iter_mut().enumerate() {
+                    doc.sparse = Some(vec![((at % 8) as u32, 1.0)]);
+                }
+                ns.upsert(docs).await.expect("upsert");
+                ns.compact(&CompactionOptions::default())
+                    .await
+                    .expect("compact");
+                ns
+            })
+        })
+    };
+    let mut group = c.benchmark_group("hybrid_search");
+    let request = SearchRequest::dense(Rng(37).vector(), 10)
+        .source(SourceSpec::Sparse(SparseSource::new(vec![(3, 1.0)])));
+    for (name, request) in [
+        ("standard", request.clone()),
+        ("exhaustive", request.exhaustive(true)),
+    ] {
+        group.bench_function(name, |b| {
+            let ns = open();
+            b.to_async(rt)
+                .iter(|| async { black_box(ns.search(&request).await.expect("search")) });
+        });
+    }
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
     kernels(c);
     cpu(c);
@@ -1335,6 +1373,7 @@ fn benches(c: &mut Criterion) {
     query(c, &rt);
     search(c, &rt);
     geographic_lookup(c, &rt);
+    hybrid_search(c, &rt);
     compact(c, &rt);
     sparse(c, &rt);
     filter(c, &rt);

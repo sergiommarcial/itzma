@@ -35,12 +35,15 @@ from itzma.scan import AsyncScanReader, ScanReader
 from itzma.schema import AttrType, Metric, Schema
 from itzma.search import (
     Dense,
+    Fusion,
     GeoDistance,
     Lookup,
+    Rrf,
     SearchHit,
     SearchResponse,
     SearchTrace,
     Snapshot,
+    SourceMatch,
     Sparse,
 )
 from itzma.store import Cache, FetchPolicy, Gate, Store
@@ -55,6 +58,7 @@ __all__ = [
     "Expr",
     "FetchPolicy",
     "FilterPage",
+    "Fusion",
     "Gate",
     "GeoDistance",
     "GeoPoint",
@@ -73,6 +77,7 @@ __all__ = [
     "Namespace",
     "Record",
     "Row",
+    "Rrf",
     "ScanReader",
     "Schema",
     "Store",
@@ -96,6 +101,7 @@ __all__ = [
     "SearchResponse",
     "SearchTrace",
     "Snapshot",
+    "SourceMatch",
     "Sparse",
     "__version__",
     "attr",

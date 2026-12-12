@@ -200,7 +200,7 @@ Distances: L2 is squared Euclidean, cosine is `1 - cos`, dot product is negated,
 ## Search with snapshots and tracing
 
 Use `Namespace::search(&SearchRequest)` in Rust or `Namespace.search` in Python
-to search a dense or sparse source with an optional filter. Every response
+to search dense, sparse, or exact lookup sources with an optional filter. Every response
 carries the manifest generation and the last WAL sequence it read. Ties break
 by ID. Exhaustive search reads every live record within the handle's budget
 and gives you a reference answer for comparison with indexed search.
@@ -214,6 +214,21 @@ print(response.snapshot, response.trace)
 
 Use `trace="ids"` to include a bounded list of candidate IDs alongside the
 counts. `AsyncNamespace.search` takes the same arguments.
+
+## Hybrid search
+
+Search can combine up to eight sources on a single snapshot. By default,
+several sources use reciprocal rank fusion with `k = 60` and equal
+weights. Each source contributes up to its depth. The default depth is
+the greater of twice `top_k` and 20. Fused hits show their overall score
+and each contributing source's rank and raw value.
+
+```python
+from itzma import Dense, Sparse
+
+response = ns.search([Dense(vector), Sparse({7: 1.0})], top_k=10)
+print(response.hits[0].sources)
+```
 
 ## Record lookup and geographic filters
 

@@ -809,6 +809,20 @@ def build_geo_catalogue(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+def build_hybrid_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    rows = [
+        {"id": "dense", "vector": [0.0], "sparse": [[8, 1.0]]},
+        {"id": "both", "vector": [0.1], "sparse": [[7, 1.0]]},
+        {"id": "sparse", "vector": [5.0], "sparse": [[7, 2.0]]},
+    ]
+    for number in range(40 if size == "small" else 4_000):
+        rows.append(
+            {"id": f"other-{number:06d}", "vector": [10.0 + rng.random()], "sparse": [[8, 1.0]]}
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -897,6 +911,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_flat_search,
         shown_by="py-itzma/demos/flat_search.py",
         readme="Querying",
+    ),
+    Dataset(
+        name="hybrid-documents",
+        since="0.5.0",
+        summary="Dense and sparse queries with different first choices and one record strong in both",
+        build=build_hybrid_documents,
+        shown_by="py-itzma/tests/test_synthetic_hybrid_documents.py",
+        readme="Hybrid search",
     ),
     Dataset(
         name="geo-catalogue",

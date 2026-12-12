@@ -42,6 +42,6 @@ async def test_async_sparse_search() -> None:
 
     response = await ns.search(itzma.Sparse({7: 1.0}))
 
-    assert response.hits == [itzma.SearchHit("a", -2.0, None), itzma.SearchHit("b", -1.0, None)]
+    assert [(hit.id, hit.score) for hit in response.hits] == [("a", 2.0), ("b", 1.0)]
     assert response.snapshot.seq == seq
     assert response.trace is None

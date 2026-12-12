@@ -122,7 +122,7 @@ fn assert_one_version(
         -doc.sparse.unwrap()[0].1
     };
     assert_eq!(
-        hit.distance.unwrap().to_bits(),
+        (-hit.score.unwrap()).to_bits(),
         expected.to_bits(),
         "{what}: version {tag}"
     );

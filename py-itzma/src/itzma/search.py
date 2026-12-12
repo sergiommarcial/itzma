@@ -1,4 +1,10 @@
-"""Single-source search requests, hits, and snapshots."""
+"""Searching with several sources and fusing their lists.
+
+A source is a ``Dense`` vector, a ``Sparse`` query or a ``Lookup`` of key
+values. ``Namespace.search`` runs them on one snapshot with one filter and
+fuses their lists with reciprocal rank fusion (``Rrf``); every hit says which
+sources returned it and where.
+"""
 
 from __future__ import annotations
 
@@ -11,73 +17,179 @@ from typing import Any, Literal
 
 import numpy as np
 
-from itzma._input import VectorLike
-from itzma.exceptions import InvalidInput, InvalidVector
+from itzma.exceptions import InvalidInput, InvalidQuery, InvalidVector
 from itzma.geo import GeoPoint
-from itzma.predicate import Expr
 
-SearchTrace = Literal["off", "counts", "ids"]
+
+def _vector(vector: Any) -> list[float]:
+    array = np.asarray(vector, dtype=np.float32)
+    if array.ndim != 1:
+        raise InvalidVector(f"a query vector must be 1-D, got shape {array.shape}")
+    if not np.isfinite(array).all():
+        raise InvalidVector("a query vector must hold finite numbers")
+    return [float(x) for x in array]
+
+
+def _index(value: Any, what: str) -> int:
+    """An integer option as a plain ``int`` (numpy integers included)."""
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise InvalidInput(f"{what} must be an integer, got {value!r}") from None
+
+
+def _int(value: Any, what: str) -> int | None:
+    """``_index``, or ``None`` when the option was not given."""
+    return None if value is None else _index(value, what)
+
+
+def _weight(value: Any) -> float:
+    try:
+        weight = float(value)
+    except (TypeError, ValueError):
+        raise InvalidInput(f"a fusion weight must be a number, got {value!r}") from None
+    if not math.isfinite(weight) or weight <= 0:
+        raise InvalidQuery(f"a fusion weight must be finite and above 0, got {value!r}")
+    return weight
+
+
+def _f32(value: float | None) -> float | None:
+    """A value the core computed as ``f32`` as the Python float ``Hit`` has,
+    not the shortest decimal JSON printed for it."""
+    return None if value is None else float(np.float32(value))
+
+
+def _terms(terms: Mapping[int, float] | Sequence[tuple[int, float]]) -> list[list[int | float]]:
+    pairs = terms.items() if isinstance(terms, Mapping) else terms
+    wire: list[list[int | float]] = []
+    for term, weight in pairs:
+        if not math.isfinite(weight):
+            raise InvalidVector("a sparse query's weights must be finite")
+        wire.append([_index(term, "a term id"), float(weight)])
+    return wire
 
 
 @dataclass(frozen=True)
 class Dense:
-    """A dense vector query with optional controls for the segment indexes."""
+    """The ``vector``'s nearest records, through each segment's index where it has one.
 
-    vector: VectorLike
+    ``rerank`` is the candidates an index proposes per hit wanted (``None``
+    proposes every row, so the answer equals a flat scan), ``nprobe`` the
+    index partitions to read (``None`` lets the index choose) and ``exact``
+    ignores indexes. ``depth`` is how many of its best eligible records the
+    source gives fusion (``None``: ``max(2 * top_k, 20)``).
+    """
+
+    vector: Any
     rerank: int | None = 4
     nprobe: int | None = None
     exact: bool = False
+    depth: int | None = None
 
     def _to_wire(self) -> dict[str, Any]:
-        vector = np.asarray(self.vector, dtype=np.float32)
-        if vector.ndim != 1 or not np.isfinite(vector).all():
-            raise InvalidVector("a dense search needs a one-dimensional vector of finite numbers")
         return {
             "dense": {
-                "vector": vector.tolist(),
-                "rerank": None if self.rerank is None else operator.index(self.rerank),
-                "nprobe": None if self.nprobe is None else operator.index(self.nprobe),
-                "exact": self.exact,
+                "vector": _vector(self.vector),
+                "rerank": _int(self.rerank, "rerank"),
+                "nprobe": _int(self.nprobe, "nprobe"),
+                "exact": bool(self.exact),
+                "depth": _int(self.depth, "depth"),
             }
         }
 
 
 @dataclass(frozen=True)
 class Sparse:
-    """A sparse dot-product query, given as term IDs and weights."""
+    """The records with the highest dot product against ``terms``, a mapping
+    or list of ``(term id, weight)``. ``depth`` as for ``Dense``."""
 
     terms: Mapping[int, float] | Sequence[tuple[int, float]]
+    depth: int | None = None
 
     def _to_wire(self) -> dict[str, Any]:
-        terms = self.terms.items() if isinstance(self.terms, Mapping) else self.terms
-        vector = [(operator.index(term), float(weight)) for term, weight in terms]
-        if any(not math.isfinite(weight) for _, weight in vector):
-            raise InvalidVector("a sparse query's weights must be finite")
-        return {"sparse": {"vector": vector}}
+        return {"sparse": {"vector": _terms(self.terms), "depth": _int(self.depth, "depth")}}
 
 
 @dataclass(frozen=True)
 class Lookup:
-    """Exact matches for an indexed string or string-set field."""
+    """The records holding one of ``values`` in the indexed string (or set of
+    strings) field ``field``, in the order the values are given. A lookup hit
+    has no score or raw value of its own. ``depth`` as for ``Dense``."""
 
     field: str
     values: Sequence[str]
+    depth: int | None = None
 
     def _to_wire(self) -> dict[str, Any]:
         if isinstance(self.values, str):
-            raise InvalidInput("lookup takes a list of values")
-        return {"lookup": {"field": self.field, "values": list(self.values)}}
+            raise InvalidInput("a lookup takes a list of values, not one string")
+        return {
+            "lookup": {
+                "field": self.field,
+                "values": list(self.values),
+                "depth": _int(self.depth, "depth"),
+            }
+        }
+
+
+Source = Dense | Sparse | Lookup
+
+
+@dataclass(frozen=True)
+class Rrf:
+    """Reciprocal rank fusion: a record's score is the sum over the sources
+    that returned it of ``weight / (k + rank)``, rank counted from 1.
+
+    ``weights`` has one entry per source (each finite and above 0); ``None``
+    weighs every source 1.0.
+    """
+
+    k: int = 60
+    weights: Sequence[float] | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        weights = None if self.weights is None else [_weight(w) for w in self.weights]
+        return {"rrf": {"k": _index(self.k, "k"), "weights": weights}}
+
+
+Fusion = Rrf | Literal["single"]
 
 
 @dataclass(frozen=True)
 class GeoDistance:
-    """Measure each hit from an origin, using a geographic point field."""
+    """Measure each hit's distance in metres on the ``geo_point`` field
+    ``field`` from ``origin``. Experimental."""
 
     field: str
     origin: GeoPoint
 
     def _to_wire(self) -> dict[str, Any]:
-        return {"field": self.field, "origin": self.origin.__itzma_attr__()}
+        return {"field": self.field, "origin": {"lat": self.origin.lat, "lon": self.origin.lon}}
+
+
+@dataclass(frozen=True)
+class SourceMatch:
+    """What one source said of a record: ``source`` is its position in the
+    request, ``raw`` its own value (a distance for ``Dense``, a dot product
+    for ``Sparse``, ``None`` for ``Lookup``) and ``rank`` the record's place
+    in the source's list, from 1."""
+
+    source: int
+    raw: float | None
+    rank: int
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One record a search returned. ``score`` is higher-is-better: ``-distance``
+    for one dense source, the dot product for one sparse source, the fused
+    score when fused, ``None`` for one lookup source."""
+
+    id: str
+    score: float | None
+    sources: list[SourceMatch]
+    attrs: dict[str, Any] | None
+    geo_distance_m: float | None
 
 
 @dataclass(frozen=True)
@@ -88,66 +200,91 @@ class Snapshot:
     seq: int
 
 
-@dataclass(frozen=True)
-class SearchHit:
-    """A matched record, with its distance and attributes."""
-
-    id: str
-    distance: float | None
-    attrs: dict[str, Any] | None
-    geo_distance_m: float | None = None
+SearchTrace = Literal["off", "counts", "ids"] | int
 
 
 @dataclass(frozen=True)
 class SearchResponse:
-    """The ranked hits, their snapshot, and the trace when requested."""
+    """The hits, their snapshot, and the trace when requested."""
 
     hits: list[SearchHit]
     snapshot: Snapshot
     trace: dict[str, Any] | None
 
-    @classmethod
-    def _from_json(cls, text: str) -> SearchResponse:
+    @staticmethod
+    def _from_json(text: str) -> SearchResponse:
         raw = json.loads(text)
-        return cls(
+        return SearchResponse(
             hits=[
                 SearchHit(
-                    hit["id"],
-                    None if hit["distance"] is None else float(np.float32(hit["distance"])),
-                    hit["attrs"],
-                    hit.get("geo_distance_m"),
+                    id=hit["id"],
+                    score=_f32(hit["score"]),
+                    sources=[
+                        SourceMatch(m["source"], _f32(m["raw"]), m["rank"]) for m in hit["sources"]
+                    ],
+                    attrs=hit["attrs"],
+                    geo_distance_m=hit.get("geo_distance_m"),
                 )
                 for hit in raw["hits"]
             ],
-            snapshot=Snapshot(**raw["snapshot"]),
+            snapshot=Snapshot(raw["snapshot"]["generation"], raw["snapshot"]["seq"]),
             trace=raw.get("trace"),
         )
 
 
+def _sources(sources: Source | Sequence[Source]) -> list[Source]:
+    if isinstance(sources, (Dense, Sparse, Lookup)):
+        return [sources]
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+        raise InvalidInput("search takes a Dense, Sparse or Lookup source, or a list of them")
+    listed = list(sources)
+    if not listed:
+        raise InvalidInput("search needs at least one source")
+    for source in listed:
+        if not isinstance(source, (Dense, Sparse, Lookup)):
+            raise InvalidInput(
+                f"a source is a Dense, Sparse or Lookup, got {type(source).__name__}"
+            )
+    return listed
+
+
+def _fusion(fusion: Fusion | None) -> Any:
+    if fusion is None or fusion == "single":
+        return fusion
+    if isinstance(fusion, Rrf):
+        return fusion._to_wire()
+    raise InvalidInput('fusion is an Rrf, "single" or None')
+
+
+def _trace(trace: SearchTrace) -> Any:
+    if trace in ("off", "counts"):
+        return trace
+    if trace == "ids":
+        return {"ids": {"max_per_stage": 1000}}
+    if isinstance(trace, int) and not isinstance(trace, bool):
+        return {"ids": {"max_per_stage": trace}}
+    raise InvalidInput('trace is "off", "counts" or a number of ids to keep per stage')
+
+
 def _request_json(
-    source: Dense | Sparse | Lookup,
+    sources: Source | Sequence[Source],
     top_k: int,
-    filter: Expr | None,
+    filter: Any,
+    fusion: Fusion | None,
     exhaustive: bool,
     trace: SearchTrace,
     geo_distance: GeoDistance | None,
 ) -> str:
-    if not isinstance(source, (Dense, Sparse, Lookup)):
-        raise InvalidInput("search takes a Dense, Sparse or Lookup source")
-    if trace not in ("off", "counts", "ids"):
-        raise InvalidInput(f"invalid search trace level {trace!r}")
-    try:
-        wire_source = source._to_wire()
-    except (TypeError, ValueError, OverflowError) as error:
-        raise InvalidInput(str(error)) from error
+    """The core's ``SearchRequest`` as JSON."""
     return json.dumps(
         {
-            "sources": [wire_source],
-            "top_k": top_k,
+            "top_k": _index(top_k, "top_k"),
+            "sources": [source._to_wire() for source in _sources(sources)],
+            "fusion": _fusion(fusion),
             "filter": None if filter is None else filter.to_dict(),
             "exhaustive": exhaustive,
+            "trace": _trace(trace),
             "geo_distance": None if geo_distance is None else geo_distance._to_wire(),
-            "trace": {"ids": {"max_per_stage": 1000}} if trace == "ids" else trace,
         },
         allow_nan=False,
     )

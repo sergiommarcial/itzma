@@ -13,7 +13,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::request::{Snapshot, TraceLevel};
+use super::fuse::SourceList;
+use super::request::{SearchHit, Snapshot, TraceLevel};
 use super::tally_store::PathTally;
 use crate::search::Hit;
 
@@ -40,6 +41,13 @@ pub struct Trace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SourceTrace {
+    /// Which of the request's sources this part of the search belongs to, by
+    /// position in [`SearchRequest::sources`](super::SearchRequest::sources):
+    /// 0 for a one-source request, whose every source this is. One request
+    /// source can span several (a segment each); the lookup and the
+    /// exhaustive scan have one per request source.
+    #[serde(default)]
+    pub request_source: usize,
     /// Which source.
     pub source: SourceLabel,
     /// Rows the source considered: those it ranked, plus those it dropped
@@ -170,6 +178,9 @@ pub enum SourceStop {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Stage {
+    /// The sources' lists deduplicated by id and fused: one
+    /// record, however many sources returned it. Only in a hybrid search.
+    Fuse,
     /// Every source's kept rows ranked together and cut at `top_k`.
     Page,
     /// The page's attributes read.
@@ -309,16 +320,17 @@ impl Recorder {
         self.sources.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The trace of the attempt that answered with `hits`.
-    pub(crate) fn finish(
+    /// The sources' part of the trace of the attempt that answered with
+    /// `hits`, each source assigned to the request source `request_source`
+    /// names for its position in the recorder.
+    pub(crate) fn finish_sources(
         self,
         top_k: usize,
         hits: &[Hit],
-        snapshot: Snapshot,
-        attempts: u32,
         paths: &PathTally,
         namespace: &str,
-    ) -> Trace {
+        request_source: &dyn Fn(usize) -> usize,
+    ) -> SourceTraces {
         let cap = match self.level {
             TraceLevel::Ids { max_per_stage } => Some(max_per_stage),
             _ => None,
@@ -335,9 +347,17 @@ impl Recorder {
         let mut kept_ids: Vec<RowRecord> = Vec::new();
         let sources: Vec<SourceTrace> = records
             .into_iter()
-            .map(|record| {
-                let (requests, bytes) = paths.of(&record.label, namespace);
-                source_trace(
+            .enumerate()
+            .map(|(at, record)| {
+                // The exhaustive pass is one read of the namespace for every
+                // scorer, so its first record carries the counts and the
+                // others none.
+                let (requests, bytes) = if record.label == SourceLabel::Exhaustive && at > 0 {
+                    (0, 0)
+                } else {
+                    paths.of(&record.label, namespace)
+                };
+                let mut trace = source_trace(
                     record,
                     top_k,
                     final_bound,
@@ -345,9 +365,30 @@ impl Recorder {
                     requests,
                     bytes,
                     &mut kept_ids,
-                )
+                );
+                trace.request_source = request_source(at);
+                trace
             })
             .collect();
+        SourceTraces { sources, kept_ids }
+    }
+
+    /// The trace of the attempt that answered with `hits`.
+    pub(crate) fn finish(
+        self,
+        top_k: usize,
+        hits: &[Hit],
+        snapshot: Snapshot,
+        attempts: u32,
+        paths: &PathTally,
+        namespace: &str,
+    ) -> Trace {
+        let cap = match self.level {
+            TraceLevel::Ids { max_per_stage } => Some(max_per_stage),
+            _ => None,
+        };
+        let SourceTraces { sources, kept_ids } =
+            self.finish_sources(top_k, hits, paths, namespace, &|_| 0);
 
         let kept: u64 = sources.iter().map(|s| s.kept).sum();
         let output = hits.len() as u64;
@@ -380,6 +421,71 @@ impl Recorder {
             sources,
             stages: vec![page, hydrate],
         }
+    }
+}
+
+/// What the sources of one recorder reported.
+pub(crate) struct SourceTraces {
+    pub(crate) sources: Vec<SourceTrace>,
+    kept_ids: Vec<RowRecord>,
+}
+
+/// The trace of a hybrid search: every engine's sources by request
+/// source, then the fuse stage (the lists in, the distinct ids out), the
+/// page and the hydration.
+pub(crate) fn hybrid_trace(
+    level: TraceLevel,
+    parts: Vec<SourceTraces>,
+    lists: &[SourceList],
+    page: &[SearchHit],
+    snapshot: Snapshot,
+    attempts: u32,
+) -> Trace {
+    let cap = match level {
+        TraceLevel::Ids { max_per_stage } => Some(max_per_stage),
+        _ => None,
+    };
+    let mut sources: Vec<SourceTrace> = parts.into_iter().flat_map(|part| part.sources).collect();
+    sources.sort_by_key(|source| source.request_source);
+    let listed: u64 = lists.iter().map(|list| list.hits.len() as u64).sum();
+    let distinct: std::collections::BTreeSet<&str> = lists
+        .iter()
+        .flat_map(|list| list.hits.iter().map(|hit| hit.id.as_str()))
+        .collect();
+    let fused = distinct.len() as u64;
+    let output = page.len() as u64;
+    let on_page: HashSet<&str> = page.iter().map(|hit| hit.id.as_str()).collect();
+    let cut: Vec<RowRecord> = distinct
+        .into_iter()
+        .filter(|id| !on_page.contains(id))
+        .map(|id| RowRecord {
+            id: id.to_owned(),
+            reason: Some(DropReason::OutsidePage),
+            distance: None,
+        })
+        .collect();
+    let stage = |stage, input, output, dropped, ids: Vec<RowRecord>| StageTrace {
+        stage,
+        input,
+        output,
+        dropped,
+        ids: cap.map(|cap| traced_ids(ids, cap)),
+    };
+    Trace {
+        snapshot,
+        attempts,
+        sources,
+        stages: vec![
+            stage(Stage::Fuse, listed, fused, BTreeMap::new(), Vec::new()),
+            stage(
+                Stage::Page,
+                fused,
+                output,
+                counted(DropReason::OutsidePage, fused.saturating_sub(output)),
+                cut,
+            ),
+            stage(Stage::Hydrate, output, output, BTreeMap::new(), Vec::new()),
+        ],
     }
 }
 
@@ -447,6 +553,7 @@ fn source_trace(
         }
     }
     SourceTrace {
+        request_source: 0,
         source: record.label,
         proposed,
         dropped,
