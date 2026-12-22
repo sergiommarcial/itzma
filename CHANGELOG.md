@@ -44,6 +44,12 @@ that section into the version's notes.
 - `record-payloads`, `chunked-documents`, `batch-queries` and `named-vectors`
   synthetic datasets, each read by a test, and a golden digest for context,
   batch and named answers.
+- `make clean-all` removes what a checkout and its tests leave on a machine:
+  the build output, the Python environment and caches, generated demo data,
+  this project's containers, volumes and images, and its temporary files.
+  `DRY=1` only reports, `make clean-repo`, `clean-docker`, `clean-session` and
+  `clean-check` run one part, and the shared caches go only with
+  `CONFIRM=1`. It never touches tracked files or other projects' containers.
 
 ### Changed
 
