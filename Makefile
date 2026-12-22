@@ -12,6 +12,15 @@ GCS_CONTROL_ENDPOINT := http://127.0.0.1:9101
 # Azurite (compose profile azure): the development account's blob endpoint.
 AZURE_ENDPOINT := http://127.0.0.1:10000/devstoreaccount1
 
+# Cleanup options (scripts/cleanup.sh): DRY=1 only reports, CONFIRM=1 allows the
+# shared caches, EVERYTHING=1 adds them to clean-all, WITH_MINIO=1 also removes
+# the minio image that another project shares.
+DRY ?= 0
+CONFIRM ?= 0
+EVERYTHING ?= 0
+WITH_MINIO ?= 0
+CLEANUP_ENV = DRY=$(DRY) CONFIRM=$(CONFIRM) EVERYTHING=$(EVERYTHING) WITH_MINIO=$(WITH_MINIO)
+
 # The Python package and its virtualenv (uv).
 PY_DIR := py-itzma
 PY_VENV_PYTHON := $(CURDIR)/$(PY_DIR)/.venv/bin/python
@@ -33,7 +42,7 @@ PY_BASE_PYTHON = $(shell $(PY_VENV_PYTHON) -c 'import os, sys; print(os.path.rea
 	format doc-open \
 	py-env py-dev py-rust py-rust-one py-lint py-format py-test py \
 	release-test demo-results synthetic package \
-	ci clean
+	ci clean clean-all clean-repo clean-docker clean-session clean-caches clean-check
 
 ##@ General
 
@@ -215,7 +224,7 @@ py: py-rust py-lint py-test ## Everything CI's python job runs
 
 ##@ Release
 
-release-test: check-uv ## Test scripts/release.py, release_json.py, readme_check.py and synthetic.py (version bumps, changelog, tag checks, release.json, README against the build, deterministic data)
+release-test: check-uv ## Test scripts/release.py, release_json.py, readme_check.py, synthetic.py and cleanup.sh (version bumps, changelog, tag checks, release.json, README against the build, deterministic data, what a cleanup removes and keeps)
 	uv run --no-project --with pytest pytest -q scripts
 
 demo-results: ## Run the demos that chart their results into DIR (default dist/): VERSION=X.Y.Z [DIR=<folder>] [SIZE=small|full], as Publish does at a tag
@@ -236,3 +245,21 @@ ci: lint release-test test py ## Run what .github/workflows/ci.yml runs on stabl
 
 clean: check-cargo ## Remove build artifacts (target/)
 	cargo clean
+
+clean-all: ## Full cleanup when the owner asks: sizes, repo, Docker, session state, check. DRY=1 reports only; EVERYTHING=1 CONFIRM=1 adds the shared caches
+	$(CLEANUP_ENV) scripts/cleanup.sh all
+
+clean-repo: ## Build output, Python venv and caches, synthetic data and generated files in the repo (never tracked files)
+	$(CLEANUP_ENV) scripts/cleanup.sh repo
+
+clean-docker: ## itzma's containers, volumes and test images in Rancher Desktop (not other projects')
+	$(CLEANUP_ENV) scripts/cleanup.sh docker
+
+clean-session: ## This project's scratchpad and leftover test temp dirs
+	$(CLEANUP_ENV) scripts/cleanup.sh session
+
+clean-caches: ## Shared cargo, uv, pip and model caches (needs CONFIRM=1)
+	$(CLEANUP_ENV) scripts/cleanup.sh caches
+
+clean-check: ## Show what remains after a cleanup: ignored files, sizes, Docker, free space
+	$(CLEANUP_ENV) scripts/cleanup.sh check
