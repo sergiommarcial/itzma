@@ -210,3 +210,49 @@ pub async fn a_tie_at_the_page_edge_cuts_by_id_across_sources() {
         }
     }
 }
+
+/// Pages of three over seven tied records, across a segment with
+/// an index and the tail, give the ties in id order with none repeated or
+/// skipped at a page edge.
+pub async fn a_tie_at_a_cursor_edge_pages_by_id_across_sources() {
+    for backend in common::cas_backends() {
+        let ns = Namespace::create(backend.store.clone(), "docs", Schema::new(DIM, Metric::L2))
+            .await
+            .unwrap();
+        let mut rng = Lcg(43);
+        ns.upsert(batch(&mut rng, "seg", 200, &["t6", "t0", "t4"]))
+            .await
+            .unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+        ns.index(&IndexOptions::default().min_rows(MIN_ROWS))
+            .await
+            .unwrap();
+        ns.index_sparse(&IndexSparseOptions::default())
+            .await
+            .unwrap();
+        ns.upsert(batch(&mut rng, "tail", 10, &["t3", "t2", "t1", "t5"]))
+            .await
+            .unwrap();
+        for request in [
+            SearchRequest::dense(vec![1.0; DIM], 3),
+            SearchRequest::sparse(vec![(7, 1.0)], 3),
+        ] {
+            for exhaustive in [false, true] {
+                let request = request.clone().exhaustive(exhaustive);
+                let mut at = request.clone();
+                let mut got: Vec<String> = Vec::new();
+                for _ in 0..3 {
+                    let response = ns.search(&at).await.unwrap();
+                    got.extend(response.hits.iter().map(|h| h.id.clone()));
+                    at = request.clone().cursor(response.next);
+                }
+                assert_eq!(
+                    &got[..7],
+                    ["t0", "t1", "t2", "t3", "t4", "t5", "t6"],
+                    "{}: {request:?}",
+                    backend.name
+                );
+            }
+        }
+    }
+}

@@ -2050,7 +2050,10 @@ impl Namespace {
     /// # Errors
     ///
     /// Input validation errors and errors reading the namespace, including
-    /// [`ItzmaError::ReadBudgetExceeded`].
+    /// [`ItzmaError::ReadBudgetExceeded`]. A request with a cursor fails with
+    /// [`ItzmaError::CursorExpired`] when the namespace has changed since the
+    /// cursor was made (a write, a compaction or an index build), since there
+    /// is no history to read the old state from.
     ///
     /// ```
     /// # async fn example(ns: &itzma_core::Namespace) -> itzma_core::Result<()> {
@@ -2060,8 +2063,16 @@ impl Namespace {
     /// # }
     /// ```
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
-        let mut response = self.search_checked(request).await?;
+        request.check(&self.schema)?;
+        let (resume, inner) = match crate::retrieval::cursor::open(request)? {
+            Some((resume, inner)) => (Some(resume), Some(inner)),
+            None => (None, None),
+        };
+        let mut response = self
+            .search_checked(inner.as_ref().unwrap_or(request))
+            .await?;
         request.stamp_labels(&mut response);
+        crate::retrieval::cursor::close(request, resume, &mut response)?;
         Ok(response)
     }
 
@@ -2771,7 +2782,7 @@ impl Namespace {
             .context_once(
                 request,
                 assembly,
-                &finished.hits,
+                finished.hits.get(request.skip..).unwrap_or_default(),
                 manifest,
                 tail,
                 budget,

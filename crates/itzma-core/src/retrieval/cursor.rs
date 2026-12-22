@@ -1,11 +1,4 @@
 //! The opaque cursor a paged search hands back.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "namespace search pages with it in the next change"
-    )
-)]
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
