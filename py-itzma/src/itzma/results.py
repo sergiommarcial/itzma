@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -144,23 +145,28 @@ class FilterPage(Sequence[Row]):
 
 @dataclass(frozen=True)
 class Record:
-    """One record from ``get`` or ``lookup``. ``vector`` and ``sparse`` are
-    ``None`` unless asked for; ``attrs`` keeps only the fields asked for."""
+    """One record from ``get`` or ``lookup``. ``vector``, ``sparse`` and
+    ``payload`` are ``None`` unless asked for (and, for the last two, present);
+    ``attrs`` keeps only the fields asked for. A payload is the bytes written,
+    an empty one ``b""``."""
 
     id: str
     attrs: dict[str, Any] | None
     vector: npt.NDArray[np.float32] | None
     sparse: list[tuple[int, float]] | None
+    payload: bytes | None = None
 
     @staticmethod
     def _from(raw: dict[str, Any]) -> Record:
         vector = raw.get("vector")
         sparse = raw.get("sparse")
+        payload = raw.get("payload")
         return Record(
             id=raw["id"],
             attrs=raw.get("attrs"),
             vector=None if vector is None else np.asarray(vector, dtype=np.float32),
             sparse=None if sparse is None else [(int(t), float(w)) for t, w in sparse],
+            payload=None if payload is None else base64.b64decode(payload, validate=True),
         )
 
 

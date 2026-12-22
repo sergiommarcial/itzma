@@ -33,6 +33,7 @@ pub struct DocColumns {
     /// object's keys in, which keeps the WAL bytes equal to `upsert`'s.
     attrs: Vec<(String, AttrColumn)>,
     sparse: Option<SparseColumn>,
+    payload: Option<PayloadColumn>,
 }
 
 /// One attribute column of a [`DocColumns`] batch.
@@ -141,6 +142,17 @@ pub struct SparseColumn {
     weights: Vec<f32>,
 }
 
+/// The payloads of a [`DocColumns`] batch: row `i`'s bytes are
+/// `bytes[offsets[i]..offsets[i + 1]]`. A row that is not `valid` has no
+/// payload; a valid row with an empty run has an empty one.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PayloadColumn {
+    valid: Vec<bool>,
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
 fn malformed<T>(reason: &'static str) -> Result<T> {
     Err(ItzmaError::InvalidColumns(reason))
 }
@@ -220,6 +232,7 @@ impl DocColumns {
             dim,
             attrs: Vec::new(),
             sparse: None,
+            payload: None,
         })
     }
 
@@ -255,6 +268,19 @@ impl DocColumns {
             return malformed("the sparse column must mark every row");
         }
         self.sparse = Some(sparse);
+        Ok(self)
+    }
+
+    /// Add the payload column.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidColumns`] if it does not mark every row.
+    pub fn with_payload(mut self, payload: PayloadColumn) -> Result<Self> {
+        if payload.valid.len() != self.rows() {
+            return malformed("the payload column must mark every row");
+        }
+        self.payload = Some(payload);
         Ok(self)
     }
 
@@ -312,6 +338,16 @@ impl DocColumns {
                 }
             }
         }
+        if let Some(payload) = &self.payload {
+            for row in 0..rows {
+                if payload
+                    .row(row)
+                    .is_some_and(|b| b.len() > document::MAX_PAYLOAD_BYTES)
+                {
+                    return Err(ItzmaError::InvalidVector("payload over 1 MiB"));
+                }
+            }
+        }
         for (name, column) in &self.attrs {
             if !schema.attrs.is_free_form() {
                 let Some(ty) = schema.attrs.get(name) else {
@@ -346,6 +382,10 @@ impl DocColumns {
         self.sparse.as_ref()
     }
 
+    pub(crate) fn payload(&self) -> Option<&PayloadColumn> {
+        self.payload.as_ref()
+    }
+
     /// Add `other`'s rows after these, for the stream's chunker. Both must
     /// have the same `dim` and the same attribute names; a column that is
     /// [`AttrColumn::Null`] on one side takes the other side's kind. A batch
@@ -357,7 +397,11 @@ impl DocColumns {
     /// [`ItzmaError::InvalidColumns`] if the batches do not share their
     /// columns, or the result would not fit its `u32` offsets.
     pub(crate) fn append(&mut self, other: DocColumns) -> Result<()> {
-        if self.rows() == 0 && self.attrs.is_empty() && self.sparse.is_none() {
+        if self.rows() == 0
+            && self.attrs.is_empty()
+            && self.sparse.is_none()
+            && self.payload.is_none()
+        {
             *self = other;
             return Ok(());
         }
@@ -388,6 +432,17 @@ impl DocColumns {
                 *mine = Some(column);
             }
         }
+        match (&mut self.payload, other.payload) {
+            (None, None) => {}
+            (Some(mine), theirs) => {
+                mine.append(theirs.unwrap_or_else(|| PayloadColumn::empty(other_rows)))?;
+            }
+            (mine @ None, Some(theirs)) => {
+                let mut column = PayloadColumn::empty(rows);
+                column.append(theirs)?;
+                *mine = Some(column);
+            }
+        }
         Ok(())
     }
 
@@ -405,6 +460,7 @@ impl DocColumns {
                 .map(|(name, column)| (name.clone(), column.split_off(at)))
                 .collect(),
             sparse: self.sparse.as_mut().map(|sparse| sparse.split_off(at)),
+            payload: self.payload.as_mut().map(|payload| payload.split_off(at)),
         }
     }
 
@@ -423,6 +479,11 @@ impl DocColumns {
             sparse.terms.shrink_to_fit();
             sparse.weights.shrink_to_fit();
         }
+        if let Some(payload) = &mut self.payload {
+            payload.valid.shrink_to_fit();
+            payload.offsets.shrink_to_fit();
+            payload.bytes.shrink_to_fit();
+        }
     }
 
     /// The batch without the column `name`, for tests that build a variant.
@@ -436,6 +497,20 @@ impl DocColumns {
     /// 4 or 5 object that needs WAL level 5.
     pub(crate) fn has_sparse(&self) -> bool {
         self.sparse.as_ref().is_some_and(SparseColumn::any)
+    }
+
+    /// What the batch carries beyond its plain columns.
+    pub(crate) fn extras(&self) -> crate::wal_codec::Extras {
+        crate::wal_codec::Extras {
+            sparse: self.has_sparse(),
+            payload: self.has_payload(),
+        }
+    }
+
+    /// Whether any row has a payload, which makes the batch a version 6
+    /// object that needs WAL level 13.
+    pub(crate) fn has_payload(&self) -> bool {
+        self.payload.as_ref().is_some_and(PayloadColumn::any)
     }
 }
 
@@ -1052,6 +1127,60 @@ impl SparseColumn {
     }
 }
 
+impl PayloadColumn {
+    /// The payloads of `valid.len()` rows.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidColumns`] if `offsets` do not cut `bytes` into
+    /// one run a row.
+    pub fn new(valid: Vec<bool>, offsets: Vec<u32>, bytes: Vec<u8>) -> Result<Self> {
+        if !offsets_fit(&offsets, valid.len(), bytes.len()) {
+            return malformed("payload offsets must cut the bytes into one run a row");
+        }
+        Ok(Self {
+            valid,
+            offsets,
+            bytes,
+        })
+    }
+
+    /// `rows` rows with no payload.
+    fn empty(rows: usize) -> Self {
+        Self {
+            valid: vec![false; rows],
+            offsets: vec![0; rows + 1],
+            bytes: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, other: PayloadColumn) -> Result<()> {
+        append_offsets(&mut self.offsets, &other.offsets)?;
+        self.valid.extend(other.valid);
+        self.bytes.extend(other.bytes);
+        Ok(())
+    }
+
+    fn split_off(&mut self, at: usize) -> PayloadColumn {
+        let (offsets, cut) = split_offsets(&mut self.offsets, at);
+        PayloadColumn {
+            valid: self.valid.split_off(at),
+            offsets,
+            bytes: self.bytes.split_off(cut),
+        }
+    }
+
+    /// Row `row`'s bytes, or `None` when it has no payload.
+    pub(crate) fn row(&self, row: usize) -> Option<&[u8]> {
+        self.valid[row].then(|| &self.bytes[run_range(&self.offsets, row)])
+    }
+
+    /// Whether any row has a payload.
+    pub(crate) fn any(&self) -> bool {
+        self.valid.iter().any(|&v| v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,5 +1332,67 @@ mod tests {
         let sparse = cols.sparse().unwrap();
         assert_eq!(sparse.row(0), Some((&[3, 9][..], &[0.5, 1.0][..])));
         assert_eq!(sparse.row(1), None);
+    }
+
+    #[test]
+    fn a_payload_column_must_cover_every_row_and_fit_its_bytes() {
+        let payload = PayloadColumn::new(vec![true], vec![0, 1], vec![7]).unwrap();
+        malformed(two_rows().with_payload(payload));
+        malformed(PayloadColumn::new(vec![true], vec![0, 2], vec![7]));
+        malformed(PayloadColumn::new(
+            vec![true, true],
+            vec![0, 2, 1],
+            vec![7, 8],
+        ));
+    }
+
+    #[test]
+    fn a_payload_round_trips_through_append_and_split_off() {
+        let with = |bytes: &[u8]| {
+            two_rows()
+                .with_payload(
+                    PayloadColumn::new(
+                        vec![true, false],
+                        vec![0, bytes.len() as u32, bytes.len() as u32],
+                        bytes.to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let mut joined = with(b"abc");
+        joined.append(with(b"")).unwrap();
+        // Without a payload column, rows join as rows without payloads.
+        joined.append(two_rows()).unwrap();
+        let column = joined.payload().unwrap();
+        let rows: Vec<_> = (0..6).map(|r| column.row(r)).collect();
+        let want: [Option<&[u8]>; 6] = [Some(b"abc"), None, Some(b""), None, None, None];
+        assert_eq!(rows, want);
+        assert!(joined.has_payload());
+
+        let tail = joined.split_off(2);
+        assert_eq!(joined.payload().unwrap().row(0), Some(&b"abc"[..]));
+        assert_eq!(tail.payload().unwrap().row(0), Some(&b""[..]));
+        assert_eq!(tail.rows(), 4);
+        // A column where no row has a payload is not a payload batch.
+        assert!(!two_rows().has_payload());
+        let none = two_rows()
+            .with_payload(PayloadColumn::new(vec![false, false], vec![0, 0, 0], vec![]).unwrap())
+            .unwrap();
+        assert!(!none.has_payload());
+    }
+
+    #[test]
+    fn validate_refuses_a_payload_over_the_limit() {
+        let big = vec![0u8; document::MAX_PAYLOAD_BYTES + 1];
+        let n = big.len() as u32;
+        let cols = two_rows()
+            .with_payload(PayloadColumn::new(vec![true, false], vec![0, n, n], big).unwrap())
+            .unwrap();
+        let schema = Schema::new(2, document::Metric::L2);
+        assert!(matches!(
+            cols.validate(&schema),
+            Err(ItzmaError::InvalidVector(_))
+        ));
     }
 }

@@ -58,6 +58,14 @@ const V3: u32 = 3;
 const V4: u32 = 4;
 /// Version 4's body with version 3's idempotency key in the header. Keyed.
 const V5: u32 = 5;
+/// Version 6: a flags byte after `body_len` says which of a key, a sparse
+/// column and a payload column the object has. Written only with a payload
+/// column.
+const V6: u32 = 6;
+const FLAG_KEY: u8 = 1;
+const FLAG_SPARSE: u8 = 2;
+/// A payload column after the sparse column. Flag value 4 is unassigned.
+const FLAG_PAYLOAD: u8 = 8;
 /// The fixed part of a binary header: magic, version, codec and `body_len`.
 pub(crate) const HEADER_LEN: usize = 13;
 /// The longest idempotency key, in bytes.
@@ -133,6 +141,16 @@ pub(crate) fn is_fenced(err: &ItzmaError) -> bool {
     matches!(err, ItzmaError::CorruptWal { reason, .. } if reason == FENCED)
 }
 
+/// What a batch's body carries beyond the plain columns, and so which gate
+/// levels writing it needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Extras {
+    /// A sparse column: needs [`crate::wal::SPARSE_FORMAT_VERSION`].
+    pub(crate) sparse: bool,
+    /// A payload column: needs [`crate::wal::PAYLOAD_FORMAT_VERSION`].
+    pub(crate) payload: bool,
+}
+
 /// A keyed object and the `body_len` in its header, which a later attempt
 /// compares to tell a retry from a reused key.
 #[derive(Debug)]
@@ -192,7 +210,18 @@ fn encode_with(ops: &[WalOp], max_body: usize, key: Option<&str>) -> Result<Keye
         .iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()));
     let sparse = has_sparse.then(|| sparse_terms(ops));
-    let size = body_size(ops, upserts, dim, &attrs, sparse.as_deref());
+    let has_payload = ops
+        .iter()
+        .any(|op| matches!(op, WalOp::Upsert(doc) if doc.payload.is_some()));
+    let payloads = has_payload.then(|| payload_rows(ops));
+    let size = body_size(
+        ops,
+        upserts,
+        dim,
+        &attrs,
+        sparse.as_deref(),
+        payloads.as_deref(),
+    );
     if size > max_body as u64 {
         return Err(ItzmaError::BatchTooLarge {
             bytes: size,
@@ -200,14 +229,23 @@ fn encode_with(ops: &[WalOp], max_body: usize, key: Option<&str>) -> Result<Keye
         });
     }
 
-    let body = build_body(ops, upserts, dim, &attrs, sparse.as_deref(), size)?;
-    frame(body, key, has_sparse)
+    let body = build_body(
+        ops,
+        upserts,
+        dim,
+        &attrs,
+        sparse.as_deref(),
+        payloads.as_deref(),
+        size,
+    )?;
+    frame(body, key, has_sparse, has_payload)
 }
 
 /// Compress `body` when that makes it smaller, and put the header (and the
 /// key, for a keyed object) in front. The version follows from the key and
-/// whether the body has a sparse column.
-fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool) -> Result<Keyed> {
+/// whether the body has a sparse column; a body with a payload column is
+/// version 6 with the payload flag.
+fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool, has_payload: bool) -> Result<Keyed> {
     let body_len = len32(body.len())?;
     let compressed = zstd::bulk::compress(&body, ZSTD_LEVEL)
         .map_err(|e| encoding_error(format!("ZSTD failed: {e}")))?;
@@ -217,18 +255,29 @@ fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool) -> Result<Keyed> {
         (CODEC_RAW, body)
     };
 
-    let version = match (key.is_some(), has_sparse) {
-        (false, false) => V2,
-        (true, false) => V3,
-        (false, true) => V4,
-        (true, true) => V5,
+    let version = match (has_payload, key.is_some(), has_sparse) {
+        (true, ..) => V6,
+        (false, false, false) => V2,
+        (false, true, false) => V3,
+        (false, false, true) => V4,
+        (false, true, true) => V5,
     };
     let key_len = key.map_or(0, |k| 1 + k.len());
-    let mut out = Vec::with_capacity(HEADER_LEN + key_len + payload.len());
+    let mut out = Vec::with_capacity(HEADER_LEN + 1 + key_len + payload.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
     out.push(codec);
     out.extend_from_slice(&body_len.to_le_bytes());
+    if has_payload {
+        let mut flags = FLAG_PAYLOAD;
+        if key.is_some() {
+            flags |= FLAG_KEY;
+        }
+        if has_sparse {
+            flags |= FLAG_SPARSE;
+        }
+        out.push(flags);
+    }
     if let Some(key) = key {
         out.push(validate_key(key)?);
         out.extend_from_slice(key.as_bytes());
@@ -280,6 +329,7 @@ pub(crate) fn row_body_bytes(
     cols: &DocColumns,
     row: usize,
     sparse: bool,
+    payload: bool,
     scratch: &mut Vec<u8>,
 ) -> u64 {
     scratch.clear();
@@ -292,12 +342,17 @@ pub(crate) fn row_body_bytes(
                 .map_or(0, |(terms, _)| terms.len() as u64 * 8)
         }
     };
+    let payload_bytes = match cols.payload().filter(|_| payload) {
+        None => 0,
+        Some(column) => 4 + column.row(row).map_or(0, |bytes| bytes.len() as u64),
+    };
     1 + 4
         + cols.id(row).len() as u64
         + cols.dim() as u64 * 4
         + 4
         + scratch.len() as u64
         + sparse_bytes
+        + payload_bytes
 }
 
 /// The body length given the attribute column's total length (length
@@ -318,7 +373,13 @@ fn columns_size(cols: &DocColumns, attrs: u64) -> u64 {
             })
             .sum(),
     };
-    COUNTS_LEN as u64 + rows + ids + vectors + attrs + sparse
+    let payload: u64 = match cols.payload().filter(|p| p.any()) {
+        None => 0,
+        Some(payload) => (0..cols.rows())
+            .map(|row| 4 + payload.row(row).map_or(0, |bytes| bytes.len() as u64))
+            .sum(),
+    };
+    COUNTS_LEN as u64 + rows + ids + vectors + attrs + sparse + payload
 }
 
 fn encode_columns_with(cols: &DocColumns, max_body: usize, key: Option<&str>) -> Result<Keyed> {
@@ -380,7 +441,16 @@ fn encode_columns_with(cols: &DocColumns, max_body: usize, key: Option<&str>) ->
             }
         }
     }
-    frame(body, key, sparse.is_some())
+    let payload = cols.payload().filter(|p| p.any());
+    if let Some(payload) = payload {
+        for row in 0..rows {
+            body.extend_from_slice(&payload_len_word(payload.row(row)).to_le_bytes());
+        }
+        for row in 0..rows {
+            body.extend_from_slice(payload.row(row).unwrap_or_default());
+        }
+    }
+    frame(body, key, sparse.is_some(), payload.is_some())
 }
 
 /// Row `row`'s attributes as the JSON `serde_json::to_vec` writes for the
@@ -553,6 +623,26 @@ fn sparse_terms(ops: &[WalOp]) -> Vec<Vec<(u32, f32)>> {
         .collect()
 }
 
+/// Each upsert's payload, in upsert order. Only called when the
+/// batch has at least one.
+/// A row's payload length as the body writes it: 0 for none, the length plus
+/// one for a payload, so an empty payload and no payload stay apart. A payload
+/// is at most `MAX_PAYLOAD_BYTES`, so the word cannot wrap.
+fn payload_len_word(payload: Option<&[u8]>) -> u32 {
+    payload.map_or(0, |bytes| {
+        u32::try_from(bytes.len()).map_or(u32::MAX, |n| n.saturating_add(1))
+    })
+}
+
+fn payload_rows(ops: &[WalOp]) -> Vec<Option<&[u8]>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            WalOp::Upsert(doc) => Some(doc.payload.as_deref()),
+            WalOp::Delete(_) => None,
+        })
+        .collect()
+}
+
 fn op_id(op: &WalOp) -> &str {
     match op {
         WalOp::Upsert(doc) => &doc.id,
@@ -569,6 +659,7 @@ fn body_size(
     dim: usize,
     attrs: &[Vec<u8>],
     sparse: Option<&[Vec<(u32, f32)>]>,
+    payloads: Option<&[Option<&[u8]>]>,
 ) -> u64 {
     let ids: u64 = ops.iter().map(|op| 4 + op_id(op).len() as u64).sum();
     let vectors = (upserts as u64)
@@ -578,7 +669,14 @@ fn body_size(
     let sparse: u64 = sparse
         .map(|rows| rows.iter().map(|r| 2 + r.len() as u64 * 8).sum())
         .unwrap_or(0);
-    COUNTS_LEN as u64 + ops.len() as u64 + ids + vectors + attrs + sparse
+    let payloads: u64 = payloads
+        .map(|rows| {
+            rows.iter()
+                .map(|row| 4 + row.map_or(0, |bytes| bytes.len() as u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    COUNTS_LEN as u64 + ops.len() as u64 + ids + vectors + attrs + sparse + payloads
 }
 
 fn build_body(
@@ -587,6 +685,7 @@ fn build_body(
     dim: usize,
     attrs: &[Vec<u8>],
     sparse: Option<&[Vec<(u32, f32)>]>,
+    payloads: Option<&[Option<&[u8]>]>,
     size: u64,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
@@ -635,6 +734,15 @@ fn build_body(
             }
         }
     }
+
+    if let Some(payloads) = payloads {
+        for row in payloads {
+            body.extend_from_slice(&payload_len_word(*row).to_le_bytes());
+        }
+        for row in payloads {
+            body.extend_from_slice(row.unwrap_or_default());
+        }
+    }
     Ok(body)
 }
 
@@ -668,6 +776,8 @@ struct Header {
     codec: u8,
     body_len: u32,
     key: Option<String>,
+    sparse: bool,
+    payload: bool,
 }
 
 /// Read the header and leave the reader at the start of the payload.
@@ -676,12 +786,27 @@ fn read_header(head: &mut Reader<'_>) -> Result<Header> {
         return Err(head.corrupt("bad magic"));
     }
     let version = head.u32()?;
-    if !matches!(version, V2 | V3 | V4 | V5) {
+    if !matches!(version, V2 | V3 | V4 | V5 | V6) {
         return Err(ItzmaError::UnsupportedFormat { version });
     }
     let codec = head.u8()?;
     let body_len = head.u32()?;
-    let key = if version == V3 || version == V5 {
+    let flags = if version == V6 {
+        let flags = head.u8()?;
+        if flags & !(FLAG_KEY | FLAG_SPARSE | FLAG_PAYLOAD) != 0 {
+            return Err(head.corrupt("unknown flag bits"));
+        }
+        if flags & FLAG_PAYLOAD == 0 {
+            return Err(head.corrupt("a version 6 object without a payload column"));
+        }
+        flags
+    } else {
+        0
+    };
+    let keyed = matches!(version, V3 | V5) || flags & FLAG_KEY != 0;
+    let sparse = matches!(version, V4 | V5) || flags & FLAG_SPARSE != 0;
+    let payload = flags & FLAG_PAYLOAD != 0;
+    let key = if keyed {
         let len = usize::from(head.u8()?);
         if len == 0 || len > MAX_KEY_LEN {
             return Err(head.corrupt("key length is outside 1 to 128"));
@@ -699,6 +824,8 @@ fn read_header(head: &mut Reader<'_>) -> Result<Header> {
         codec,
         body_len,
         key,
+        sparse,
+        payload,
     })
 }
 
@@ -739,19 +866,19 @@ pub(crate) fn declared_body_len(path: &str, prefix: &[u8]) -> Result<Option<u64>
     let mut head = Reader::new(path, prefix);
     head.take(MAGIC.len())?;
     let version = head.u32()?;
-    if !matches!(version, V2 | V3 | V4 | V5) {
+    if !matches!(version, V2 | V3 | V4 | V5 | V6) {
         return Err(ItzmaError::UnsupportedFormat { version });
     }
     head.u8()?;
     Ok(Some(u64::from(head.u32()?)))
 }
 
-/// Decode a version 2 through 5 object. `path` only labels errors.
+/// Decode a version 2 through 6 object. `path` only labels errors.
 ///
 /// # Errors
 ///
 /// - [`ItzmaError::UnsupportedFormat`] if the header names a version other
-///   than 2 through 5.
+///   than 2 through 6.
 /// - [`ItzmaError::CorruptWal`] for anything else wrong with the bytes.
 pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<WalEntry> {
     let mut head = Reader::new(path, bytes);
@@ -760,6 +887,8 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<WalEntry> {
         codec,
         body_len,
         key,
+        sparse,
+        payload: has_payload,
     } = read_header(&mut head)?;
     let body_len = usize::try_from(body_len)
         .map_err(|_| corrupt(path, "body_len does not fit in memory on this target"))?;
@@ -775,7 +904,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<WalEntry> {
         CODEC_ZSTD => Cow::Owned(inflate(path, payload, body_len)?),
         other => return Err(corrupt(path, format!("unknown codec {other}"))),
     };
-    parse_body(path, &body, version, key)
+    parse_body(path, &body, version, key, sparse, has_payload)
 }
 
 /// The decompressed body of a binary object, without its header (key). Two
@@ -827,7 +956,14 @@ fn inflate(path: &str, frame: &[u8], body_len: usize) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn parse_body(path: &str, body: &[u8], version: u32, key: Option<String>) -> Result<WalEntry> {
+fn parse_body(
+    path: &str,
+    body: &[u8],
+    version: u32,
+    key: Option<String>,
+    has_sparse: bool,
+    has_payload: bool,
+) -> Result<WalEntry> {
     let mut r = Reader::new(path, body);
     let op_count = r.count()?;
     let upsert_count = r.count()?;
@@ -894,7 +1030,7 @@ fn parse_body(path: &str, body: &[u8], version: u32, key: Option<String>) -> Res
     // against the bytes that remain before its terms are read, the same rule
     // every other length here follows.
     let mut sparse: Vec<Option<SparseVector>> = Vec::with_capacity(upsert_count);
-    if matches!(version, V4 | V5) {
+    if has_sparse {
         for _ in 0..upsert_count {
             let term_count = usize::from(r.u16()?);
             if term_count == 0 {
@@ -911,10 +1047,34 @@ fn parse_body(path: &str, body: &[u8], version: u32, key: Option<String>) -> Res
             sparse.push(Some(terms));
         }
     }
+    // The payload column follows the sparse column: a length word
+    // per upsert (0 none, n + 1 for n bytes), then every payload's bytes.
+    // The words are bounds-checked against the bytes that remain before any
+    // payload is read, so a forged length cannot force an allocation.
+    let mut payloads: Vec<Option<Bytes>> = Vec::with_capacity(upsert_count);
+    if has_payload {
+        let mut words = Vec::with_capacity(upsert_count);
+        let mut total = 0u64;
+        for _ in 0..upsert_count {
+            let word = r.u32()?;
+            total += u64::from(word.saturating_sub(1));
+            words.push(word);
+        }
+        if total > r.remaining() as u64 {
+            return Err(r.corrupt("payload lengths exceed the body size"));
+        }
+        for word in words {
+            payloads.push(match word {
+                0 => None,
+                n => Some(Bytes::copy_from_slice(r.take((n - 1) as usize)?)),
+            });
+        }
+    }
     r.finish()?;
 
     let mut attrs = attrs.into_iter();
     let mut sparse = sparse.into_iter();
+    let mut payloads = payloads.into_iter();
     let mut upsert = 0;
     let mut ops = Vec::with_capacity(op_count);
     for (kind, id) in kinds.iter().zip(ids) {
@@ -924,6 +1084,7 @@ fn parse_body(path: &str, body: &[u8], version: u32, key: Option<String>) -> Res
                 vector: vector_of(upsert),
                 attrs: attrs.next().flatten(),
                 sparse: sparse.next().flatten(),
+                payload: payloads.next().flatten(),
             }));
             upsert += 1;
         } else {
@@ -1038,11 +1199,180 @@ mod tests {
             vector: v.to_vec(),
             attrs,
             sparse: None,
+            payload: None,
         })
     }
 
     fn del(id: &str) -> WalOp {
         WalOp::Delete(id.into())
+    }
+
+    fn up_payload(id: &str, v: &[f32], payload: Option<&[u8]>) -> WalOp {
+        WalOp::Upsert(Document {
+            id: id.into(),
+            vector: v.to_vec(),
+            attrs: None,
+            sparse: None,
+            payload: payload.map(Bytes::copy_from_slice),
+        })
+    }
+
+    fn payload_ops() -> Vec<WalOp> {
+        vec![
+            up_payload("a", &[1.0], Some(b"first chunk")),
+            up_payload("b", &[2.0], None),
+            del("c"),
+            up_payload("d", &[3.0], Some(b"")),
+        ]
+    }
+
+    #[test]
+    fn a_batch_with_a_payload_is_version_6_with_the_payload_flag_and_round_trips() {
+        let ops = payload_ops();
+        let bytes = encode(&ops, BIG).unwrap();
+        assert_eq!(&bytes[4..8], &6u32.to_le_bytes());
+        assert_eq!(bytes[13], FLAG_PAYLOAD);
+        let entry = decode("wal/test", &bytes).unwrap();
+        assert_eq!(entry.format_version, 6);
+        assert_eq!(entry.ops, ops);
+        assert_eq!(entry.key, None);
+    }
+
+    #[test]
+    fn an_empty_payload_is_present_and_none_is_absent() {
+        let entry = roundtrip(&payload_ops());
+        let payloads: Vec<_> = entry
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                WalOp::Upsert(doc) => Some(doc.payload.clone()),
+                WalOp::Delete(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                Some(Bytes::from_static(b"first chunk")),
+                None,
+                Some(Bytes::new())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_payload_with_a_key_and_a_sparse_column_round_trips() {
+        let ops = vec![
+            WalOp::Upsert(Document {
+                id: "a".into(),
+                vector: vec![1.0],
+                attrs: Some(json!({"k": 1})),
+                sparse: Some(vec![(3, 0.5)]),
+                payload: Some(Bytes::from_static(b"text")),
+            }),
+            up_payload("b", &[2.0], None),
+        ];
+        for key in [None, Some("k1")] {
+            let bytes = match key {
+                None => encode(&ops, BIG).unwrap(),
+                Some(key) => encode_keyed(&ops, BIG, key).unwrap().bytes,
+            };
+            let mut flags = FLAG_PAYLOAD | FLAG_SPARSE;
+            if key.is_some() {
+                flags |= FLAG_KEY;
+            }
+            assert_eq!(bytes[13], flags);
+            let entry = decode("wal/test", &bytes).unwrap();
+            assert_eq!(
+                (entry.ops.clone(), entry.key.as_deref()),
+                (ops.clone(), key)
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_without_a_payload_is_byte_identical_to_before() {
+        // Without a payload no flag is set and the version is what the key
+        // and the sparse column decide, as before this column existed.
+        let plain = sample_ops();
+        let sparse = vec![up_sparse("a", &[1.0], Some(vec![(3, 0.5)]))];
+        for (ops, key, version) in [
+            (&plain, None, 2u32),
+            (&plain, Some("k"), 3),
+            (&sparse, None, 4),
+            (&sparse, Some("k"), 5),
+        ] {
+            let bytes = match key {
+                None => encode(ops, BIG).unwrap(),
+                Some(key) => encode_keyed(ops, BIG, key).unwrap().bytes,
+            };
+            assert_eq!(&bytes[4..8], &version.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_payload_flag_without_a_payload_column_is_corrupt() {
+        let bytes = encode(&payload_ops(), BIG).unwrap();
+        // Strip the column: the flag stays but the bytes are gone.
+        let body = body_of("p", &bytes).unwrap().into_owned();
+        let keep = body.len() - (4 * 3 + b"first chunk".len());
+        let framed = frame(body[..keep].to_vec(), None, false, true)
+            .unwrap()
+            .bytes;
+        assert!(decode("wal/test", &framed).is_err());
+    }
+
+    #[test]
+    fn a_payload_length_larger_than_the_body_is_refused_before_allocating() {
+        let ops = vec![up_payload("a", &[1.0], Some(b"abc"))];
+        let bytes = encode(&ops, BIG).unwrap();
+        let mut forged = body_of("p", &bytes).unwrap().into_owned();
+        // The length word is the 4 bytes before the 3 payload bytes.
+        let at = forged.len() - 3 - 4;
+        forged[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bytes = frame(forged, None, false, true).unwrap().bytes;
+        match decode("wal/test", &bytes).unwrap_err() {
+            ItzmaError::CorruptWal { reason, .. } => assert!(reason.contains("payload lengths")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_truncation_and_bit_flip_of_a_payload_batch_is_an_error_never_a_panic() {
+        for key in [None, Some("k1")] {
+            let good = match key {
+                None => encode(&payload_ops(), BIG).unwrap(),
+                Some(key) => encode_keyed(&payload_ops(), BIG, key).unwrap().bytes,
+            };
+            for len in 0..good.len() {
+                assert!(
+                    decode("wal/test", &good[..len]).is_err(),
+                    "{len} bytes decoded"
+                );
+            }
+            for i in 0..good.len() {
+                let mut bad = good.to_vec();
+                bad[i] ^= 0xFF;
+                let _ = decode("wal/test", &bad); // must not panic
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_over_the_limit_counts_its_payload_bytes() {
+        let ops = vec![up_payload("a", &[1.0], Some(&[7u8; 1000]))];
+        let size = body_size(
+            &ops,
+            1,
+            1,
+            &attribute_json(&ops).unwrap(),
+            None,
+            Some(&payload_rows(&ops)),
+        );
+        assert!(matches!(
+            encode(&ops, size as usize - 1),
+            Err(ItzmaError::BatchTooLarge { .. })
+        ));
+        assert!(encode(&ops, size as usize).is_ok());
     }
 
     /// A header followed by `payload`, for hand-made objects.
@@ -1113,6 +1443,7 @@ mod tests {
             vector: v.to_vec(),
             attrs: None,
             sparse,
+            payload: None,
         })
     }
 
@@ -1359,9 +1690,9 @@ mod tests {
     #[test]
     fn an_unknown_version_is_unsupported_format() {
         let mut object = encode(&sample_ops(), BIG).unwrap().to_vec();
-        object[4..8].copy_from_slice(&6u32.to_le_bytes());
+        object[4..8].copy_from_slice(&7u32.to_le_bytes());
         let err = decode("wal/test", &object).unwrap_err();
-        assert!(matches!(err, ItzmaError::UnsupportedFormat { version: 6 }));
+        assert!(matches!(err, ItzmaError::UnsupportedFormat { version: 7 }));
     }
 
     #[test]
@@ -1593,9 +1924,9 @@ mod tests {
         assert!(peek_key("wal/test", &bytes[..header_end]).is_ok());
 
         let mut newer = bytes.to_vec();
-        newer[4..8].copy_from_slice(&6u32.to_le_bytes());
+        newer[4..8].copy_from_slice(&7u32.to_le_bytes());
         let err = peek_key("wal/test", &newer).unwrap_err();
-        assert!(matches!(err, ItzmaError::UnsupportedFormat { version: 6 }));
+        assert!(matches!(err, ItzmaError::UnsupportedFormat { version: 7 }));
     }
 
     #[test]
@@ -1781,7 +2112,7 @@ mod column_tests {
     use serde_json::{Map, Number, Value};
 
     use super::*;
-    use crate::columns::{AttrColumn, DocColumns, SparseColumn};
+    use crate::columns::{AttrColumn, DocColumns, PayloadColumn, SparseColumn};
 
     const BIG: usize = 1 << 30;
 
@@ -2071,6 +2402,17 @@ mod column_tests {
                 .collect()
         });
 
+        // Payloads on a third of the batches: none, empty and non-empty rows.
+        let payload: Option<Vec<Option<Vec<u8>>>> = (rng.below(3) == 0).then(|| {
+            (0..rows)
+                .map(|_| match rng.below(3) {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    _ => Some(rng.text(1, 60).into_bytes()),
+                })
+                .collect()
+        });
+
         let mut id_bytes = Vec::new();
         let mut id_offsets = vec![0u32];
         for id in &ids {
@@ -2097,6 +2439,18 @@ mod column_tests {
                 .unwrap();
         }
 
+        if let Some(rows) = &payload {
+            let (mut valid, mut offsets, mut bytes) = (vec![], vec![0u32], vec![]);
+            for row in rows {
+                valid.push(row.is_some());
+                bytes.extend_from_slice(row.as_deref().unwrap_or_default());
+                offsets.push(bytes.len() as u32);
+            }
+            cols = cols
+                .with_payload(PayloadColumn::new(valid, offsets, bytes).unwrap())
+                .unwrap();
+        }
+
         let ops = (0..rows)
             .map(|row| {
                 WalOp::Upsert(Document {
@@ -2110,6 +2464,10 @@ mod column_tests {
                         Value::Object(map)
                     }),
                     sparse: sparse.as_ref().and_then(|rows| rows[row].clone()),
+                    payload: payload
+                        .as_ref()
+                        .and_then(|rows| rows[row].clone())
+                        .map(Bytes::from),
                 })
             })
             .collect();
@@ -2144,9 +2502,20 @@ mod column_tests {
                 .iter()
                 .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()));
             let sparse = has_sparse.then(|| sparse_terms(&ops));
+            let has_payload = ops
+                .iter()
+                .any(|op| matches!(op, WalOp::Upsert(doc) if doc.payload.is_some()));
+            let payloads = has_payload.then(|| payload_rows(&ops));
             assert_eq!(
                 size,
-                body_size(&ops, upserts, dim, &attrs, sparse.as_deref()),
+                body_size(
+                    &ops,
+                    upserts,
+                    dim,
+                    &attrs,
+                    sparse.as_deref(),
+                    payloads.as_deref()
+                ),
                 "seed {seed}"
             );
             let at = usize::try_from(size).unwrap();

@@ -27,6 +27,7 @@ fn sparse_doc(id: &str, terms: &[(u32, f32)]) -> Document {
         vector: vec![1.0],
         attrs: None,
         sparse: Some(terms.to_vec()),
+        payload: None,
     }
 }
 

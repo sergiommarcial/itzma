@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
+use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentSource};
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
 use crate::document::{Schema, SparseVector};
 use crate::error::{ItzmaError, Result};
@@ -172,6 +173,13 @@ pub struct SearchRequest {
     /// pins; a pinned record is never dropped by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diversity: Option<Diversity>,
+    /// Return, beside the hits, a context built from them: each matched
+    /// chunk's neighbours merged into ordered windows, the parent record, a
+    /// budget. It never changes which hits are on the page, their
+    /// order or their scores, and everything it adds passes the request's
+    /// filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<ContextAssembly>,
 }
 
 /// Which `geo_point` field to measure each hit's distance on, and from where.
@@ -233,6 +241,7 @@ impl SearchRequest {
             now: None,
             depth_policy: None,
             diversity: None,
+            assembly: None,
         }
     }
 
@@ -386,6 +395,13 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`assembly`](Self::assembly).
+    #[must_use]
+    pub fn assembly(mut self, assembly: Option<ContextAssembly>) -> Self {
+        self.assembly = assembly;
+        self
+    }
+
     /// Set [`now`](Self::now).
     #[must_use]
     pub fn now(mut self, now: Option<i64>) -> Self {
@@ -410,10 +426,13 @@ impl SearchRequest {
     }
 
     /// Whether the answer goes through the ranking stages: scored, or any
-    /// pin, explanation or source threshold.
+    /// pin, explanation or source threshold, or a context to assemble from
+    /// the page (which needs the attempt's one manifest and tail; it adds no
+    /// scoring).
     pub(crate) fn ranked(&self) -> bool {
         self.scored()
             || self.is_diverse()
+            || self.assembly.is_some()
             || !self.pins.is_empty()
             || self.explain
             || self.sources.iter().any(|source| match source {
@@ -464,6 +483,7 @@ impl SearchRequest {
         }
         self.check_ranking(schema)?;
         self.check_diversity(schema)?;
+        self.check_assembly(schema)?;
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -533,6 +553,38 @@ impl SearchRequest {
 }
 
 impl SearchRequest {
+    /// The context assembly's fields, before any read.
+    fn check_assembly(&self, schema: &Schema) -> Result<()> {
+        let Some(assembly) = &self.assembly else {
+            return Ok(());
+        };
+        if assembly.window > MAX_CONTEXT_WINDOW {
+            return Err(ItzmaError::InvalidQuery(
+                "a context window is at most 32 chunks on each side",
+            ));
+        }
+        if let Some(units) = assembly
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.max_units.as_ref())
+        {
+            expect_type(schema, &units.field, crate::attrs::AttrType::Number)?;
+        }
+        crate::scan::check_projection(&assembly.hydrate.attrs, &schema.attrs)?;
+        if assembly.parents == ParentSource::Namespace {
+            let Some(handle) = &assembly.parent_namespace else {
+                return Err(ItzmaError::InvalidQuery(
+                    "parents from another namespace need a handle (ContextAssembly::parents_in)",
+                ));
+            };
+            // The filter is evaluated on the parent records too, so it must
+            // mean something against their schema.
+            predicate::check_filter(handle.0.schema(), &self.filter)?;
+            crate::scan::check_projection(&assembly.hydrate.attrs, &handle.0.schema().attrs)?;
+        }
+        Ok(())
+    }
+
     /// The diversity stage's fields, before any read.
     fn check_diversity(&self, schema: &Schema) -> Result<()> {
         let Some(diversity) = &self.diversity else {
@@ -987,6 +1039,14 @@ pub struct SearchResponse {
     /// its first depth doubled this many times, capped there.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds: u32,
+    /// With [`SearchRequest::assembly`], what was built around the hits: one
+    /// entry per parent, by the best rank among its hits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<ParentContext>,
+    /// With parents read from another namespace, the state of that
+    /// namespace the parent records came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot: Option<Snapshot>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1108,6 +1168,20 @@ mod tests {
         Schema::new(2, Metric::L2)
     }
 
+    /// A context is built from the attempt's one manifest and tail, so the
+    /// request goes down the ranking path, but it adds no scoring and no depth
+    #[test]
+    fn a_context_is_routed_as_ranked_and_changes_neither_score_nor_depth() {
+        let plain = SearchRequest::dense(vec![1.0, 0.0], 10);
+        let assembled = plain
+            .clone()
+            .assembly(Some(super::super::context::ContextAssembly::new(1)));
+        assert!(assembled.ranked());
+        assert!(!assembled.scored() && !assembled.is_diverse() && !assembled.fused());
+        assert_eq!(assembled.depth_of(0), plain.depth_of(0));
+        assert!(!plain.ranked());
+    }
+
     #[test]
     fn a_diverse_request_is_routed_as_ranked_and_gets_the_default_depth() {
         use super::super::diversity::{Diversity, GroupBy};
@@ -1223,6 +1297,8 @@ mod tests {
         assert_eq!(back, request);
 
         let response = SearchResponse {
+            context: Vec::new(),
+            parent_snapshot: None,
             hits: vec![SearchHit {
                 id: "a".into(),
                 score: Some(-0.5),

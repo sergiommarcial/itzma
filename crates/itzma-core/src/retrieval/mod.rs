@@ -1,6 +1,7 @@
 //! `Namespace::search`'s request and response.
 
 mod boost;
+pub(crate) mod context;
 pub(crate) mod diversity;
 pub(crate) mod eligible;
 pub(crate) mod exhaustive;
@@ -15,6 +16,10 @@ pub(crate) mod trace;
 pub use boost::{
     BaseExplain, BaseScore, Boost, Contribution, ContributionInput, Decay, Explanation, MAX_BOOSTS,
     Pin,
+};
+pub use context::{
+    Budget, ContextAssembly, ContextChunk, ContextHydrate, Evidence, MAX_CONTEXT_WINDOW,
+    ParentContext, ParentHandle, ParentSource, UnitBudget, Window,
 };
 pub use diversity::{
     Bound, DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, Diversity,

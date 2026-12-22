@@ -170,6 +170,7 @@ impl<D: Borrow<Document>> Ord for Candidate<D> {
 ///     vector: vec![x],
 ///     attrs: None,
 ///     sparse: None,
+///     payload: None,
 /// };
 /// let docs = vec![doc("far", 9.0), doc("near", 1.0), doc("mid", 4.0)];
 ///
@@ -229,6 +230,7 @@ mod tests {
             vector: v.to_vec(),
             attrs: None,
             sparse: None,
+            payload: None,
         }
     }
 

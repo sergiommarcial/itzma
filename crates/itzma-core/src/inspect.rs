@@ -100,6 +100,9 @@ pub struct SegmentReport {
     /// Whether the directory has a `sparse.bin`, so some document in the
     /// segment carries a sparse vector.
     pub has_sparse_data: bool,
+    /// Whether the directory has a `payload.bin`, so some record in the
+    /// segment carries a payload.
+    pub has_payload_data: bool,
     /// The sparse index the manifest names for this segment, if it names one.
     pub sparse_index: Option<SparseIndexInfo>,
     /// Generations of sparse index objects in the directory that the manifest
@@ -307,6 +310,19 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                     ));
                 }
             }
+            if manifest.payload_segments.contains(&report.id) && !report.has_payload_data {
+                problems.push(format!(
+                    "segment {} is listed with a payload.bin but has none",
+                    report.id
+                ));
+            }
+        }
+        for id in &manifest.payload_segments {
+            if !live.contains(id.as_str()) {
+                problems.push(format!(
+                    "the manifest lists a payload.bin for {id}, which is not a live segment"
+                ));
+            }
         }
         for id in manifest.indexes.keys() {
             if !live.contains(id.as_str()) {
@@ -437,6 +453,10 @@ fn segment_report(
         .objects
         .iter()
         .any(|(path, _)| path.filename() == Some("sparse.bin"));
+    let has_payload_data = found
+        .objects
+        .iter()
+        .any(|(path, _)| path.filename() == Some("payload.bin"));
     SegmentReport {
         id: id.to_string(),
         lo: found.lo,
@@ -446,6 +466,7 @@ fn segment_report(
         index,
         stray_indexes,
         has_sparse_data,
+        has_payload_data,
         sparse_index,
         stray_sparse_indexes,
         attr_index,
@@ -530,6 +551,9 @@ impl fmt::Display for Report {
             }
             if s.has_sparse_data {
                 write!(f, "  sparse")?;
+            }
+            if s.has_payload_data {
+                write!(f, "  payload")?;
             }
             if let Some(index) = &s.sparse_index {
                 match index.bytes {

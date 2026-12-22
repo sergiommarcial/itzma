@@ -29,6 +29,7 @@ fn doc(id: &str, vector: [f32; 2], supplier: &str, hash: &str, stock: bool) -> D
         vector: vector.to_vec(),
         attrs: Some(json!({ "supplier": supplier, "hash": hash, "stock": stock })),
         sparse: None,
+        payload: None,
     }
 }
 

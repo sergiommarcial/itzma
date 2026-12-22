@@ -314,6 +314,7 @@ fn sdoc(id: &str, price: f64, terms: &[(u32, f32)]) -> Document {
         vector: vec![1.0; DIM],
         attrs: Some(json!({"price": price, "active": price < 5.0})),
         sparse: Some(terms.to_vec()),
+        payload: None,
     }
 }
 

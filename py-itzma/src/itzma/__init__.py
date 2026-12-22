@@ -32,15 +32,20 @@ from itzma.reports import (
 )
 from itzma.results import FilterPage, GetResult, Hit, Hits, Record, Row
 from itzma.scan import AsyncScanReader, ScanReader
-from itzma.schema import AttrType, Metric, Schema
+from itzma.schema import AttrType, ChunkIds, Metric, Schema
 from itzma.search import (
     Base,
     Boost,
+    Budget,
+    ContextAssembly,
+    ContextChunk,
+    ContextHydrate,
     Contribution,
     Decay,
     Dense,
     DepthPolicy,
     Diversity,
+    Evidence,
     Expansion,
     Explanation,
     Fingerprint,
@@ -52,6 +57,8 @@ from itzma.search import (
     Lookup,
     Match,
     Mmr,
+    ParentContext,
+    ParentNamespace,
     Pin,
     PinIds,
     PinLookup,
@@ -63,6 +70,7 @@ from itzma.search import (
     Snapshot,
     SourceMatch,
     Sparse,
+    Window,
 )
 from itzma.store import Cache, FetchPolicy, Gate, Store
 
@@ -88,8 +96,15 @@ __all__ = [
     "Contribution",
     "Boost",
     "Base",
+    "Budget",
+    "ContextAssembly",
+    "ContextChunk",
+    "ContextHydrate",
+    "ParentContext",
+    "ParentNamespace",
     "AttrType",
     "Cache",
+    "ChunkIds",
     "Compaction",
     "Expr",
     "FetchPolicy",
@@ -142,4 +157,6 @@ __all__ = [
     "__version__",
     "attr",
     "configure",
+    "Evidence",
+    "Window",
 ]

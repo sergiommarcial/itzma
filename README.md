@@ -40,6 +40,8 @@ It is a library that runs in your process. Open a namespace, and S3 (or a local 
 - Dense vector search, exact or through an index: HNSW (the default) or SQ8 with clustered partitions.
 - Sparse vectors of (term id, weight) pairs beside the dense one. Sparse queries are exact, and the inverted index is optional.
 - Typed attributes declared at create. Filter on them alone, or use them to narrow a vector query.
+- Record payloads: up to 1 MiB of opaque bytes beside a record, kept apart from its vector and attributes and read only when asked.
+- Context assembly: the neighbouring chunks of each hit, merged into windows per parent document and cut to a budget.
 - Upserts and deletes go in batches, and many writers can send them at once. Idempotency keys are optional.
 - S3 (and anything else `object_store` supports), local disk and in-memory stores.
 - Compaction, garbage collection and manifest recovery.
@@ -83,12 +85,14 @@ async fn main() -> itzma_core::Result<()> {
                 vector: vec![0.9, 0.1, 0.0],
                 attrs: Some(serde_json::json!({ "title": "Introduction" })),
                 sparse: None,
+                payload: None,
             },
             Document {
                 id: "faq".into(),
                 vector: vec![0.0, 1.0, 0.2],
                 attrs: None,
                 sparse: None,
+                payload: None,
             },
         ])
         .await?;
@@ -131,7 +135,7 @@ Writes also take NumPy arrays (`ids=`, `vectors=`, `attrs=`) and Arrow, Polars o
 
 **Namespace.** A collection of documents that share a schema. On storage it is a key prefix, `<id>/`. Ids match `[a-z0-9_-]{1,64}`. A namespace is created explicitly with `Namespace::create`, since its dimension and metric must be declared first.
 
-**Document.** An `id` (any string of 1 to 512 bytes), a `vector` and optional `attrs`, a JSON object whose fields the schema declares. Upserting an existing id replaces the whole document.
+**Document.** An `id` (any string of 1 to 512 bytes), a `vector`, optional `attrs`, a JSON object whose fields the schema declares, and an optional `payload` of up to 1 MiB. Upserting an existing id replaces the whole document.
 
 **Schema.** `{ dim, metric, attrs }`. Every vector written or queried must have exactly `dim` finite components; under cosine an all-zero vector is refused too. The schema lives in the manifest and again in `schema.json`, which is written once and never changed, so losing the manifest does not lose it.
 
@@ -165,6 +169,7 @@ async fn main() -> itzma_core::Result<()> {
         vector: vec![1.0, 0.0],
         attrs: None,
         sparse: None,
+        payload: None,
     };
 
     let seq = ns.upsert_keyed(&WriteKey::new("job-7/batch-1"), vec![doc("a")]).await?;
@@ -271,6 +276,52 @@ Geographic points are experimental. They require WAL gate level 12.
 WAL objects keep versions 2–5, and typed segment format 3 stores points
 in column tag 5.
 
+## Record payloads
+
+A record can carry a payload: up to 1 MiB of opaque bytes, usually the text a
+vector was made from. It is not an attribute, so a filter never sees it and a
+ranking never reads it. A write with a payload needs WAL gate level 13, which
+new namespaces start at; older ones need `upgrade_wal_format(13)`.
+
+A fold or merge writes the payloads of a segment to their own object,
+`payload.bin`, in blocks of 256 rows compressed with ZSTD, and the manifest
+lists the segments that have one in `payload_segments`. A `get` reads a
+payload only when asked (`GetOptions::payload(true)`, or `payload=True` in
+Python), fetches the directory once and then only the blocks of the records
+returned, and charges every request to the read budget before reading it. An
+empty payload is a payload and no payload is none: `Some(b"")` comes back as
+empty bytes, and a record without one comes back with none.
+
+The newest write decides, as for every other field: an update without a
+payload hides the older one. A segment the manifest lists with a payload whose
+`payload.bin` is gone is not read as "no payloads". The read is retried on a
+fresh manifest, or fails with `CorruptSegment` if the object is really lost,
+and `inspect` reports it. In Python, rows take a `payload` key, columns take
+`payloads=`, and an Arrow table takes a binary `payload` column.
+
+## Context assembly
+
+A chunked corpus stores a long document as many records, one per chunk, with
+ids that end in a separator and a zero-padded position, such as `doc-17#0004`.
+Declare that convention at create (`Schema::with_chunks(ChunkIds::new('#', 4))`,
+or `chunks=ChunkIds("#", 4)` in Python) and a search can return the chunks
+around each hit.
+
+`SearchRequest::assembly` (`assembly=` in Python) takes a `window`, the chunks
+to add on each side of a hit, up to 32. The response's `context` holds one entry
+per parent document in the order of its best hit, each with ordered windows of
+neighbouring chunks and, when asked, the parent's own record. A chunk comes with
+its attributes and payload unless `hydrate` says otherwise, and a `budget` caps
+the bytes of payload or the sum of a numeric attribute: matches are placed by
+rank, then neighbours nearest first, each whole or not at all.
+
+Everything added passes the request's filter. A neighbour the filter excludes,
+one that does not exist and one that does not fit the budget each end their
+window and are never named, in the response or in the trace, so the shape of a
+window never tells what was left out. Parents can come from the same namespace
+or from another one. Assembly never changes which hits are on the page, their
+order or their scores.
+
 ## Filtering
 
 Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Text`, `TextSet` or `NumberSet`. Writes are checked against the schema: an undeclared field is `UnknownAttr`, a wrong type `AttrTypeMismatch`. `null` is allowed for any field.
@@ -335,7 +386,7 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **`recover`** writes a new manifest for a namespace that lost its own, from `schema.json`, the segment names and the WAL. It refuses if a manifest exists, and stops with `Unrecoverable` and the keys to restore if a range has no readable copy. It does not restore indexes; run `index` and `index_sparse` again.
 
-**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 12 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
+**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 13 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
 
 ## Caching and read budgets
 
@@ -400,6 +451,7 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
   segments/<lo>-<hi>/data.bin         a segment, named by the WAL range it covers
   segments/<lo>-<hi>/index-<n>.bin    its dense index (HNSW or SQ8), generation n
   segments/<lo>-<hi>/sparse.bin       its sparse vectors, only if a document has one
+  segments/<lo>-<hi>/payload.bin      its record payloads, only if a document has one
   segments/<lo>-<hi>/sparse-idx-<n>.bin its sparse inverted index, generation n
   segments/<lo>-<hi>/attr-idx-<n>.bin  its attribute index, generation n
   segments/<lo>-<hi>/generation       the highest index generation ever used
@@ -411,10 +463,11 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
 
 | Object | Magic | Versions |
 |---|---|---|
-| WAL batch | `ITZW` | 2, or 3 with an idempotency key; 4 and 5 add a sparse column; ZSTD-compressed when smaller |
+| WAL batch | `ITZW` | 2, or 3 with an idempotency key; 4 and 5 add a sparse column; 6 adds a flags byte and a payload column; ZSTD-compressed when smaller |
 | WAL fence | `ITZF` | 4 |
 | Segment | `ITZS`, ending in `ITZE` | 2 (block-addressable, Bloom filter); 3 adds typed attribute columns and zone maps |
 | Sparse vectors (`sparse.bin`) | `ITZS` | 1 |
+| Record payloads (`payload.bin`) | `ITZY` | 1 |
 | Index | `ITZI` | 1, kind 1 (SQ8) or 2 (HNSW) |
 | Sparse index | `ITZP` | 1 |
 | Attribute index | `ITZT` | 1 |
@@ -475,6 +528,8 @@ A store counts as supported when it passes the conformance suite in `crates/itzm
 - Filtering without a vector scans ids and attributes until a page is full.
 - Vector queries do not paginate.
 - One batch is one object, at most 64 MiB.
+- A payload is at most 1 MiB.
+- A context window reaches at most 32 chunks on each side of a hit.
 - WAL objects are never deleted; fencing them is opt-in.
 - Attribute fields cannot be added after create.
 

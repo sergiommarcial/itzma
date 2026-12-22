@@ -53,6 +53,7 @@ pub fn doc(
         vector: vector.to_vec(),
         attrs: Some(attrs),
         sparse,
+        payload: None,
     }
 }
 

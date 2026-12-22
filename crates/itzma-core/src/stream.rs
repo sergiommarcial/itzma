@@ -130,7 +130,7 @@ impl std::error::Error for StreamError {
 struct Encoded {
     object: Object,
     rows: u64,
-    sparse: bool,
+    extras: wal_codec::Extras,
 }
 
 enum Object {
@@ -238,7 +238,7 @@ async fn encode(
     n: u64,
 ) -> Result<Encoded> {
     let rows = chunk.rows() as u64;
-    let sparse = chunk.has_sparse();
+    let extras = chunk.extras();
     // A rough size: the vectors and a little for each row's id and
     // attributes. It only decides whether to hand the work off.
     let cost = Cost::Bytes(chunk.vectors().len() * 4 + chunk.rows() * 64);
@@ -258,7 +258,7 @@ async fn encode(
     Ok(Encoded {
         object: encoded,
         rows,
-        sparse,
+        extras,
     })
 }
 
@@ -278,10 +278,10 @@ async fn write_stage(
     let mut report = StreamReport::default();
     while let Some(chunk) = rx.recv().await {
         let landed = match chunk.object {
-            Object::Plain(bytes) => ns.append_bytes(bytes, chunk.sparse).await,
+            Object::Plain(bytes) => ns.append_bytes(bytes, chunk.extras).await,
             Object::Keyed(key, object) => {
                 let write = WriteKey { key, search_from };
-                ns.append_bytes_keyed(&write, object, chunk.sparse).await
+                ns.append_bytes_keyed(&write, object, chunk.extras).await
             }
         };
         match landed {
@@ -307,12 +307,15 @@ async fn write_stage(
 /// keyed stream needs: a retry must cut the same chunks to find them by key.
 /// A row's size counts its sparse entry whenever the input has a sparse
 /// column, a slight over-estimate for a chunk where no row has one; the
-/// batches of one stream must therefore all have a sparse column or none.
+/// batches of one stream must therefore all have a sparse column or none, and
+/// likewise a payload column.
 pub(crate) struct Chunker {
     target: u64,
     pending: Option<DocColumns>,
     /// Whether the stream's batches have a sparse column, set by the first.
     sparse: Option<bool>,
+    /// Likewise for the payload column.
+    payload: Option<bool>,
     /// The body bytes `pending` would encode to, counts included.
     bytes: u64,
     scratch: Vec<u8>,
@@ -324,6 +327,7 @@ impl Chunker {
             target,
             pending: None,
             sparse: None,
+            payload: None,
             bytes: COUNTS_LEN as u64,
             scratch: Vec::new(),
         }
@@ -344,10 +348,16 @@ impl Chunker {
                 "batches in one stream must all have a sparse column or none",
             ));
         }
+        let payload = cols.payload().is_some();
+        if *self.payload.get_or_insert(payload) != payload {
+            return Err(ItzmaError::InvalidColumns(
+                "batches in one stream must all have a payload column or none",
+            ));
+        }
         let mut rows_in_chunk = self.pending.as_ref().map_or(0, DocColumns::rows);
         let mut cuts = Vec::new();
         for row in 0..cols.rows() {
-            let size = wal_codec::row_body_bytes(&cols, row, sparse, &mut self.scratch);
+            let size = wal_codec::row_body_bytes(&cols, row, sparse, payload, &mut self.scratch);
             if rows_in_chunk > 0 && self.bytes + size > self.target {
                 cuts.push(row);
                 self.bytes = COUNTS_LEN as u64;

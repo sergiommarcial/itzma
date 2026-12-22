@@ -30,6 +30,7 @@ fn doc(id: &str, version: &str, x: f32) -> Document {
         vector: vec![x; DIM],
         attrs: Some(serde_json::json!({ "v": version })),
         sparse: Some(vec![(1, x)]),
+        payload: Some(format!("text {version}").into_bytes().into()),
     }
 }
 
@@ -40,6 +41,7 @@ fn fillers(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
             vector: rng.vector(DIM),
             attrs: Some(serde_json::json!({ "v": "filler" })),
             sparse: None,
+            payload: None,
         })
         .collect()
 }
@@ -250,4 +252,71 @@ async fn a_projection_is_checked_before_any_read() {
         Err(ItzmaError::UnknownAttr { field }) if field == "typo"
     ));
     assert_eq!(counting.requests(), 0);
+}
+
+fn payload_of(record: &itzma_core::Record) -> Option<&str> {
+    record
+        .payload
+        .as_deref()
+        .map(|bytes| std::str::from_utf8(bytes).unwrap())
+}
+
+/// The payload is read only when asked, from every kind of source: a
+/// version 1 segment read whole, a ranged version 2 one (indexed or not) and
+/// the WAL tail.
+#[tokio::test]
+async fn get_returns_the_payload_only_when_asked() {
+    for b in cas_backends() {
+        let ns = layered(b.store.clone()).await;
+        let plain = ns
+            .get(&["a", "b", "c", "d"], &GetOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            plain.records.iter().all(|r| r.payload.is_none()),
+            "{}",
+            b.name
+        );
+        let off = GetOptions::default().payload(false);
+        let still_plain = ns.get(&["b"], &off).await.unwrap();
+        assert_eq!(still_plain.records[0].payload, None);
+
+        let options = GetOptions::default().payload(true);
+        let got = ns.get(&["a", "b", "c", "d"], &options).await.unwrap();
+        let payloads: Vec<Option<&str>> = got.records.iter().map(payload_of).collect();
+        assert_eq!(
+            payloads,
+            [
+                Some("text a2"),
+                Some("text b1"),
+                Some("text c1"),
+                Some("text d1")
+            ],
+            "{}",
+            b.name
+        );
+    }
+}
+
+/// The newest source decides the payload too: an update without one hides
+/// the older one, in the tail and after a fold, and a delete hides it.
+#[tokio::test]
+async fn get_payload_comes_from_the_newest_source() {
+    for b in cas_backends() {
+        let ns = layered(b.store.clone()).await;
+        let mut bare = doc("b", "b2", 9.0);
+        bare.payload = None;
+        ns.upsert(vec![bare]).await.unwrap();
+        let options = GetOptions::default().payload(true);
+        for stage in ["tail", "folded"] {
+            let got = ns.get(&["b", "c"], &options).await.unwrap();
+            assert_eq!(version(&got.records[0]), "b2", "{stage}");
+            assert_eq!(got.records[0].payload, None, "{} {stage}", b.name);
+            assert_eq!(payload_of(&got.records[1]), Some("text c1"), "{stage}");
+            ns.compact(&ROOMY).await.unwrap();
+        }
+        ns.delete(vec!["c".into()]).await.unwrap();
+        let got = ns.get(&["c"], &options).await.unwrap();
+        assert_eq!(got.missing, ["c"]);
+    }
 }

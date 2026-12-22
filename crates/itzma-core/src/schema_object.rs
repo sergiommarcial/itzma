@@ -16,7 +16,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::AttrSchema;
-use crate::document::{Metric, Schema};
+use crate::document::{ChunkIds, Metric, Schema};
 use crate::error::{ItzmaError, Result};
 
 /// Version stamped into a typed schema object. A reader that finds a version
@@ -43,6 +43,8 @@ struct Stored {
         skip_serializing_if = "AttrSchema::is_free_form"
     )]
     attrs: AttrSchema,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chunks: Option<ChunkIds>,
 }
 
 fn encode(schema: &Schema) -> Result<Bytes> {
@@ -51,6 +53,7 @@ fn encode(schema: &Schema) -> Result<Bytes> {
         dim: schema.dim,
         metric: schema.metric,
         attrs: schema.attrs.clone(),
+        chunks: schema.chunks,
     };
     serde_json::to_vec(&stored)
         .map(Bytes::from)
@@ -94,6 +97,7 @@ pub(crate) async fn read(store: &dyn ObjectStore, namespace: &str) -> Result<Opt
         dim: stored.dim,
         metric: stored.metric,
         attrs: stored.attrs,
+        chunks: stored.chunks,
     }))
 }
 

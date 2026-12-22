@@ -47,15 +47,25 @@ fn dynamic(store: &Arc<FaultyStore>) -> Arc<dyn ObjectStore> {
     store.clone()
 }
 
+/// A document with a sparse vector and a payload, so every segment these
+/// stages make has both sidecars and the recovered manifest has to name them.
+fn rich(id: &str, v: &[f32]) -> Document {
+    Document {
+        sparse: Some(vec![(1, v[0])]),
+        payload: Some(format!("the text of {id} at {}", v[0]).into_bytes().into()),
+        ..doc(id, v)
+    }
+}
+
 /// The five operations every stage is made of, so an overwrite and a delete
 /// sit in different segments.
 async fn op(ns: &Namespace, n: usize) {
     match n {
-        1 => ns.upsert(vec![doc("a", &[1.0, 0.0])]).await.unwrap(),
-        2 => ns.upsert(vec![doc("b", &[2.0, 0.0])]).await.unwrap(),
-        3 => ns.upsert(vec![doc("a", &[5.0, 0.0])]).await.unwrap(),
+        1 => ns.upsert(vec![rich("a", &[1.0, 0.0])]).await.unwrap(),
+        2 => ns.upsert(vec![rich("b", &[2.0, 0.0])]).await.unwrap(),
+        3 => ns.upsert(vec![rich("a", &[5.0, 0.0])]).await.unwrap(),
         4 => ns.delete(vec!["b".into()]).await.unwrap(),
-        5 => ns.upsert(vec![doc("c", &[3.0, 0.0])]).await.unwrap(),
+        5 => ns.upsert(vec![rich("c", &[3.0, 0.0])]).await.unwrap(),
         _ => unreachable!(),
     };
 }
@@ -125,7 +135,7 @@ async fn build(store: Arc<dyn ObjectStore>, stage: Stage) -> Namespace {
             deltas(&ns).await;
             ns.compact(&TIGHT).await.unwrap();
             ns.gc(&FENCING).await.unwrap();
-            ns.upsert(vec![doc("d", &[4.0, 0.0])]).await.unwrap();
+            ns.upsert(vec![rich("d", &[4.0, 0.0])]).await.unwrap();
             ns.delete(vec!["c".into()]).await.unwrap();
         }
         Stage::Mixed => {
@@ -469,6 +479,7 @@ async fn a_recovered_namespace_keeps_its_sparse_vectors_and_names_no_sparse_inde
             vector: vec![0.0, 0.0],
             attrs: None,
             sparse: Some(vec![(3, 2.0)]),
+            payload: None,
         }])
         .await
         .unwrap();
@@ -677,4 +688,34 @@ async fn an_unused_version_3_segment_keeps_the_level_at_3() {
         Namespace::recover(b.store.clone(), "docs").await.unwrap();
         assert_eq!(manifest_of(&*b.store).await.segment_format, 3);
     }
+}
+
+/// The set of segments with a payload sidecar is rebuilt from the listing, so
+/// a recovered namespace still reads its payloads and still tells a lost
+/// sidecar from a segment that never had one.
+#[tokio::test]
+async fn recover_lists_the_segments_that_have_a_payload_sidecar() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", schema(DIM, L2))
+        .await
+        .unwrap();
+    ns.upsert(vec![Document {
+        payload: Some(b"text".to_vec().into()),
+        ..doc("a", &[1.0, 0.0])
+    }])
+    .await
+    .unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    ns.upsert(vec![doc("b", &[0.0, 1.0])]).await.unwrap();
+    ns.compact(&ROOMY).await.unwrap();
+    let before = manifest_of(&*store).await.payload_segments;
+    assert_eq!(before.len(), 1, "{before:?}");
+    lose_manifest(&*store).await;
+    let (recovered, _) = Namespace::recover(store.clone(), "docs").await.unwrap();
+    assert_eq!(manifest_of(&*store).await.payload_segments, before);
+    let got = recovered
+        .get(&["a"], &itzma_core::GetOptions::default().payload(true))
+        .await
+        .unwrap();
+    assert_eq!(got.records[0].payload.as_deref(), Some(&b"text"[..]));
 }

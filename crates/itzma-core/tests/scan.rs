@@ -995,6 +995,7 @@ async fn a_million_row_export() {
                 vector: lcg.vector(WIDE),
                 attrs: Some(json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
+                payload: None,
             })
             .collect();
         ns.upsert(docs).await.unwrap();
@@ -1317,6 +1318,7 @@ async fn scan_and_filter_under_latency() {
                     vector: lcg.vector(WIDE),
                     attrs: Some(json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                     sparse: None,
+                    payload: None,
                 })
                 .collect();
             writer.upsert(docs).await.unwrap();

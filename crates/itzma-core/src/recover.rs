@@ -146,6 +146,16 @@ pub(crate) async fn rebuild(
     let mut manifest = Manifest::new(schema.clone());
     manifest.segment_format = segment_level(store, namespace, &with_data).await?;
     manifest.live_segments = chain.clone();
+    manifest.payload_segments = chain
+        .iter()
+        .filter(|id| {
+            let payload = crate::payload::payload_path(namespace, id);
+            found
+                .get(id.as_str())
+                .is_some_and(|dir| dir.objects.iter().any(|(path, _)| *path == payload))
+        })
+        .cloned()
+        .collect();
     manifest.wal_folded_through = folded;
     match manifest::create(store, namespace, &manifest).await {
         Ok(()) => {}

@@ -231,6 +231,7 @@ mod tests {
                 vector: vec![i as f32, -(i as f32), 0.5],
                 attrs: (i % 3 != 0).then(|| json!({"n": i, "tag": format!("t{}", i % 7)})),
                 sparse: None,
+                payload: None,
             }));
         }
         for i in 0..tombstones {
@@ -391,6 +392,7 @@ mod tests {
                 vector: vec![0.0; DIM],
                 attrs: Some(attrs),
                 sparse: None,
+                payload: None,
             }));
         }
         let mut bytes = bytes_of(&layer).to_vec();
@@ -444,6 +446,7 @@ mod tests {
                 vector: vec![i as f32; DIM],
                 attrs,
                 sparse: None,
+                payload: None,
             }));
         }
         layer.apply(WalOp::Delete("e".into()));

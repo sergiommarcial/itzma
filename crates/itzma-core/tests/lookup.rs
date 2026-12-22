@@ -36,6 +36,7 @@ fn item(id: &str, sku: &str, aliases: &[&str]) -> Document {
         vector: vec![1.0; DIM],
         attrs: Some(serde_json::json!({ "sku": sku, "aliases": aliases, "note": id })),
         sparse: None,
+        payload: None,
     }
 }
 

@@ -26,6 +26,7 @@ fn tied(id: &str) -> Document {
         vector: vec![1.0; DIM],
         attrs: None,
         sparse: Some(vec![(7, 1.0)]),
+        payload: None,
     }
 }
 
@@ -36,6 +37,7 @@ fn fillers(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
             vector: (0..DIM).map(|_| 3.0 + rng.next_f32()).collect(),
             attrs: None,
             sparse: Some(vec![(7, 0.25 + rng.next_f32().abs() * 0.5), (9, 1.0)]),
+            payload: None,
         })
         .collect()
 }

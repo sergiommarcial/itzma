@@ -2366,6 +2366,7 @@ dependencies = [
  "arrow-array",
  "arrow-cast",
  "arrow-schema",
+ "bytes",
  "futures",
  "itzma-core",
  "itzma-store-aws",

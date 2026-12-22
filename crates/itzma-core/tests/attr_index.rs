@@ -27,6 +27,7 @@ fn doc(id: &str, price: f64) -> Document {
         vector: vec![1.0, 1.0],
         attrs: Some(serde_json::json!({"price": price})),
         sparse: None,
+        payload: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn tagged_doc(id: &str, tags: &[&str]) -> Document {
         vector: vec![1.0, 1.0],
         attrs: Some(serde_json::json!({"tags": tags})),
         sparse: None,
+        payload: None,
     }
 }
 
@@ -376,6 +378,7 @@ async fn query_with_and_query_sparse_keep_shadowing_through_pruned_segments() {
         vector: vec![1.0, 0.0],
         attrs: Some(serde_json::json!({ "price": price })),
         sparse: Some(vec![(3, 1.0)]),
+        payload: None,
     };
     for b in common::cas_backends() {
         eprintln!("backend: {}", b.name);
@@ -436,6 +439,7 @@ async fn bool_and_text_indexed_fields_answer_as_unindexed_ones_do() {
                 })),
             },
             sparse: None,
+            payload: None,
         })
         .collect();
     let predicates = [
