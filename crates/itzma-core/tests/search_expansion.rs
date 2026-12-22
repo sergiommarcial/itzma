@@ -37,6 +37,8 @@ fn doc(id: &str, x: f32, supplier: &str, lat: f64, stock: bool) -> Document {
             "place": { "lat": lat, "lon": 0.0 },
         })),
         sparse: None,
+        payload: None,
+        named: Default::default(),
     }
 }
 

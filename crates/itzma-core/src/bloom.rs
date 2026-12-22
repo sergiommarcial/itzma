@@ -118,6 +118,8 @@ mod tests {
                 vector: (0..128).map(|d| ((i + d) % 97) as f32).collect(),
                 attrs: None,
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             }));
         }
         let start = std::time::Instant::now();

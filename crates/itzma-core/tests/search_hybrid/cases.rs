@@ -53,6 +53,8 @@ pub fn docs(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
                 ((i % 7) as u32, 1.0 + (i % 3) as f32),
                 (7 + (i % 5) as u32, 0.25 * (1 + i % 4) as f32),
             ]),
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }

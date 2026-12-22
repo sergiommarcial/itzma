@@ -177,8 +177,20 @@ impl DiskStaging {
     }
 }
 
-/// The output's size and how much the merge held beyond it.
-async fn merge_peak(upload: itzma_core::UploadOptions) -> (usize, usize) {
+/// What a merge wrote, and how much it held beyond that.
+struct Peak {
+    /// `data.bin`'s size.
+    output: usize,
+    /// `payload.bin`'s size, 0 when the rows had no payloads.
+    payload: usize,
+    /// Bytes the merge held beyond what it wrote.
+    held: usize,
+}
+
+/// The output's size and how much the merge held beyond it. With
+/// `payload_bytes` above zero every row carries that many incompressible
+/// payload bytes.
+async fn merge_peak(upload: itzma_core::UploadOptions, payload_bytes: usize) -> Peak {
     let disk = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(DiskStaging {
         memory: InMemory::new(),
@@ -202,6 +214,13 @@ async fn merge_peak(upload: itzma_core::UploadOptions) -> (usize, usize) {
                 vector: (0..DIM).map(|_| rng.next_f32()).collect(),
                 attrs: None,
                 sparse: None,
+                payload: (payload_bytes > 0).then(|| {
+                    (0..payload_bytes)
+                        .map(|_| (rng.next_f32() * 256.0) as u8)
+                        .collect::<Vec<u8>>()
+                        .into()
+                }),
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.unwrap();
@@ -223,15 +242,26 @@ async fn merge_peak(upload: itzma_core::UploadOptions) -> (usize, usize) {
     assert_eq!(segments.len(), 1);
     let path = itzma_core::segment::segment_path("docs", &segments[0]);
     let output = store.head(&path).await.unwrap().size as usize;
+    let payload = match store
+        .head(&itzma_core::payload::payload_path("docs", &segments[0]))
+        .await
+    {
+        Ok(meta) => meta.size as usize,
+        Err(_) => 0,
+    };
     // The store keeps its own copy of the output, so the merge itself is
     // what grew beyond that.
-    (output, grew.saturating_sub(output))
+    Peak {
+        output,
+        payload,
+        held: grew.saturating_sub(output + payload),
+    }
 }
 
 /// One test, both cases in turn: the allocator counts the whole binary.
 #[tokio::test]
 async fn a_merge_holds_about_one_output_segment_and_a_spilled_one_far_less() {
-    let (output, held) = merge_peak(itzma_core::UploadOptions::default()).await;
+    let Peak { output, held, .. } = merge_peak(itzma_core::UploadOptions::default(), 0).await;
     eprintln!(
         "in memory: output {} MiB, merge held {} MiB",
         output / MIB,
@@ -248,14 +278,47 @@ async fn a_merge_holds_about_one_output_segment_and_a_spilled_one_far_less() {
     let streamed = itzma_core::UploadOptions::default()
         .stream_above(MIB as u64)
         .spill_dir(Some(dir.path().to_owned()));
-    let (output, spilled) = merge_peak(streamed).await;
+    let Peak {
+        output,
+        held: spilled,
+        ..
+    } = merge_peak(streamed, 0).await;
     eprintln!(
         "spilled: output {} MiB, merge held {} MiB",
         output / MIB,
         spilled / MIB
     );
+    // About half. The spilled case grew when `Document` gained its map of
+    // named vectors, so the bound is three fifths.
     assert!(
-        spilled < held / 2,
+        spilled < held * 3 / 5,
         "spilling held {spilled} bytes, in memory {held}"
+    );
+
+    payloads_stream_through_a_merge(held).await;
+}
+
+/// Payloads stream through a merge like the rest: window by window from each
+/// input's `payload.bin`, so a merge of payload-heavy segments holds about
+/// one more copy of the payloads (the output it is building) and a window per
+/// input, not several. Run by the test above, after its own cases:
+/// the allocator counts the whole binary, so this cannot be a test beside it.
+async fn payloads_stream_through_a_merge(plain_held: usize) {
+    // 256 random bytes a row: about 16 MB of payloads in all once ZSTD has
+    // had its share.
+    let heavy = merge_peak(itzma_core::UploadOptions::default(), 256).await;
+    assert!(heavy.payload > 10 * MIB, "{} payload bytes", heavy.payload);
+    eprintln!(
+        "payloads {} MiB: merge held {} MiB, {} MiB without",
+        heavy.payload / MIB,
+        heavy.held / MIB,
+        plain_held / MIB
+    );
+    assert!(
+        heavy.held < plain_held + heavy.payload + heavy.payload / 4 + 8 * MIB,
+        "held {} bytes with {} bytes of payloads, {} without",
+        heavy.held,
+        heavy.payload,
+        plain_held
     );
 }

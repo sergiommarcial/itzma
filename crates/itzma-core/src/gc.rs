@@ -35,7 +35,7 @@
 //! [`fenced_through_path`]): a low or missing one costs a longer listing, and
 //! nothing reads it but `gc`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, TryStreamExt};
@@ -187,6 +187,9 @@ pub(crate) struct Found {
     pub(crate) sparse_indexes: Vec<FoundIndex>,
     /// The attribute index objects among them (`attr-idx-<generation>.bin`).
     pub(crate) attr_indexes: Vec<FoundIndex>,
+    /// The named vector index objects among them
+    /// (`vindex-<field>-<generation>.bin`), by field.
+    pub(crate) named_indexes: BTreeMap<String, Vec<FoundIndex>>,
     /// The staging objects among them (`staging-<nonce>.bin`), with
     /// their write times.
     pub(crate) staging: Vec<(Path, u64, i64)>,
@@ -283,6 +286,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
             indexes: Vec::new(),
             sparse_indexes: Vec::new(),
             attr_indexes: Vec::new(),
+            named_indexes: BTreeMap::new(),
             staging: Vec::new(),
         });
         let modified_ms = meta.last_modified.timestamp_millis();
@@ -321,6 +325,22 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
                 size: meta.size,
                 modified_ms,
             });
+        }
+        if let Some((field, generation)) = meta
+            .location
+            .filename()
+            .and_then(index::named_generation_of)
+        {
+            entry
+                .named_indexes
+                .entry(field.to_owned())
+                .or_default()
+                .push(FoundIndex {
+                    generation,
+                    path: meta.location.clone(),
+                    size: meta.size,
+                    modified_ms,
+                });
         }
         entry.objects.push((meta.location, meta.size));
     }
@@ -449,6 +469,40 @@ fn plan_attr_indexes(manifest: &Manifest, found: &BTreeMap<String, Found>, age: 
     )
 }
 
+/// [`plan_indexes`] for the named vector index objects of every field,
+/// against the manifest's `named_indexes`.
+fn plan_named_indexes(manifest: &Manifest, found: &BTreeMap<String, Found>, age: Age) -> IndexPlan {
+    let fields: BTreeSet<&str> = manifest
+        .named_indexes
+        .keys()
+        .map(String::as_str)
+        .chain(
+            found
+                .values()
+                .flat_map(|dir| dir.named_indexes.keys().map(String::as_str)),
+        )
+        .collect();
+    let mut all = IndexPlan::default();
+    for field in fields {
+        let plan = plan_generations(
+            manifest,
+            found,
+            age,
+            |id| {
+                manifest
+                    .named_indexes
+                    .get(field)
+                    .and_then(|by_segment| by_segment.get(id))
+                    .map(|entry| entry.generation)
+            },
+            |dir| dir.named_indexes.get(field).map_or(&[], Vec::as_slice),
+        );
+        all.delete.extend(plan.delete);
+        all.too_young += plan.too_young;
+    }
+    all
+}
+
 /// The rule of [`plan_indexes`], for whichever kind of generational object
 /// `named` and `objects` pick out.
 fn plan_generations(
@@ -555,9 +609,12 @@ pub(crate) async fn run(
     let found = group(&prefix, listing);
     let covering = Covering::new(manifest, &found);
     let age = Age::new(now_millis(), options.min_age);
-    let indexes = plan_indexes(manifest, &found, age);
+    let mut indexes = plan_indexes(manifest, &found, age);
     let sparse_indexes = plan_sparse_indexes(manifest, &found, age);
     let attr_indexes = plan_attr_indexes(manifest, &found, age);
+    let named = plan_named_indexes(manifest, &found, age);
+    indexes.delete.extend(named.delete);
+    indexes.too_young += named.too_young;
     let staging_found: Vec<(Path, u64, i64)> =
         found.values().flat_map(|dir| dir.staging.clone()).collect();
     let Plan { delete, too_young } = plan(manifest, found, &covering, age);
@@ -811,6 +868,7 @@ mod tests {
                 indexes: Vec::new(),
                 sparse_indexes: Vec::new(),
                 attr_indexes: Vec::new(),
+                named_indexes: BTreeMap::new(),
                 staging: Vec::new(),
             },
         )

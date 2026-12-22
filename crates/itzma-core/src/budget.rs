@@ -7,26 +7,90 @@
 //! killed. The count is stored bytes, a stand-in for memory: it does not see
 //! the extra weight of attributes once they are decoded.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{ItzmaError, Result};
 
 /// The default read budget of a [`Namespace`](crate::Namespace): 1 GiB.
 pub const DEFAULT_READ_BUDGET: u64 = 1 << 30;
 
-/// A running total of bytes read, with a ceiling.
-pub(crate) struct ReadBudget {
+/// The ceiling and the running total a budget and its scopes share.
+struct Shared {
     max: u64,
     used: AtomicU64,
+}
+
+/// A running total of bytes read, with a ceiling.
+///
+/// A [scope](Self::scoped) is a view of the same ceiling with its own tally and
+/// a soft cap: everything it charges also counts against the budget
+/// it came from, which still fails hard, while the cap only tells the engine
+/// using the scope that it has spent what it was given.
+pub(crate) struct ReadBudget {
+    shared: Arc<Shared>,
+    /// Bytes charged through this budget or a scope of it.
+    tally: AtomicU64,
+    /// The soft cap of a scope, `None` for a plain budget.
+    cap: Option<u64>,
+    /// Set by an engine that stopped because the cap was reached.
+    truncated: AtomicBool,
 }
 
 impl ReadBudget {
     /// A budget of `max` bytes with nothing used.
     pub(crate) fn new(max: u64) -> Self {
         Self {
-            max,
-            used: AtomicU64::new(0),
+            shared: Arc::new(Shared {
+                max,
+                used: AtomicU64::new(0),
+            }),
+            tally: AtomicU64::new(0),
+            cap: None,
+            truncated: AtomicBool::new(false),
         }
+    }
+
+    /// A scope of this budget that charges the same ceiling and keeps its own
+    /// tally against a soft `cap` of bytes.
+    pub(crate) fn scoped(&self, cap: u64) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            tally: AtomicU64::new(0),
+            cap: Some(cap),
+            truncated: AtomicBool::new(false),
+        }
+    }
+
+    /// One scope of this budget's cap for each of `parts` engine parts of the
+    /// source it caps (an indexed segment, a flat run, the tail): none for a
+    /// budget with no cap. A part checks its own tally and no other's, so
+    /// whether it widens never depends on how far the parts running beside it
+    /// have got.
+    pub(crate) fn parts(&self, parts: usize) -> Vec<ReadBudget> {
+        match self.cap {
+            Some(cap) => (0..parts).map(|_| self.scoped(cap)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether this scope has been charged its cap or more. Always false for a
+    /// plain budget. The tally counts what was charged, so an engine asks this
+    /// between rounds of work, never in the middle of one: which fetches a
+    /// round makes then cannot depend on the order they finish in.
+    pub(crate) fn cap_reached(&self) -> bool {
+        self.cap
+            .is_some_and(|cap| self.tally.load(Ordering::Relaxed) >= cap)
+    }
+
+    /// Record that an engine stopped on the cap with work left.
+    pub(crate) fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an engine stopped on this scope's cap.
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
     }
 
     /// A budget that never refuses, for callers that want the whole log.
@@ -37,13 +101,20 @@ impl ReadBudget {
     /// Start over with nothing used: a scan gives each batch the whole budget.
     /// A fetch is charged to the batch that issued it.
     pub(crate) fn renew(&self) {
-        self.used.store(0, Ordering::Relaxed);
+        self.shared.used.store(0, Ordering::Relaxed);
+        self.tally.store(0, Ordering::Relaxed);
     }
 
     /// Bytes charged so far.
     #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+        self.shared.used.load(Ordering::Relaxed)
+    }
+
+    /// Bytes charged through this budget or scope.
+    #[cfg(test)]
+    pub(crate) fn tallied(&self) -> u64 {
+        self.tally.load(Ordering::Relaxed)
     }
 
     /// Atomically reserve `bytes` if the total still fits, without the
@@ -61,19 +132,22 @@ impl ReadBudget {
     /// ever needs giving back (YAGNI — add the pair back if a caller
     /// actually needs it).
     pub(crate) fn try_reserve(&self, bytes: u64) -> bool {
-        let mut before = self.used.load(Ordering::Relaxed);
+        let mut before = self.shared.used.load(Ordering::Relaxed);
         loop {
             let after = before.saturating_add(bytes);
-            if after > self.max {
+            if after > self.shared.max {
                 return false;
             }
-            match self.used.compare_exchange_weak(
+            match self.shared.used.compare_exchange_weak(
                 before,
                 after,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.tally.fetch_add(bytes, Ordering::Relaxed);
+                    return true;
+                }
                 Err(actual) => before = actual,
             }
         }
@@ -90,10 +164,10 @@ impl ReadBudget {
         // favor of `try_update`, which this crate's MSRV of 1.87 does not
         // have yet): `compare_exchange_weak` has been stable since 1.34, so
         // this works on every supported toolchain without picking a side.
-        let mut before = self.used.load(Ordering::Relaxed);
+        let mut before = self.shared.used.load(Ordering::Relaxed);
         loop {
             let after = before.saturating_add(bytes);
-            match self.used.compare_exchange_weak(
+            match self.shared.used.compare_exchange_weak(
                 before,
                 after,
                 Ordering::Relaxed,
@@ -103,12 +177,13 @@ impl ReadBudget {
                 Err(actual) => before = actual,
             }
         }
+        self.tally.fetch_add(bytes, Ordering::Relaxed);
         let needed = before.saturating_add(bytes);
-        if needed > self.max {
+        if needed > self.shared.max {
             return Err(ItzmaError::ReadBudgetExceeded {
                 path: path.to_string(),
                 needed,
-                max: self.max,
+                max: self.shared.max,
             });
         }
         Ok(())
@@ -126,6 +201,48 @@ mod tests {
             ItzmaError::ReadBudgetExceeded { path, needed, max } => (path, needed, max),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_scope_charges_the_budget_it_came_from_and_keeps_its_own_tally() {
+        let budget = ReadBudget::new(100);
+        let one = budget.scoped(50);
+        let two = budget.scoped(50);
+        one.charge("a", 30).unwrap();
+        two.charge("b", 10).unwrap();
+        assert_eq!(budget.used(), 40);
+        assert_eq!((one.tallied(), two.tallied()), (30, 10));
+    }
+
+    #[test]
+    fn a_scope_never_refuses_on_its_cap_but_the_budget_still_fails_hard() {
+        let budget = ReadBudget::new(100);
+        let scope = budget.scoped(10);
+        scope.charge("a", 60).unwrap();
+        assert!(scope.cap_reached());
+        let (_, needed, max) = over(scope.charge("b", 50).unwrap_err());
+        assert_eq!((needed, max), (110, 100));
+    }
+
+    #[test]
+    fn the_cap_is_reached_at_the_cap_and_not_before() {
+        let budget = ReadBudget::new(100);
+        let scope = budget.scoped(10);
+        scope.charge("a", 9).unwrap();
+        assert!(!scope.cap_reached());
+        assert!(scope.try_reserve(1));
+        assert!(scope.cap_reached());
+        assert!(!budget.cap_reached(), "a plain budget has no cap");
+    }
+
+    #[test]
+    fn truncation_is_marked_on_the_scope_alone() {
+        let budget = ReadBudget::new(100);
+        let scope = budget.scoped(1);
+        assert!(!scope.truncated());
+        scope.mark_truncated();
+        assert!(scope.truncated());
+        assert!(!budget.truncated());
     }
 
     #[test]

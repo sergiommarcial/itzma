@@ -100,6 +100,12 @@ pub struct SegmentReport {
     /// Whether the directory has a `sparse.bin`, so some document in the
     /// segment carries a sparse vector.
     pub has_sparse_data: bool,
+    /// Whether the directory has a `payload.bin`, so some record in the
+    /// segment carries a payload.
+    pub has_payload_data: bool,
+    /// The named vector fields the directory has a `vec-<field>.bin` for, in
+    /// name order.
+    pub named_data: Vec<String>,
     /// The sparse index the manifest names for this segment, if it names one.
     pub sparse_index: Option<SparseIndexInfo>,
     /// Generations of sparse index objects in the directory that the manifest
@@ -114,6 +120,14 @@ pub struct SegmentReport {
     /// [`Namespace::gc`](crate::Namespace::gc) deletes them of a live segment
     /// once they are old enough.
     pub stray_attr_indexes: Vec<u32>,
+    /// The named vector indexes the manifest names for this segment, by
+    /// field.
+    pub named_indexes: Vec<NamedIndexInfo>,
+    /// Field and generation of named index objects in the directory that
+    /// the manifest does not name, in that order.
+    /// [`Namespace::gc`](crate::Namespace::gc) deletes them of a live
+    /// segment once they are old enough.
+    pub stray_named_indexes: Vec<(String, u32)>,
     /// Staging objects (`staging-<nonce>.bin`) in the directory: what a
     /// streamed write left when it stopped before deleting one.
     /// Not a problem; [`Namespace::gc`](crate::Namespace::gc) deletes them
@@ -140,6 +154,19 @@ pub struct SparseIndexInfo {
     pub generation: u32,
     /// The object's stored size, or `None` if it is not in the directory (also
     /// a problem).
+    pub bytes: Option<u64>,
+}
+
+/// A named vector index the manifest names for a segment, and
+/// whether its object is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedIndexInfo {
+    /// The field it indexes.
+    pub field: String,
+    /// The generation, as `vindex-<field>-<generation>.bin`.
+    pub generation: u32,
+    /// The object's stored size, or `None` if it is not in the directory
+    /// (also a problem).
     pub bytes: Option<u64>,
 }
 
@@ -279,6 +306,7 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                     &manifest.indexes,
                     &manifest.sparse_indexes,
                     &manifest.attr_indexes,
+                    &manifest.named_indexes,
                 )
             })
             .collect();
@@ -307,6 +335,36 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                     ));
                 }
             }
+            for index in &report.named_indexes {
+                if index.bytes.is_none() {
+                    problems.push(format!(
+                        "segment {} is listed with generation {} of the {} index but has no such object",
+                        report.id, index.generation, index.field
+                    ));
+                }
+            }
+            if manifest.payload_segments.contains(&report.id) && !report.has_payload_data {
+                problems.push(format!(
+                    "segment {} is listed with a payload.bin but has none",
+                    report.id
+                ));
+            }
+            // The same for a named vector sidecar the manifest lists.
+            for (field, segments) in &manifest.named_segments {
+                if segments.contains(&report.id) && !report.named_data.contains(field) {
+                    problems.push(format!(
+                        "segment {} is listed with a vec-{field}.bin but has none",
+                        report.id
+                    ));
+                }
+            }
+        }
+        for id in &manifest.payload_segments {
+            if !live.contains(id.as_str()) {
+                problems.push(format!(
+                    "the manifest lists a payload.bin for {id}, which is not a live segment"
+                ));
+            }
         }
         for id in manifest.indexes.keys() {
             if !live.contains(id.as_str()) {
@@ -319,6 +377,13 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
             if !live.contains(id.as_str()) {
                 problems.push(format!(
                     "the manifest lists a sparse index for {id}, which is not a live segment"
+                ));
+            }
+        }
+        for (field, by_segment) in &manifest.named_indexes {
+            for id in by_segment.keys().filter(|id| !live.contains(id.as_str())) {
+                problems.push(format!(
+                    "the manifest lists a {field} index for {id}, which is not a live segment"
                 ));
             }
         }
@@ -336,6 +401,7 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
                 f,
                 0,
                 &HashSet::new(),
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
@@ -366,6 +432,7 @@ fn unreadable(what: &str, err: ItzmaError) -> Result<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one manifest map per kind of index
 fn segment_report(
     id: &str,
     found: &Found,
@@ -374,6 +441,7 @@ fn segment_report(
     indexes: &BTreeMap<String, IndexEntry>,
     sparse_indexes: &BTreeMap<String, SparseIndexEntry>,
     attr_indexes: &BTreeMap<String, AttrIndexEntry>,
+    listed_named_indexes: &BTreeMap<String, BTreeMap<String, IndexEntry>>,
 ) -> SegmentReport {
     let state = if live.contains(id) {
         SegmentState::Live
@@ -433,10 +501,50 @@ fn segment_report(
         .filter(|generation| Some(*generation) != named_attr.map(|entry| entry.generation))
         .collect();
     stray_attr_indexes.sort_unstable();
+    let mut named_indexes = Vec::new();
+    for (field, by_segment) in listed_named_indexes {
+        if let Some(entry) = by_segment.get(id) {
+            named_indexes.push(NamedIndexInfo {
+                field: field.clone(),
+                generation: entry.generation,
+                bytes: found
+                    .named_indexes
+                    .get(field)
+                    .and_then(|objects| objects.iter().find(|o| o.generation == entry.generation))
+                    .map(|object| object.size),
+            });
+        }
+    }
+    let mut stray_named_indexes: Vec<(String, u32)> = found
+        .named_indexes
+        .iter()
+        .flat_map(|(field, objects)| objects.iter().map(move |o| (field.clone(), o.generation)))
+        .filter(|(field, generation)| {
+            !named_indexes
+                .iter()
+                .any(|n| n.field == *field && n.generation == *generation)
+        })
+        .collect();
+    stray_named_indexes.sort_unstable();
     let has_sparse_data = found
         .objects
         .iter()
         .any(|(path, _)| path.filename() == Some("sparse.bin"));
+    let has_payload_data = found
+        .objects
+        .iter()
+        .any(|(path, _)| path.filename() == Some("payload.bin"));
+    let mut named_data: Vec<String> = found
+        .objects
+        .iter()
+        .filter_map(|(path, _)| {
+            path.filename()?
+                .strip_prefix("vec-")?
+                .strip_suffix(".bin")
+                .map(str::to_owned)
+        })
+        .collect();
+    named_data.sort_unstable();
     SegmentReport {
         id: id.to_string(),
         lo: found.lo,
@@ -446,10 +554,14 @@ fn segment_report(
         index,
         stray_indexes,
         has_sparse_data,
+        has_payload_data,
+        named_data,
         sparse_index,
         stray_sparse_indexes,
         attr_index,
         stray_attr_indexes,
+        named_indexes,
+        stray_named_indexes,
         staging_objects: found.staging.len(),
     }
 }
@@ -530,6 +642,12 @@ impl fmt::Display for Report {
             }
             if s.has_sparse_data {
                 write!(f, "  sparse")?;
+            }
+            if s.has_payload_data {
+                write!(f, "  payload")?;
+            }
+            for field in &s.named_data {
+                write!(f, "  vec-{field}")?;
             }
             if let Some(index) = &s.sparse_index {
                 match index.bytes {

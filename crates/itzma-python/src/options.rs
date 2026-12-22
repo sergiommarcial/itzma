@@ -205,6 +205,11 @@ pub(crate) fn defaults() -> Value {
             "expansion_candidates": itzma_core::DEFAULT_EXPANSION_CANDIDATES,
             "mmr_lambda": itzma_core::DEFAULT_MMR_LAMBDA,
         },
+        "context": {
+            "max_window": itzma_core::MAX_CONTEXT_WINDOW,
+            "payload": itzma_core::ContextHydrate::default().payload,
+            "vectors": itzma_core::ContextHydrate::default().vectors,
+        },
         "compaction": compaction_json(&CompactionOptions::default()),
         "gc": gc_json(&GcOptions::default()),
         "maintain": {
