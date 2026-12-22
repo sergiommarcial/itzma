@@ -613,6 +613,8 @@ mod tests {
                     vector: vec![i as f32, 1.0],
                     attrs: Some(json!({"year": 2020 + i})),
                     sparse: None,
+                    payload: None,
+                    named: Default::default(),
                 })
                 .collect();
             ns.upsert(docs).await.expect("upsert");

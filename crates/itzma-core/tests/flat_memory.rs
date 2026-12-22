@@ -57,6 +57,8 @@ async fn a_flat_query_does_not_allocate_per_document() {
                 .collect(),
             attrs: None,
             sparse: None,
+            payload: None,
+            named: Default::default(),
         })
         .collect();
     ns.upsert(docs).await.unwrap();

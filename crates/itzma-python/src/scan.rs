@@ -556,6 +556,8 @@ mod tests {
                 vector: vec![i as f32, 1.0],
                 attrs: Some(json!({"year": (i % 30) as f64})),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
             .collect()
     }

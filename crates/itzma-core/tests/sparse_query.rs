@@ -32,6 +32,8 @@ fn sdoc(id: &str, terms: &[(u32, f32)]) -> Document {
         vector: vec![1.0],
         attrs: None,
         sparse: Some(terms.to_vec()),
+        payload: None,
+        named: Default::default(),
     }
 }
 
@@ -441,6 +443,8 @@ async fn an_indexed_query_fits_a_budget_that_a_whole_read_does_not() {
             vector: rng.vector(64),
             attrs: None,
             sparse: Some(vec![(i as u32 % 50, 1.0)]),
+            payload: None,
+            named: Default::default(),
         })
         .collect();
     ns.upsert(docs).await.expect("upsert");
@@ -625,6 +629,8 @@ fn priced_sdoc(id: &str, price: f64, rng: &mut Lcg) -> Document {
         vector: vec![1.0],
         attrs: Some(serde_json::json!({"price": price, "filler": "x".repeat(1000)})),
         sparse: Some(vec![(1, weight)]),
+        payload: None,
+        named: Default::default(),
     }
 }
 

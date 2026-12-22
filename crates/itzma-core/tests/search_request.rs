@@ -9,10 +9,11 @@ use std::sync::Arc;
 use common::counting::CountingStore;
 use itzma_core::geo::GeoPoint;
 use itzma_core::{
-    AttrSchema, AttrType, BaseScore, Boost, DEFAULT_RRF_K, Decay, DenseSource, DepthPolicy,
-    Diversity, Document, Expansion, Fingerprint, Fusion, GroupBy, ItzmaError, LookupSource,
-    MAX_BOOSTS, MAX_SOURCES, Metric, MissingGroup, Mmr, Namespace, Pin, Predicate, Schema,
-    SearchRequest, SourceMatch, SourceSpec, SparseSource,
+    AttrSchema, AttrType, BaseScore, Boost, Budget, ContextAssembly, ContextHydrate, DEFAULT_RRF_K,
+    Decay, DenseSource, DepthPolicy, Diversity, Document, Expansion, Fingerprint, Fusion, GroupBy,
+    ItzmaError, LookupSource, MAX_BOOSTS, MAX_CONTEXT_WINDOW, MAX_SOURCES, Metric, MissingGroup,
+    Mmr, Namespace, ParentSource, Pin, Predicate, Schema, SearchRequest, SourceMatch, SourceSpec,
+    SparseSource,
 };
 use object_store::ObjectStore;
 
@@ -37,6 +38,8 @@ fn docs() -> Vec<Document> {
             vector: vec![i as f32, 0.0, 0.0, 0.0],
             attrs: Some(serde_json::json!({ "tag": "x", "sku": format!("S{i}") })),
             sparse: Some(vec![(1, (i + 1) as f32)]),
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -150,7 +153,8 @@ async fn a_single_source_hit_has_its_score_and_one_match() {
             vec![SourceMatch {
                 source: 0,
                 raw: Some(expected.distance),
-                rank: n as u32 + 1
+                rank: n as u32 + 1,
+                label: None,
             }]
         );
     }
@@ -165,7 +169,8 @@ async fn a_single_source_hit_has_its_score_and_one_match() {
         vec![SourceMatch {
             source: 0,
             raw: Some(6.0),
-            rank: 1
+            rank: 1,
+            label: None,
         }]
     );
     let lookup = ns
@@ -536,4 +541,111 @@ async fn a_bad_diversity_request_is_refused_before_any_read() {
 fn a_request_without_diversity_serializes_as_before() {
     let json = serde_json::to_value(one()).unwrap();
     assert!(json.get("diversity").is_none());
+}
+
+#[test]
+fn a_context_round_trips_through_json_and_defaults() {
+    let full = ContextAssembly::new(2)
+        .parents(ParentSource::SameNamespace)
+        .budget(Budget::new().max_bytes(4_000).max_units("listed", 512))
+        .hydrate(ContextHydrate::default());
+    let json = serde_json::to_value(&full).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ContextAssembly>(json).unwrap(),
+        full
+    );
+    // Only the window is required; the rest default.
+    let parsed: ContextAssembly =
+        serde_json::from_value(serde_json::json!({ "window": 1 })).unwrap();
+    assert_eq!(parsed, ContextAssembly::new(1));
+    assert_eq!(parsed.parents, ParentSource::None);
+    assert!(parsed.budget.is_none());
+    assert!(parsed.hydrate.payload && !parsed.hydrate.vectors);
+    // A whole request keeps it.
+    let request = one().assembly(Some(full));
+    let back: SearchRequest =
+        serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+    assert_eq!(back, request);
+}
+
+#[test]
+fn a_request_without_a_context_serializes_as_before() {
+    let json = serde_json::to_value(one()).unwrap();
+    assert!(json.get("assembly").is_none());
+}
+
+#[tokio::test]
+async fn a_bad_context_request_is_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let ns = namespace(counting.clone() as Arc<dyn ObjectStore>).await;
+    let with = |assembly: ContextAssembly| one().assembly(Some(assembly));
+    let cases: Vec<(&str, SearchRequest)> = vec![
+        (
+            "a window over the limit",
+            with(ContextAssembly::new(MAX_CONTEXT_WINDOW + 1)),
+        ),
+        (
+            "a unit budget on a text field",
+            with(ContextAssembly::new(1).budget(Budget::new().max_units("tag", 10))),
+        ),
+        (
+            "a unit budget on an unknown field",
+            with(ContextAssembly::new(1).budget(Budget::new().max_units("nope", 10))),
+        ),
+        (
+            "a projection of an unknown field",
+            with(
+                ContextAssembly::new(1).hydrate(
+                    serde_json::from_value(serde_json::json!({
+                        "attrs": { "Fields": ["nope"] }
+                    }))
+                    .unwrap(),
+                ),
+            ),
+        ),
+        (
+            "parents from another namespace with no handle",
+            with(
+                serde_json::from_value(serde_json::json!({ "window": 1, "parents": "namespace" }))
+                    .unwrap(),
+            ),
+        ),
+    ];
+    for (what, request) in cases {
+        let before = counting.requests();
+        let err = ns.search(&request).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ItzmaError::InvalidQuery(_)
+                    | ItzmaError::UnknownAttr { .. }
+                    | ItzmaError::AttrTypeMismatch { .. }
+            ),
+            "{what}: {err:?}"
+        );
+        assert_eq!(counting.requests(), before, "{what} cost a request");
+    }
+}
+
+/// Parents from another namespace are checked against that namespace's
+/// schema: a filter on a field it does not declare is refused up front.
+#[tokio::test]
+async fn parents_in_another_namespace_must_understand_the_filter() {
+    let store = common::memory();
+    let ns = namespace(store.clone()).await;
+    let parents = Arc::new(
+        Namespace::create(
+            store,
+            "parents",
+            Schema::new(DIM, Metric::L2)
+                .with_attrs(AttrSchema::new().field("title", AttrType::Text)),
+        )
+        .await
+        .unwrap(),
+    );
+    let request = one()
+        .filter(Some(Predicate::is_true("stock")))
+        .assembly(Some(ContextAssembly::new(1).parents_in(parents)));
+    let err = ns.search(&request).await.unwrap_err();
+    assert!(matches!(err, ItzmaError::UnknownAttr { .. }), "{err:?}");
 }

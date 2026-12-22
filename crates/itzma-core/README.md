@@ -8,7 +8,7 @@ put-if-absent and conditional update.
 
 ```toml
 [dependencies]
-itzma-core = "0.5"
+itzma-core = "0.6"
 object_store = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -28,6 +28,8 @@ async fn main() -> itzma_core::Result<()> {
         vector: vec![0.9, 0.1, 0.0],
         attrs: None,
         sparse: None,
+        payload: None,
+        named: Default::default(),
     }])
     .await?;
     Ok(())

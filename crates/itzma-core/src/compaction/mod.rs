@@ -26,6 +26,7 @@ use crate::fetch::FetchPolicy;
 use crate::gc;
 use crate::layer;
 use crate::manifest::{self, Manifest};
+use crate::payload;
 use crate::put::{self, Body, Uploader};
 use crate::segment::SegmentWriter;
 use crate::sparse;
@@ -202,8 +203,8 @@ fn partition(sizes: &[u64], target_count: usize) -> Vec<usize> {
 /// What the folded tail adds to an output segment: its listed size is
 /// compressed (ZSTD), so a tail that compresses well would look
 /// small and a merge mostly of tail would not spill. Its decoded
-/// rows are in hand, so they are counted: each document's id, vector and
-/// sparse terms, each tombstone's id, plus a little per row. Attributes are
+/// rows are in hand, so they are counted: each document's id, vector, sparse
+/// terms and payload, each tombstone's id, plus a little per row. Attributes are
 /// not serialized to be measured, so this is a lower bound of the segment;
 /// the listed size is too, and the larger is kept.
 fn tail_stored(listed: u64, tail: &layer::Layer, dim: usize) -> u64 {
@@ -211,7 +212,8 @@ fn tail_stored(listed: u64, tail: &layer::Layer, dim: usize) -> u64 {
         .docs()
         .map(|doc| {
             let sparse = doc.sparse.as_ref().map_or(0, Vec::len);
-            (doc.id.len() + dim * 4 + sparse * 8 + 16) as u64
+            let payload = doc.payload.as_ref().map_or(0, bytes::Bytes::len);
+            (doc.id.len() + dim * 4 + sparse * 8 + payload + 16) as u64
         })
         .sum();
     let tombstones: u64 = tail
@@ -233,8 +235,8 @@ fn data_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str) ->
     object_size(found, id, "data.bin")
 }
 
-/// [`data_size`] for any object of the segment's directory, `sparse.bin` in
-/// particular (0 for a segment without one).
+/// [`data_size`] for any object of the segment's directory, `sparse.bin` or
+/// `payload.bin` in particular (0 for a segment without one).
 fn object_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str, name: &str) -> u64 {
     found
         .get(id)
@@ -245,6 +247,21 @@ fn object_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str, 
         })
         .map(|(_, size)| *size)
         .unwrap_or(0)
+}
+
+/// The bytes of a segment's `vec-<field>.bin` objects together, 0
+/// for a segment without any.
+fn named_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str) -> u64 {
+    found.get(id).map_or(0, |f| {
+        f.objects
+            .iter()
+            .filter(|(path, _)| {
+                path.filename()
+                    .is_some_and(|name| name.starts_with("vec-") && name.ends_with(".bin"))
+            })
+            .map(|(_, size)| *size)
+            .fold(0, u64::saturating_add)
+    })
 }
 
 /// `cuts` (from [`partition`]) with every group of more than one unit whose
@@ -330,12 +347,15 @@ pub(crate) async fn run(
         .map(|id| {
             let (lo, hi) = segment::parse_segment_id(id)
                 .expect("manifest invariant already validated by load_manifest");
-            let (data, sparse) = (data_size(&found, id), object_size(&found, id, "sparse.bin"));
+            let data = data_size(&found, id);
+            let sidecars = object_size(&found, id, "sparse.bin")
+                .saturating_add(object_size(&found, id, "payload.bin"))
+                .saturating_add(named_size(&found, id));
             Unit {
                 lo,
                 hi,
-                stored: data.saturating_add(sparse),
-                charge: merge::charge_estimate(data, sparse, merge::MERGE_WINDOW),
+                stored: data.saturating_add(sidecars),
+                charge: merge::charge_estimate(data, sidecars, merge::MERGE_WINDOW),
             }
         })
         .collect();
@@ -370,22 +390,55 @@ pub(crate) async fn run(
                 layer.drop_tombstones();
             }
             let (docs, tombstones) = (layer.doc_count(), layer.tombstone_count());
-            let (_layer, data, sparse) = segment::encode_parts_on(
+            let (_layer, data, sidecars) = segment::encode_parts_on(
                 Lane::Maintenance,
                 layer,
                 schema.dim,
                 manifest.segment_format,
                 schema.attrs.clone(),
+                schema.vector_fields.clone(),
             )
             .await?;
             write_segment(store, namespace, &id, data.into(), upload).await?;
-            write_sparse(store, namespace, &id, sparse.map(Body::from), upload).await?;
+            write_sparse(
+                store,
+                namespace,
+                &id,
+                sidecars.sparse.map(Body::from),
+                upload,
+            )
+            .await?;
+            let has_payload = write_payload(
+                store,
+                namespace,
+                &id,
+                sidecars.payload.map(Body::from),
+                upload,
+            )
+            .await?;
+            let named_fields = write_named(
+                store,
+                namespace,
+                &id,
+                sidecars.named.into_iter().map(|(f, b)| (f, Body::from(b))),
+                upload,
+            )
+            .await?;
 
             let published = manifest::update_if(store, namespace, |m| {
                 if m.wal_folded_through != folded || m.live_segments != live {
                     return false;
                 }
                 m.live_segments.push(id.clone());
+                if has_payload {
+                    m.payload_segments.insert(id.clone());
+                }
+                for field in &named_fields {
+                    m.named_segments
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
                 m.wal_folded_through = newest;
                 true
             })
@@ -409,6 +462,8 @@ pub(crate) async fn run(
             let merged_segments = live.len();
 
             let mut new_live = Vec::with_capacity(cuts.len());
+            let mut new_payload = Vec::new();
+            let mut new_named: Vec<(String, String)> = Vec::new();
             let mut docs = 0usize;
             let mut tombstones = 0usize;
             let mut tail_left = Some(tail);
@@ -424,6 +479,17 @@ pub(crate) async fn run(
                 // by index, not over `&String`s, for the `Send` reason in
                 // `segment::read_all`.
                 let group_budget = ReadBudget::new(read_budget);
+                let named_expected: Vec<std::collections::BTreeSet<String>> = seg_ids
+                    .iter()
+                    .map(|id| {
+                        manifest
+                            .named_segments
+                            .iter()
+                            .filter(|(_, segments)| segments.contains(id))
+                            .map(|(field, _)| field.clone())
+                            .collect()
+                    })
+                    .collect();
                 let mut inputs = futures::future::try_join_all((0..seg_ids.len()).map(|i| {
                     merge::Input::segment(
                         store,
@@ -433,8 +499,13 @@ pub(crate) async fn run(
                         &group_budget,
                         policy,
                         data_size(&found, &seg_ids[i])
-                            + object_size(&found, &seg_ids[i], "sparse.bin"),
+                            + object_size(&found, &seg_ids[i], "sparse.bin")
+                            + object_size(&found, &seg_ids[i], "payload.bin")
+                            + named_size(&found, &seg_ids[i]),
                         merge::MERGE_WINDOW,
+                        manifest.payload_segments.contains(&seg_ids[i]),
+                        &schema.vector_fields,
+                        &named_expected[i],
                     )
                 }))
                 .await?;
@@ -444,7 +515,8 @@ pub(crate) async fn run(
                     }
                 }
                 let mut writer =
-                    SegmentWriter::new(schema.dim, manifest.segment_format, &schema.attrs)?;
+                    SegmentWriter::new(schema.dim, manifest.segment_format, &schema.attrs)?
+                        .with_named_fields(&schema.vector_fields);
                 // An output expected over the streaming threshold spills its
                 // sections to files as they fill, so the merge holds
                 // about a chunk per section instead of the whole segment.
@@ -456,9 +528,15 @@ pub(crate) async fn run(
                 docs += writer.docs();
                 tombstones += writer.tombstones();
                 let id = segment::segment_id(group_lo, group_hi);
-                let (data, sparse) = finish_on(writer).await?;
+                let (data, sidecars) = finish_on(writer).await?;
                 write_segment(store, namespace, &id, data, upload).await?;
-                write_sparse(store, namespace, &id, sparse, upload).await?;
+                write_sparse(store, namespace, &id, sidecars.sparse, upload).await?;
+                if write_payload(store, namespace, &id, sidecars.payload, upload).await? {
+                    new_payload.push(id.clone());
+                }
+                for field in write_named(store, namespace, &id, sidecars.named, upload).await? {
+                    new_named.push((field, id.clone()));
+                }
                 new_live.push(id);
                 start = end;
             }
@@ -468,16 +546,34 @@ pub(crate) async fn run(
                     return false;
                 }
                 m.live_segments = new_live.clone();
+                m.payload_segments.extend(new_payload.iter().cloned());
+                for (field, id) in &new_named {
+                    m.named_segments
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
                 m.wal_folded_through = newest;
                 // An index belongs to the segment it was built for, so a
                 // merge takes the entries of the segments it retires with
                 // it. Every new segment starts without one.
                 let live_set: HashSet<&str> = m.live_segments.iter().map(String::as_str).collect();
                 m.indexes.retain(|id, _| live_set.contains(id.as_str()));
+                for by_segment in m.named_indexes.values_mut() {
+                    by_segment.retain(|id, _| live_set.contains(id.as_str()));
+                }
+                m.named_indexes
+                    .retain(|_, by_segment| !by_segment.is_empty());
                 m.sparse_indexes
                     .retain(|id, _| live_set.contains(id.as_str()));
                 m.attr_indexes
                     .retain(|id, _| live_set.contains(id.as_str()));
+                m.payload_segments
+                    .retain(|id| live_set.contains(id.as_str()));
+                for segments in m.named_segments.values_mut() {
+                    segments.retain(|id| live_set.contains(id.as_str()));
+                }
+                m.named_segments.retain(|_, segments| !segments.is_empty());
                 true
             })
             .await?;
@@ -497,7 +593,7 @@ pub(crate) async fn run(
 
 /// [`SegmentWriter::finish`] on the maintenance lane: it builds the Bloom
 /// filter and the directory over every row.
-async fn finish_on(writer: SegmentWriter) -> Result<(Body, Option<Body>)> {
+async fn finish_on(writer: SegmentWriter) -> Result<(Body, segment::Sidecars<Body>)> {
     let cost = Cost::Bytes(writer.docs() * 64 + writer.tombstones() * 16);
     cpu::run(Lane::Maintenance, cost, move || writer.finish_body()).await
 }
@@ -553,6 +649,64 @@ pub(crate) async fn write_sparse(
     .await
 }
 
+/// Write the segment's payload sidecar with the same put-if-absent, when it
+/// has one.
+pub(crate) async fn write_payload(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    id: &str,
+    payload: Option<Body>,
+    upload: &Uploader,
+) -> Result<bool> {
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let path = payload::payload_path(namespace, id);
+    put::write(
+        store,
+        &path,
+        payload,
+        upload,
+        &put::Refusal {
+            missing: payload::missing,
+            differs: "an object already at this key differs from the payload sidecar this range \
+                      produces; if the manifest's segment is not live, delete it and rerun",
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Write each of the segment's named vector sidecars with the same
+/// put-if-absent, and return the fields that were written.
+pub(crate) async fn write_named(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    id: &str,
+    sidecars: impl IntoIterator<Item = (String, Body)>,
+    upload: &Uploader,
+) -> Result<Vec<String>> {
+    let mut written = Vec::new();
+    for (field, body) in sidecars {
+        let path = crate::named::named_path(namespace, id, &field);
+        put::write(
+            store,
+            &path,
+            body,
+            upload,
+            &put::Refusal {
+                missing: crate::named::missing,
+                differs: "an object already at this key differs from the named vector sidecar \
+                          this range produces; if the manifest's segment is not live, delete it \
+                          and rerun",
+            },
+        )
+        .await?;
+        written.push(field);
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +722,8 @@ mod tests {
                 vector: vec![0.0; 128],
                 attrs: None,
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             }));
         }
         tail.apply(crate::document::WalOp::Delete("gone".into()));

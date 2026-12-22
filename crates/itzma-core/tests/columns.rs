@@ -69,6 +69,8 @@ impl Case {
                     Value::Object(map)
                 }),
                 sparse: self.sparse.as_ref().and_then(|rows| rows[row].clone()),
+                payload: None,
+                named: Default::default(),
             })
             .collect()
     }

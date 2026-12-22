@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +20,7 @@ use crate::error::{ItzmaError, Result};
 use crate::fetch::{FETCH_CONCURRENCY, FetchPolicy};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
+use crate::payload::PayloadRows;
 use crate::scan::AttrColumns;
 use crate::scan::batch::project;
 use crate::segment::{Located, RangedSegment};
@@ -38,6 +40,10 @@ pub struct GetOptions {
     pub vectors: bool,
     /// Return each record's sparse vector.
     pub sparse: bool,
+    /// Return each record's payload. Off by default: a payload is read from
+    /// its own sidecar, only for the records returned, and only when this is
+    /// on.
+    pub payload: bool,
 }
 
 impl Default for GetOptions {
@@ -46,6 +52,7 @@ impl Default for GetOptions {
             attrs: AttrColumns::All,
             vectors: false,
             sparse: false,
+            payload: false,
         }
     }
 }
@@ -71,6 +78,13 @@ impl GetOptions {
         self.sparse = on;
         self
     }
+
+    /// Set [`payload`](Self::payload).
+    #[must_use]
+    pub fn payload(mut self, on: bool) -> Self {
+        self.payload = on;
+        self
+    }
 }
 
 /// One live record.
@@ -85,6 +99,14 @@ pub struct Record {
     pub vector: Option<Vec<f32>>,
     /// Its sparse vector, when asked for and it has one.
     pub sparse: Option<SparseVector>,
+    /// Its payload, when asked for and it has one (an empty payload is
+    /// `Some` of no bytes).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::document::payload_serde"
+    )]
+    pub payload: Option<Bytes>,
 }
 
 /// The records found, the ids or values that found none, and the state read.
@@ -193,7 +215,8 @@ async fn run<'a>(
             .filter(|id| !found.contains_key(*id))
             .map(String::as_str)
             .collect();
-        resolve_in_segment(open, cache, segment, &open_ids, &mut found).await?;
+        let has_payload = manifest.payload_segments.contains(segment);
+        resolve_in_segment(open, cache, segment, &open_ids, &mut found, has_payload).await?;
     }
     for id in ids {
         found.entry(id.clone()).or_insert(Found::Missing);
@@ -208,6 +231,11 @@ fn record_of(open: &GetOpen<'_>, doc: &crate::document::Document) -> Record {
         vector: open.options.vectors.then(|| doc.vector.clone()),
         sparse: if open.options.sparse {
             doc.sparse.clone()
+        } else {
+            None
+        },
+        payload: if open.options.payload {
+            doc.payload.clone()
         } else {
             None
         },
@@ -238,6 +266,7 @@ async fn resolve_in_segment<'a>(
     segment: &str,
     ids: &[&str],
     found: &mut BTreeMap<String, Found>,
+    has_payload: bool,
 ) -> Result<()> {
     let ranged = match cache.entry(segment.to_owned()) {
         Entry::Occupied(entry) => entry.into_mut(),
@@ -284,11 +313,33 @@ async fn resolve_in_segment<'a>(
     } else {
         None
     };
+    let payloads = if open.options.payload && has_payload {
+        match PayloadRows::open(
+            open.store,
+            open.namespace,
+            segment,
+            ranged.doc_count(),
+            open.budget,
+        )
+        .await?
+        {
+            Some(payload_rows) => Some(payload_rows.rows_at(&row_numbers).await?),
+            None => {
+                return Err(crate::payload::missing(&crate::payload::payload_path(
+                    open.namespace,
+                    segment,
+                )));
+            }
+        }
+    } else {
+        None
+    };
     for (at, ((_, id), attrs)) in rows.into_iter().zip(attrs).enumerate() {
         let record = Record {
             attrs: project(attrs, &open.options.attrs),
             vector: vectors.as_ref().map(|m| m.row(at).to_vec()),
             sparse: sparse.as_ref().and_then(|rows| rows[at].clone()),
+            payload: payloads.as_ref().and_then(|rows| rows[at].clone()),
             id: id.clone(),
         };
         found.insert(id, Found::Doc(record));

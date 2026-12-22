@@ -523,6 +523,8 @@ async fn a_segments_sparse_data_and_index_show_in_the_report() {
             vector: vec![1.0],
             attrs: None,
             sparse: Some(vec![(3, 0.5)]),
+            payload: None,
+            named: Default::default(),
         }])
         .await
         .unwrap();
@@ -562,6 +564,8 @@ async fn a_named_sparse_index_with_no_object_is_a_problem() {
         vector: vec![1.0],
         attrs: None,
         sparse: Some(vec![(3, 0.5)]),
+        payload: None,
+        named: Default::default(),
     }])
     .await
     .unwrap();
@@ -587,4 +591,37 @@ async fn a_named_sparse_index_with_no_object_is_a_problem() {
         "{:?}",
         report.problems
     );
+}
+
+/// A live segment the manifest lists with a payload sidecar that is gone is a
+/// problem; `inspect` only reads.
+#[tokio::test]
+async fn a_lost_payload_sidecar_is_a_problem() {
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = Namespace::create(b.store.clone(), "docs", schema(2, itzma_core::Metric::L2))
+            .await
+            .unwrap();
+        ns.upsert(vec![itzma_core::Document {
+            payload: Some(b"text".to_vec().into()),
+            ..doc("a", &[1.0, 0.0])
+        }])
+        .await
+        .unwrap();
+        ns.compact(&itzma_core::CompactionOptions::default())
+            .await
+            .unwrap();
+        let r = report(&*b.store).await;
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert!(r.to_string().contains("payload"), "{r}");
+        let path =
+            itzma_core::payload::payload_path("docs", &itzma_core::segment::segment_id(1, 1));
+        b.store.delete(&path).await.unwrap();
+        let r = report(&*b.store).await;
+        assert!(
+            has_problem(&r, "is listed with a payload.bin but has none"),
+            "{:?}",
+            r.problems
+        );
+    }
 }

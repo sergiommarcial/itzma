@@ -208,6 +208,8 @@ fn documents(text: &str) -> Result<Vec<Document>, serde_json::Error> {
                 vector,
                 attrs: Some(row["attrs"].clone()),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
         })
         .collect()

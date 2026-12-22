@@ -44,12 +44,15 @@ EXPECTED: dict[tuple[str, str], Any] = {
     ("index", "min_rows"): D["index"]["min_rows"],
     ("index", "nlist"): D["index"]["nlist"],
     ("index", "rebuild"): D["index"]["rebuild"],
+    ("index", "field"): D["index"]["field"],
     ("index_sparse", "rebuild"): D["index_sparse"]["rebuild"],
     ("index_attrs", "rebuild"): D["index_attrs"]["rebuild"],
     ("get", "vectors"): D["get"]["vectors"],
     ("get", "sparse"): D["get"]["sparse"],
+    ("get", "payload"): D["get"]["payload"],
     ("lookup", "vectors"): D["get"]["vectors"],
     ("lookup", "sparse"): D["get"]["sparse"],
+    ("lookup", "payload"): D["get"]["payload"],
     ("compact", "max_segments"): D["compaction"]["max_segments"],
     ("compact", "max_segment_bytes"): D["compaction"]["max_segment_bytes"],
     ("gc", "min_age"): D["gc"]["min_age_secs"],
@@ -142,3 +145,15 @@ def test_diversity_defaults_match_the_core() -> None:
     assert expansion.max_candidates == D["diversity"]["expansion_candidates"]
     assert D["diversity"]["mmr_lambda"] == pytest.approx(0.7)
     assert itzma.Mmr().lambda_ is None
+
+
+def test_context_defaults_match_the_core() -> None:
+    hydrate = itzma.ContextHydrate()
+    assert hydrate.payload == D["context"]["payload"]
+    assert hydrate.vectors == D["context"]["vectors"]
+    assert hydrate.attrs is True
+    assembly = itzma.ContextAssembly(window=1)
+    assert assembly.parents == "none" and assembly.budget is None
+    # The core refuses a window over its limit; the wire carries what was asked.
+    assert assembly._to_wire()["window"] == 1
+    assert D["context"]["max_window"] == 32

@@ -858,6 +858,149 @@ def build_diverse_clusters(directory: Path, size: str, rng: random.Random) -> Bu
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+_PAYLOAD_WORDS = ("amber", "birch", "cinder", "dune", "ember", "fjord", "grove", "harbor")
+
+
+def _payload_text(rng: random.Random, words: int) -> str:
+    return " ".join(rng.choice(_PAYLOAD_WORDS) for _ in range(words))
+
+
+def build_record_payloads(directory: Path, size: str, rng: random.Random) -> Built:
+    """Records with a payload of every kind: none, empty, a line, a paragraph and a long page.
+
+    `payload` is the text the record carries (null for none, "" for an empty one), so a
+    reader can tell no payload from an empty one after a round trip.
+    """
+    kinds = (None, "", "line", "paragraph", "page")
+    words = {"line": 6, "paragraph": 120, "page": 2_500}
+    rows = []
+    for number in range(30 if size == "small" else 10_000):
+        kind = kinds[number % len(kinds)]
+        payload = kind if kind in (None, "") else _payload_text(rng, words[kind])
+        rows.append(
+            {
+                "id": f"rec-{number:06d}",
+                "vector": [round(rng.random(), 6) for _ in range(4)],
+                "attrs": {"kind": kind or ("none" if kind is None else "empty")},
+                "payload": payload,
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+def build_chunked_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    """Parent documents split into numbered chunks, with a parent record each and queries.
+
+    Chunk `doc-007#0012` is chunk 12 of `doc-007`. A chunk's vector sits in its document's
+    cluster and moves along the first axis with its position, so a query copied from a
+    chunk finds that chunk first. `queries.jsonl` names the chunk each query was copied
+    from. Even chunks belong to tenant `a`, odd ones to `b`.
+    """
+    parents = 6 if size == "small" else 400
+    per_parent = 12 if size == "small" else 40
+    rows = []
+    queries = []
+    for parent in range(parents):
+        center = [round(rng.uniform(-50, 50), 3) for _ in range(4)]
+        parent_id = f"doc-{parent:03d}"
+        rows.append(
+            {
+                "id": parent_id,
+                "vector": [1000.0, 0.0, 0.0, 0.0],
+                "attrs": {"tenant": "a", "tokens": 4},
+                "payload": f"title of {parent_id}",
+            }
+        )
+        for position in range(per_parent):
+            vector = [round(center[0] + position * 0.01, 6), *center[1:]]
+            rows.append(
+                {
+                    "id": f"{parent_id}#{position:04d}",
+                    "vector": vector,
+                    "attrs": {"tenant": "ab"[position % 2], "tokens": 10},
+                    "payload": _payload_text(rng, 40),
+                }
+            )
+        if parent % 2 == 0:
+            at = 3 + parent % (per_parent - 6)
+            queries.append({"vector": rows[-per_parent + at]["vector"], "parent": parent_id, "position": at})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
+def build_batch_queries(directory: Path, size: str, rng: random.Random) -> Built:
+    """Records and queries that overlap, for batch search on one snapshot.
+
+    Every record has a dense vector and a `tag`. `queries.jsonl` holds dense queries, a
+    third of them repeated with another `top_k`, so several members of a batch ask for the
+    same partitions. Each query lists `expected`, the ids of its nearest records by squared
+    distance, ties broken by id, so a batch can be checked against brute force.
+    """
+    count = 60 if size == "small" else 20_000
+    rows = [
+        {
+            "id": f"rec-{number:06d}",
+            "vector": [round(rng.uniform(-1, 1), 6) for _ in range(4)],
+            "attrs": {"tag": "even" if number % 2 == 0 else "odd"},
+        }
+        for number in range(count)
+    ]
+    queries = []
+    for number in range(12 if size == "small" else 200):
+        vector = [round(rng.uniform(-1, 1), 6) for _ in range(4)]
+        for top_k in ((3,) if number % 3 else (3, 7)):
+            ranked = sorted(
+                rows,
+                key=lambda row: (sum((a - b) ** 2 for a, b in zip(row["vector"], vector, strict=True)), row["id"]),
+            )
+            queries.append({"vector": vector, "top_k": top_k, "expected": [row["id"] for row in ranked[:top_k]]})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
+def build_named_vectors(directory: Path, size: str, rng: random.Random) -> Built:
+    """Records with a default vector and two named vector fields of their own size and metric.
+
+    `title` has 3 dimensions under cosine and `image` has 2 under L2; every third record has
+    no `image`. `queries.jsonl` holds a query per field with `expected`, the nearest ids by
+    that field's own metric among the records that have it, ties broken by id.
+    """
+    count = 45 if size == "small" else 10_000
+    rows = []
+    for number in range(count):
+        named = {"title": [round(rng.uniform(-1, 1), 6) for _ in range(3)]}
+        if number % 3:
+            named["image"] = [round(rng.uniform(-1, 1), 6) for _ in range(2)]
+        rows.append(
+            {
+                "id": f"rec-{number:06d}",
+                "vector": [round(rng.uniform(-1, 1), 6) for _ in range(4)],
+                "named": named,
+            }
+        )
+
+    def cosine_distance(a: list[float], b: list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
+        return 1 - dot / (sum(x * x for x in a) ** 0.5 * sum(y * y for y in b) ** 0.5)
+
+    def l2_squared(a: list[float], b: list[float]) -> float:
+        return sum((x - y) ** 2 for x, y in zip(a, b, strict=True))
+
+    queries = []
+    for field, dim, distance in (("title", 3, cosine_distance), ("image", 2, l2_squared)):
+        for _ in range(4 if size == "small" else 50):
+            vector = [round(rng.uniform(-1, 1), 6) for _ in range(dim)]
+            having = [row for row in rows if field in row["named"]]
+            ranked = sorted(having, key=lambda row: (distance(row["named"][field], vector), row["id"]))
+            queries.append({"field": field, "vector": vector, "expected": [row["id"] for row in ranked[:5]]})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -954,6 +1097,38 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_diverse_clusters,
         shown_by="py-itzma/tests/test_synthetic_diverse_clusters.py",
         readme="Diversity and expansion",
+    ),
+    Dataset(
+        name="record-payloads",
+        since="0.6.0",
+        summary="Records whose payload is absent, empty, a line, a paragraph or a long page, for payload storage and reads",
+        build=build_record_payloads,
+        shown_by="py-itzma/tests/test_synthetic_record_payloads.py",
+        readme="Record payloads",
+    ),
+    Dataset(
+        name="chunked-documents",
+        since="0.6.0",
+        summary="Parent documents split into numbered chunks with a parent record each and queries copied from chunks, for context assembly",
+        build=build_chunked_documents,
+        shown_by="py-itzma/tests/test_synthetic_chunked_documents.py",
+        readme="Context assembly",
+    ),
+    Dataset(
+        name="batch-queries",
+        since="0.6.0",
+        summary="Overlapping dense queries, some repeated at another depth, with each one's brute-force answer, for batch search on one snapshot",
+        build=build_batch_queries,
+        shown_by="py-itzma/tests/test_synthetic_batch_queries.py",
+        readme="Batch search",
+    ),
+    Dataset(
+        name="named-vectors",
+        since="0.6.0",
+        summary="Records with a default vector and two named vector fields of their own dimension and metric, one missing on every third record, with each field's brute-force answer",
+        build=build_named_vectors,
+        shown_by="py-itzma/tests/test_synthetic_named_vectors.py",
+        readme="Named vector fields",
     ),
     Dataset(
         name="ranked-documents",

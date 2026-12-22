@@ -86,6 +86,8 @@ fn model(n: usize) -> Vec<Document> {
                 "tag": tag(i),
             })),
             sparse: None,
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -533,6 +535,31 @@ async fn batches_with_and_without_a_sparse_column_are_refused() {
     for batches in [
         vec![with_sparse(), batch(1, 2)],
         vec![batch(1, 2), with_sparse()],
+    ] {
+        let rows = stream::iter(batches.into_iter().map(Ok)).boxed();
+        let err = ns
+            .upsert_stream(rows, &StreamOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.error, ItzmaError::InvalidColumns(_)),
+            "{err:?}"
+        );
+    }
+}
+
+/// The same rule for the payload column.
+#[tokio::test]
+async fn batches_with_and_without_a_payload_column_are_refused() {
+    let ns = create(common::memory()).await;
+    let with_payload = || {
+        let payload =
+            itzma_core::PayloadColumn::new(vec![true], vec![0, 4], b"text".to_vec()).unwrap();
+        batch(0, 1).with_payload(payload).unwrap()
+    };
+    for batches in [
+        vec![with_payload(), batch(1, 2)],
+        vec![batch(1, 2), with_payload()],
     ] {
         let rows = stream::iter(batches.into_iter().map(Ok)).boxed();
         let err = ns

@@ -521,16 +521,55 @@ pub(crate) async fn fetch_bytes(
     }
 }
 
-/// Decode one segment's data and, if it has one, its sparse sidecar, and
-/// return a layer whose live documents carry their sparse vectors. Row `i`
-/// of `sparse.bin` is `layer.sorted_docs()[i]`, the same order `data.bin`
-/// and `sparse.bin` were both built from (`crate::compaction`).
+/// The named vector fields a whole-segment read brings, and which
+/// of them the manifest says exist.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NamedWanted<'a> {
+    /// Every field to read, with its dimension.
+    pub(crate) fields: &'a std::collections::BTreeMap<String, crate::document::VectorField>,
+    /// The fields whose `vec-<field>.bin` the manifest lists for this
+    /// segment: one the store lacks is damage or a stale read, not "no
+    /// vectors here".
+    pub(crate) required: &'a std::collections::BTreeSet<String>,
+}
+
+/// Which sidecars a whole-segment read brings with the data object: the
+/// sparse vectors, the payloads, the named vectors, any of them or none.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Wanted<'a> {
+    /// Read `sparse.bin` and graft its vectors onto the documents.
+    pub(crate) sparse: bool,
+    /// Read `payload.bin` and graft its payloads onto the documents.
+    pub(crate) payload: bool,
+    /// A `payload.bin` the manifest lists but the store lacks is damage, or a
+    /// stale read, not "no payloads here".
+    pub(crate) require_payload: bool,
+    /// Read each of these fields' `vec-<field>.bin` and graft its vectors.
+    pub(crate) named: Option<NamedWanted<'a>>,
+}
+
+impl Wanted<'_> {
+    /// The sparse vectors only.
+    pub(crate) const SPARSE: Self = Self {
+        sparse: true,
+        payload: false,
+        require_payload: false,
+        named: None,
+    };
+}
+
+/// Decode one segment's data and, if it has them, the sidecars asked for, and
+/// return a layer whose live documents carry their sparse vectors and
+/// payloads. Row `i` of each sidecar is `layer.sorted_docs()[i]`, the same
+/// order `data.bin` and the sidecars were all built from
+/// (`crate::compaction`).
 ///
 /// # Errors
 ///
-/// Whatever `segment::decode` or [`decode`] give. A missing `sparse.bin` is
-/// not an error: the segment simply has no sparse documents.
-pub(crate) async fn fetch_with_sparse(
+/// Whatever `segment::decode`, [`decode`] or `payload::decode` give. A
+/// missing sidecar is not an error: the segment simply has none of that kind.
+#[allow(clippy::too_many_arguments)] // the handle's read settings and the sidecars wanted
+pub(crate) async fn fetch_with_sidecars(
     store: &dyn ObjectStore,
     namespace: &str,
     id: &str,
@@ -538,32 +577,125 @@ pub(crate) async fn fetch_with_sparse(
     budget: &ReadBudget,
     policy: &FetchPolicy,
     lane: Lane,
+    wanted: Wanted<'_>,
 ) -> Result<Layer> {
     let data_path = crate::segment::segment_path(namespace, id);
     let bytes = crate::segment::fetch_bytes(store, &data_path, budget, policy).await?;
     let path = sparse_path(namespace, id);
-    let sparse_bytes = match fetch_bytes(store, &path, budget, policy).await {
-        Ok(sparse_bytes) => Some(sparse_bytes),
-        Err(e) if is_missing(&e) => None,
-        Err(e) => return Err(e),
+    let payload_path = crate::payload::payload_path(namespace, id);
+    let named_fetch = async {
+        let Some(named) = wanted.named else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (field, vector_field) in named.fields {
+            let path = crate::named::named_path(namespace, id, field);
+            match crate::named::fetch_bytes(store, &path, budget, policy).await {
+                Ok(bytes) => out.push((field.clone(), vector_field.dim, path, bytes)),
+                Err(e) if crate::named::is_missing(&e) && !named.required.contains(field) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     };
-    let cost = Cost::Bytes(bytes.len() + sparse_bytes.as_ref().map_or(0, Bytes::len));
+    let ((sparse_bytes, payload_bytes), named_bytes) = futures::future::try_join(
+        futures::future::try_join(
+            async {
+                if !wanted.sparse {
+                    return Ok(None);
+                }
+                match fetch_bytes(store, &path, budget, policy).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if is_missing(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            },
+            async {
+                if !wanted.payload {
+                    return Ok(None);
+                }
+                match crate::payload::fetch_bytes(store, &payload_path, budget, policy).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if crate::payload::is_missing(&e) && !wanted.require_payload => Ok(None),
+                    Err(e) => Err(e),
+                }
+            },
+        ),
+        named_fetch,
+    )
+    .await?;
+    let cost = Cost::Bytes(
+        bytes.len()
+            + sparse_bytes.as_ref().map_or(0, Bytes::len)
+            + payload_bytes.as_ref().map_or(0, Bytes::len)
+            + named_bytes.iter().map(|(.., b)| b.len()).sum::<usize>(),
+    );
     cpu::run(lane, cost, move || {
         let mut layer = crate::segment::decode(data_path.as_ref(), &bytes, dim)?;
-        if let Some(sparse_bytes) = sparse_bytes {
+        if sparse_bytes.is_some() || payload_bytes.is_some() || !named_bytes.is_empty() {
             let sorted_ids: Vec<String> =
                 layer.sorted_docs().iter().map(|d| d.id.clone()).collect();
-            let vectors = decode(path.as_ref(), &sparse_bytes, sorted_ids.len() as u64)?;
-            layer.set_sparse(&sorted_ids, vectors);
+            if let Some(sparse_bytes) = sparse_bytes {
+                let vectors = decode(path.as_ref(), &sparse_bytes, sorted_ids.len() as u64)?;
+                layer.set_sparse(&sorted_ids, vectors);
+            }
+            if let Some(payload_bytes) = payload_bytes {
+                let payloads = crate::payload::decode(
+                    payload_path.as_ref(),
+                    &payload_bytes,
+                    sorted_ids.len() as u64,
+                )?;
+                layer.set_payload(&sorted_ids, payloads);
+            }
+            for (field, dim, path, bytes) in named_bytes {
+                let decoded =
+                    crate::named::decode(path.as_ref(), &bytes, sorted_ids.len() as u64, dim)?;
+                let vectors = decoded
+                    .per_row()
+                    .into_iter()
+                    .map(|row| row.map(<[f32]>::to_vec))
+                    .collect();
+                layer.set_named(&sorted_ids, &field, vectors);
+            }
         }
         Ok(layer)
     })
     .await
 }
 
+/// Fetch and decode the listed segments (each with the sidecars `wanted`, if
+/// it has them) and overlay them oldest to newest: the sidecar-aware sibling
+/// of `segment::read_all_uncached`.
+#[allow(clippy::too_many_arguments)] // the handle's read settings and the sidecars wanted
+pub(crate) async fn read_all_with_sidecars(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    ids: &[String],
+    dim: usize,
+    budget: &ReadBudget,
+    policy: &FetchPolicy,
+    lane: Lane,
+    wanted: Wanted<'_>,
+) -> Result<Layer> {
+    use futures::stream::{self, StreamExt, TryStreamExt};
+    // Owned ids: a closure over `&String` is inferred as higher-ranked,
+    // which then fails "Send is not general enough" (see
+    // `segment::read_all`'s own comment on the same shape of fix).
+    stream::iter(ids.iter().cloned())
+        .map(|id| async move {
+            fetch_with_sidecars(store, namespace, &id, dim, budget, policy, lane, wanted).await
+        })
+        .buffered(FETCH_CONCURRENCY)
+        .try_fold(Layer::new(), |mut acc, segment| async move {
+            acc.overlay(segment);
+            Ok::<_, ItzmaError>(acc)
+        })
+        .await
+}
+
 /// Fetch and decode the listed segments (each with its sparse sidecar, if it
-/// has one) and overlay them oldest to newest — the sparse-aware sibling of
-/// `segment::read_all`, used by the query engine's unindexed-segment source.
+/// has one) and overlay them oldest to newest: the query engine's
+/// unindexed-segment source.
 pub(crate) async fn read_all_with_sparse(
     store: &dyn ObjectStore,
     namespace: &str,
@@ -573,20 +705,17 @@ pub(crate) async fn read_all_with_sparse(
     policy: &FetchPolicy,
     lane: Lane,
 ) -> Result<Layer> {
-    use futures::stream::{self, StreamExt, TryStreamExt};
-    // Owned ids: a closure over `&String` is inferred as higher-ranked,
-    // which then fails "Send is not general enough" (see
-    // `segment::read_all`'s own comment on the same shape of fix).
-    stream::iter(ids.iter().cloned())
-        .map(|id| async move {
-            fetch_with_sparse(store, namespace, &id, dim, budget, policy, lane).await
-        })
-        .buffered(FETCH_CONCURRENCY)
-        .try_fold(Layer::new(), |mut acc, segment| async move {
-            acc.overlay(segment);
-            Ok::<_, ItzmaError>(acc)
-        })
-        .await
+    read_all_with_sidecars(
+        store,
+        namespace,
+        ids,
+        dim,
+        budget,
+        policy,
+        lane,
+        Wanted::SPARSE,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -608,6 +737,8 @@ mod tests {
             vector: vec![0.0],
             attrs: None,
             sparse,
+            payload: None,
+            named: Default::default(),
         }
     }
 

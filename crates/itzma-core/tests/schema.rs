@@ -12,7 +12,8 @@ use itzma_core::manifest::{self, Manifest};
 use itzma_core::schema_object::schema_path;
 use itzma_core::wal::FORMAT_VERSION;
 use itzma_core::{
-    AttrSchema, AttrType, CompactionOptions, GcOptions, ItzmaError, Metric, Namespace, Schema,
+    AttrSchema, AttrType, ChunkIds, CompactionOptions, GcOptions, ItzmaError, Metric, Namespace,
+    Schema, VectorField,
 };
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -503,4 +504,246 @@ async fn recover_carries_the_attribute_schema_into_the_new_manifest() {
     assert_eq!(ns.schema(), &typed());
     let (m, _) = manifest::load(&*store, "docs").await.unwrap();
     assert_eq!(m.schema, typed());
+}
+
+fn chunked() -> Schema {
+    typed().with_chunks(ChunkIds::new('#', 4))
+}
+
+/// The chunk convention is in the manifest, in `schema.json` and on a
+/// reopened handle, and a namespace without one is stored as before.
+#[tokio::test]
+async fn a_chunk_convention_reaches_the_manifest_the_object_and_a_reopened_handle() {
+    for b in backends() {
+        let ns = Namespace::create(b.store.clone(), "docs", chunked())
+            .await
+            .unwrap();
+        assert_eq!(ns.schema().chunks, Some(ChunkIds::new('#', 4)));
+        let bytes = schema_bytes(&*b.store).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(r#""chunks":{"separator":"#),
+            "{}",
+            b.name
+        );
+        let (m, _) = manifest::load(&*b.store, "docs").await.unwrap();
+        assert_eq!(m.schema.chunks, Some(ChunkIds::new('#', 4)));
+        let reopened = Namespace::open(b.store.clone(), "docs").await.unwrap();
+        assert_eq!(reopened.schema(), &chunked());
+    }
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", typed())
+        .await
+        .unwrap();
+    let bytes = schema_bytes(&*store).await.unwrap();
+    assert!(!std::str::from_utf8(&bytes).unwrap().contains("chunks"));
+}
+
+#[tokio::test]
+async fn create_refuses_a_bad_chunk_convention_before_any_storage_call() {
+    let store = FaultyStore::new(common::memory());
+    store.reset_ops();
+    for bad in [
+        ChunkIds::new('#', 0),
+        ChunkIds::new('#', 10),
+        ChunkIds::new('3', 4),
+        ChunkIds::new('/', 4),
+        ChunkIds::new('\n', 4),
+    ] {
+        let err = Namespace::create(dynamic(&store), "docs", typed().with_chunks(bad))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, ItzmaError::InvalidSchema(_)),
+            "{bad:?}: {err:?}"
+        );
+    }
+    assert_eq!(store.ops(), 0);
+}
+
+#[tokio::test]
+async fn create_with_another_chunk_convention_is_namespace_exists() {
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", chunked())
+        .await
+        .unwrap();
+    for other in [
+        typed(),
+        typed().with_chunks(ChunkIds::new('#', 5)),
+        typed().with_chunks(ChunkIds::new('_', 4)),
+    ] {
+        let err = Namespace::create(store.clone(), "docs", other)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, ItzmaError::NamespaceExists(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_schema_object_whose_chunk_convention_differs_from_the_manifest() {
+    let store = common::memory();
+    manifest_only(&*store, chunked()).await;
+    store
+        .put(
+            &schema_path("docs"),
+            Bytes::from_static(
+                br#"{"format_version":2,"dim":3,"metric":"cosine","attrs":{"price":"number","tags":"set<string>"}}"#,
+            )
+            .into(),
+        )
+        .await
+        .unwrap();
+    let err = Namespace::open(store, "docs")
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, ItzmaError::CorruptManifest(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn open_heals_a_missing_schema_object_with_its_chunk_convention() {
+    let store = common::memory();
+    manifest_only(&*store, chunked()).await;
+    Namespace::open(store.clone(), "docs").await.unwrap();
+    let bytes = schema_bytes(&*store).await.unwrap();
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains(r#""chunks":{"separator":"#)
+    );
+}
+
+fn planned() -> Schema {
+    typed()
+        .with_vector_field("title", VectorField::new(2, Metric::Cosine))
+        .with_vector_field("body", VectorField::new(4, Metric::L2))
+}
+
+/// Named vector fields are in the manifest, in `schema.json` (format 4) and
+/// on a reopened handle, and a namespace without any is stored as before.
+#[tokio::test]
+async fn named_fields_reach_the_manifest_the_object_and_a_reopened_handle() {
+    for b in backends() {
+        let ns = Namespace::create(b.store.clone(), "docs", planned())
+            .await
+            .unwrap();
+        assert_eq!(ns.schema(), &planned());
+        let bytes = schema_bytes(&*b.store).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(r#""format_version":4"#), "{}: {text}", b.name);
+        assert!(
+            text.contains(r#""vector_fields":{"body":{"dim":4"#),
+            "{text}"
+        );
+        let (m, _) = manifest::load(&*b.store, "docs").await.unwrap();
+        assert_eq!(m.schema, planned());
+        let reopened = Namespace::open(b.store.clone(), "docs").await.unwrap();
+        assert_eq!(reopened.schema(), &planned());
+    }
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", typed())
+        .await
+        .unwrap();
+    let bytes = schema_bytes(&*store).await.unwrap();
+    assert!(
+        !std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("vector_fields")
+    );
+}
+
+#[tokio::test]
+async fn create_refuses_a_bad_field_declaration_before_any_storage_call() {
+    let store = FaultyStore::new(common::memory());
+    store.reset_ops();
+    let mut nine = typed();
+    for at in 0..9 {
+        nine = nine.with_vector_field(format!("f{at}"), VectorField::new(2, Metric::L2));
+    }
+    for bad in [
+        nine,
+        typed().with_vector_field("has space", VectorField::new(2, Metric::L2)),
+        typed().with_vector_field("", VectorField::new(2, Metric::L2)),
+        typed().with_vector_field("t", VectorField::new(0, Metric::L2)),
+    ] {
+        let err = Namespace::create(dynamic(&store), "docs", bad)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, ItzmaError::InvalidSchema(_)), "{err:?}");
+    }
+    assert_eq!(store.ops(), 0);
+}
+
+#[tokio::test]
+async fn open_refuses_a_manifest_whose_fields_differ_from_the_object() {
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", planned())
+        .await
+        .unwrap();
+    let (mut m, _) = manifest::load(&*store, "docs").await.unwrap();
+    m.schema = typed().with_vector_field("title", VectorField::new(3, Metric::L2));
+    store
+        .put(
+            &manifest::manifest_path("docs"),
+            serde_json::to_vec(&m).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let err = Namespace::open(store.clone(), "docs").await.err().unwrap();
+    assert!(matches!(err, ItzmaError::CorruptManifest(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn recover_restores_the_fields_from_schema_json() {
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", planned())
+        .await
+        .unwrap();
+    store
+        .delete(&manifest::manifest_path("docs"))
+        .await
+        .unwrap();
+    let (ns, _report) = Namespace::recover(store.clone(), "docs").await.unwrap();
+    assert_eq!(ns.schema(), &planned());
+    let (m, _) = manifest::load(&*store, "docs").await.unwrap();
+    assert_eq!(m.schema, planned());
+}
+
+#[tokio::test]
+async fn a_bad_named_vector_is_refused_before_any_storage_call() {
+    let store = FaultyStore::new(common::memory());
+    let ns = Namespace::create(dynamic(&store), "docs", planned())
+        .await
+        .unwrap();
+    let base = || {
+        let mut d = doc("a", &[1.0, 0.0, 0.0]);
+        d.attrs = Some(serde_json::json!({ "price": 1.0 }));
+        d
+    };
+    let mut wrong_dim = base();
+    wrong_dim.named.insert("title".into(), vec![1.0, 0.0, 0.0]);
+    let mut not_finite = base();
+    not_finite
+        .named
+        .insert("body".into(), vec![1.0, f32::INFINITY, 0.0, 0.0]);
+    let mut unknown = base();
+    unknown.named.insert("nope".into(), vec![1.0]);
+    let mut zero_cosine = base();
+    zero_cosine.named.insert("title".into(), vec![0.0, 0.0]);
+    store.reset_ops();
+    for bad in [wrong_dim, not_finite, unknown, zero_cosine] {
+        let err = ns.upsert(vec![bad]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ItzmaError::DimensionMismatch { .. } | ItzmaError::InvalidVector(_)
+            ),
+            "{err:?}"
+        );
+    }
+    assert_eq!(store.ops(), 0);
 }

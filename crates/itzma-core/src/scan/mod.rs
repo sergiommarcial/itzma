@@ -594,6 +594,8 @@ mod tests {
             vector: vec![0.0],
             attrs: None,
             sparse: None,
+            payload: None,
+            named: Default::default(),
         };
         ns.upsert(vec![doc]).await.expect("upsert");
         ns.compact(&crate::CompactionOptions::default())

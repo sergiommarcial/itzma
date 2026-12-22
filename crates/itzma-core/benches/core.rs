@@ -69,6 +69,8 @@ fn documents(rng: &mut Rng, first: usize, count: usize) -> Vec<Document> {
             vector: rng.vector(),
             attrs: None,
             sparse: None,
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -224,6 +226,8 @@ fn load_documents() -> Vec<Document> {
                 serde_json::json!({ "price": n as f64 / 4.0, "tag": format!("tag-{}", n % 50) }),
             ),
             sparse: None,
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -513,6 +517,8 @@ fn sparse_documents(rng: &mut Rng, first: usize, count: usize) -> Vec<Document> 
             vector: vec![0.0; SPARSE_DIM],
             attrs: None,
             sparse: Some(rng.sparse(DOC_TERMS)),
+            payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -644,6 +650,8 @@ async fn filter_segment(batches: usize) -> Namespace {
                 vector: vec![0.0; FILTER_DIM],
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -703,6 +711,8 @@ async fn filtered_query_segment_at(batches: usize, level: u32) -> Namespace {
                     vector: vec![x, x * 0.5, (n % 7) as f32, 1.0],
                     attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                     sparse: Some(vec![(1 + (n % 50) as u32, 1.0 + (n % 5) as f32)]),
+                    payload: None,
+                    named: Default::default(),
                 }
             })
             .collect();
@@ -763,6 +773,100 @@ fn filtered(c: &mut Criterion, rt: &Runtime) {
 
 /// Per-row cost of each distance, over 1,000 rows so the call
 /// overhead of criterion does not dominate. Throughput is rows.
+/// Context assembly and payloads: a segment of chunks (20 a parent,
+/// about 1 KiB of text each) with a dense index. `plain` is the dense query
+/// with no context, so what the context costs is on record; the `get` pair is
+/// ten neighbouring chunks with and without their payloads. 5,000 chunks
+/// under the once-each `cargo test --benches`, 100,000 under `cargo bench`.
+fn context(c: &mut Criterion, rt: &Runtime) {
+    use itzma_core::{ContextAssembly, GetOptions, SearchRequest};
+    let mut group = c.benchmark_group("context");
+    group.sample_size(20);
+    let namespace = OnceCell::new();
+    let probe = Rng(9).vector();
+    let tenant = Predicate::text("tenant", itzma_core::TextCompare::Eq, "a");
+    let requests = [
+        ("plain", SearchRequest::dense(probe.clone(), 10)),
+        (
+            "window2",
+            SearchRequest::dense(probe.clone(), 10).assembly(Some(ContextAssembly::new(2))),
+        ),
+        (
+            "window2_filtered",
+            SearchRequest::dense(probe, 10)
+                .filter(Some(tenant))
+                .assembly(Some(ContextAssembly::new(2))),
+        ),
+    ];
+    for (label, request) in requests {
+        group.throughput(Throughput::Elements(context_rows() as u64));
+        group.bench_function(format!("{label}/100k"), |b| {
+            let ns = namespace.get_or_init(|| rt.block_on(context_segment()));
+            b.to_async(rt)
+                .iter(|| async { black_box(ns.search(&request).await.expect("search")) });
+        });
+    }
+    let ids: Vec<String> = (0..10).map(|p| format!("doc-{:06}#{p:04}", 7)).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for (label, options) in [
+        ("get_plain", GetOptions::default()),
+        ("get_payload", GetOptions::default().payload(true)),
+    ] {
+        group.bench_function(format!("{label}/100k"), |b| {
+            let ns = namespace.get_or_init(|| rt.block_on(context_segment()));
+            b.to_async(rt)
+                .iter(|| async { black_box(ns.get(&ids, &options).await.expect("get")) });
+        });
+    }
+    group.finish();
+}
+
+/// The `context/` group's documents: 100,000 under `cargo bench`, 5,000 under
+/// the once-each `cargo test --benches`.
+fn context_rows() -> usize {
+    if std::env::args().any(|a| a == "--bench") {
+        100_000
+    } else {
+        5_000
+    }
+}
+
+/// The `context/` group's namespace: see [`context`].
+async fn context_segment() -> Namespace {
+    use itzma_core::ChunkIds;
+    let rows = context_rows();
+    let schema = Schema::new(DIM, Metric::L2)
+        .with_attrs(AttrSchema::new().field("tenant", AttrType::Text))
+        .with_chunks(ChunkIds::new('#', 4));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let ns = Namespace::create(store, "bench", schema)
+        .await
+        .expect("create");
+    let mut rng = Rng(0x00c0_47e7_5ee0_0001);
+    let text = "lorem ipsum dolor sit amet ".repeat(38);
+    for start in (0..rows).step_by(BATCH) {
+        let docs = (start..start + BATCH)
+            .map(|n| Document {
+                id: format!("doc-{:06}#{:04}", n / 20, n % 20),
+                vector: rng.vector(),
+                attrs: Some(serde_json::json!({ "tenant": if n % 7 == 0 { "b" } else { "a" } })),
+                sparse: None,
+                payload: Some(format!("chunk {n}: {text}").into_bytes().into()),
+                named: Default::default(),
+            })
+            .collect();
+        ns.upsert(docs).await.expect("upsert");
+    }
+    ns.compact(&CompactionOptions {
+        max_segments: 1,
+        max_segment_bytes: u64::MAX,
+    })
+    .await
+    .expect("compact");
+    ns.index(&IndexOptions::default()).await.expect("index");
+    ns
+}
+
 fn kernels(c: &mut Criterion) {
     const ROWS: usize = 1_000;
     let mut group = c.benchmark_group("kernels");
@@ -984,6 +1088,8 @@ async fn filter_segment_at(batches: usize, level: u32, segments: usize) -> Names
                 vector: vec![0.0; FILTER_DIM],
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1025,6 +1131,8 @@ async fn wide_segment_at(level: u32) -> Namespace {
                     "active": n % 2 == 0,
                 })),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1165,6 +1273,8 @@ async fn columnar_input(level: u32, parts: usize, fold: bool) -> Namespace {
                 vector: rng.vector(),
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1390,6 +1500,7 @@ fn benches(c: &mut Criterion) {
     sparse(c, &rt);
     filter(c, &rt);
     filtered(c, &rt);
+    context(c, &rt);
     columnar(c, &rt);
     decoded(c, &rt);
     gate(c, &rt);

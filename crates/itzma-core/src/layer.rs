@@ -28,7 +28,7 @@ use crate::wal::WalEntry;
 /// use itzma_core::layer::Layer;
 /// use itzma_core::{Document, WalOp};
 ///
-/// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None };
+/// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() };
 ///
 /// let mut older = Layer::new();
 /// older.apply(WalOp::Upsert(doc("a")));
@@ -117,6 +117,33 @@ impl Layer {
         for (id, sparse) in ids.iter().zip(vectors) {
             if let Some(doc) = self.docs.get_mut(id) {
                 doc.sparse = sparse;
+            }
+        }
+    }
+
+    /// Set the payload of each of `ids`' documents that this layer still
+    /// holds live, in order: [`set_sparse`](Self::set_sparse) for
+    /// `payload.bin`'s row-ordered values.
+    pub(crate) fn set_payload(&mut self, ids: &[String], payloads: Vec<Option<bytes::Bytes>>) {
+        for (id, payload) in ids.iter().zip(payloads) {
+            if let Some(doc) = self.docs.get_mut(id) {
+                doc.payload = payload;
+            }
+        }
+    }
+
+    /// Graft one named field's vectors onto the documents this layer holds
+    /// live, in order: `vec-<field>.bin`'s row-ordered values, the
+    /// way [`set_payload`](Self::set_payload) grafts payloads.
+    pub(crate) fn set_named(
+        &mut self,
+        ids: &[String],
+        field: &str,
+        vectors: Vec<Option<Vec<f32>>>,
+    ) {
+        for (id, vector) in ids.iter().zip(vectors) {
+            if let (Some(doc), Some(vector)) = (self.docs.get_mut(id), vector) {
+                doc.named.insert(field.to_owned(), vector);
             }
         }
     }
@@ -333,6 +360,8 @@ mod tests {
                 vector: vec![i as f32],
                 attrs: None,
                 sparse: None,
+                payload: None,
+                named: Default::default(),
             }));
         }
         let first: Vec<&str> = layer.docs().map(|d| d.id.as_str()).collect();
@@ -354,6 +383,8 @@ mod tests {
             vector: vec![v],
             attrs: None,
             sparse: None,
+            payload: None,
+            named: Default::default(),
         })
     }
 

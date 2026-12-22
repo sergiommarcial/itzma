@@ -781,6 +781,45 @@ async fn a_merge_whose_input_is_collected_while_it_reads_is_superseded() {
     }
 }
 
+/// A dead segment's directory goes whole, `payload.bin` with it, and the
+/// merged segment's own sidecar stays.
+#[tokio::test]
+async fn gc_removes_payload_bin_with_the_directory_of_a_dead_segment() {
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = Namespace::create(b.store.clone(), "docs", schema(1, Metric::L2))
+            .await
+            .unwrap();
+        for (n, id) in ["a", "b"].into_iter().enumerate() {
+            let mut d = doc(id, &[n as f32]);
+            d.payload = Some(format!("text of {id}").into_bytes().into());
+            ns.upsert(vec![d]).await.unwrap();
+            ns.compact(&ROOMY).await.unwrap();
+        }
+        ns.compact(&TIGHT).await.unwrap();
+        let keys = |snap: Snapshot| -> Vec<String> { snap.into_keys().collect() };
+        let before = keys(snapshot(&*b.store).await);
+        for old in [segment::segment_id(1, 1), segment::segment_id(2, 2)] {
+            assert!(
+                before.contains(&format!("docs/segments/{old}/payload.bin")),
+                "{old} has a payload.bin before gc"
+            );
+        }
+        let report = ns.gc(&NOW).await.unwrap();
+        assert_eq!(report.segments_deleted, 2);
+        let after = keys(snapshot(&*b.store).await);
+        let merged = segment::segment_id(1, 2);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|k| k.ends_with("/payload.bin"))
+                .collect::<Vec<_>>(),
+            [&format!("docs/segments/{merged}/payload.bin")]
+        );
+        assert_consistent(b.store.clone(), 1, Metric::L2).await;
+    }
+}
+
 #[tokio::test]
 async fn a_segment_collected_before_its_first_window_is_a_stale_read() {
     for b in cas_backends() {
@@ -821,5 +860,98 @@ async fn a_segment_collected_before_its_first_window_is_a_stale_read() {
             },
         );
         assert_eq!(ns.compact(&TIGHT).await.unwrap(), Compaction::Superseded);
+    }
+}
+
+/// The same for a segment's payload sidecar: a merge that finds `payload.bin`
+/// gone because another run collected its segment is superseded, not told
+/// the segment is damaged.
+#[tokio::test]
+async fn a_merge_whose_payload_sidecar_is_collected_while_it_reads_is_superseded() {
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let faulty = FaultyStore::new(b.store.clone());
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let ns = Namespace::create(store, "docs", schema(1, Metric::L2))
+            .await
+            .unwrap();
+        for (n, id) in ["a", "b"].into_iter().enumerate() {
+            let mut d = doc(id, &[n as f32]);
+            d.payload = Some(format!("text of {id}").into_bytes().into());
+            ns.upsert(vec![d]).await.unwrap();
+            ns.compact(&ROOMY).await.unwrap();
+        }
+        let raw = b.store.clone();
+        faulty.before_get(
+            &format!("{}/payload.bin", segment::segment_id(1, 1)),
+            async move {
+                let other = Namespace::open(raw.clone(), "docs").await.unwrap();
+                assert!(matches!(
+                    other.compact(&TIGHT).await.unwrap(),
+                    Compaction::Published { .. }
+                ));
+                for name in ["data.bin", "payload.bin"] {
+                    let path = Path::from(format!(
+                        "docs/segments/{}/{name}",
+                        segment::segment_id(1, 1)
+                    ));
+                    raw.delete(&path).await.unwrap();
+                }
+            },
+        );
+        assert_eq!(ns.compact(&TIGHT).await.unwrap(), Compaction::Superseded);
+    }
+}
+
+/// A segment collected under a `get` that wants its payloads is a stale
+/// read: the handle reloads and answers from the merged segment.
+#[tokio::test]
+async fn a_get_whose_segment_is_collected_under_it_answers_from_the_new_one() {
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let faulty = FaultyStore::new(b.store.clone());
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let ns = Namespace::create(store, "docs", schema(1, Metric::L2))
+            .await
+            .unwrap();
+        for (n, id) in ["a", "b"].into_iter().enumerate() {
+            let mut d = doc(id, &[n as f32]);
+            d.payload = Some(format!("text of {id}").into_bytes().into());
+            ns.upsert(vec![d]).await.unwrap();
+            ns.compact(&ROOMY).await.unwrap();
+        }
+        let raw = b.store.clone();
+        faulty.before_get(
+            &format!("{}/payload.bin", segment::segment_id(1, 1)),
+            async move {
+                let other = Namespace::open(raw.clone(), "docs").await.unwrap();
+                other.compact(&TIGHT).await.unwrap();
+                for name in ["data.bin", "payload.bin"] {
+                    let path = Path::from(format!(
+                        "docs/segments/{}/{name}",
+                        segment::segment_id(1, 1)
+                    ));
+                    raw.delete(&path).await.unwrap();
+                }
+            },
+        );
+        let got = ns
+            .get(
+                &["a", "b"],
+                &itzma_core::GetOptions::default().payload(true),
+            )
+            .await
+            .unwrap();
+        let payloads: Vec<&[u8]> = got
+            .records
+            .iter()
+            .map(|r| r.payload.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            payloads,
+            [&b"text of a"[..], &b"text of b"[..]],
+            "{}",
+            b.name
+        );
     }
 }

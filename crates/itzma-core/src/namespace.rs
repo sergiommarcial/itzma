@@ -10,12 +10,13 @@
 //! manifest is never cached, so this changes nothing about write-then-query
 //! visibility.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
 use object_store::ObjectStore;
 
 use crate::attr_index;
@@ -40,10 +41,12 @@ use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
 use crate::query::{self, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
+use crate::retrieval::batch::{self, MAX_BATCH};
+use crate::retrieval::context::{self, Budget, ContextAssembly, ParentContext, ParentSource};
 use crate::retrieval::diversity::{self, Bound};
 use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
 use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
-use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions};
+use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions, Record};
 use crate::retrieval::rank;
 use crate::retrieval::tally_store::{PathTally, TallyStore};
 use crate::retrieval::trace::Recorder;
@@ -52,7 +55,7 @@ use crate::retrieval::{
     SearchHit, SearchRequest, SearchResponse, Snapshot, SourceMatch, SourceSpec, TraceLevel,
     exhaustive, trace,
 };
-use crate::scan::{self, ScanOptions, ScanRange, ScanStream};
+use crate::scan::{self, AttrColumns, ScanOptions, ScanRange, ScanStream};
 use crate::schema_object;
 use crate::search::Hit;
 use crate::segment;
@@ -97,8 +100,8 @@ use crate::wal_codec;
 /// let ns = Namespace::create(store, "docs", Schema::new(2, Metric::L2)).await?;
 ///
 /// ns.upsert(vec![
-///     Document { id: "near".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None },
-///     Document { id: "far".into(), vector: vec![9.0, 9.0], attrs: None, sparse: None },
+///     Document { id: "near".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None, payload: None, named: Default::default() },
+///     Document { id: "far".into(), vector: vec![9.0, 9.0], attrs: None, sparse: None, payload: None, named: Default::default() },
 /// ])
 /// .await?;
 ///
@@ -187,7 +190,10 @@ impl Namespace {
     ///   `[a-z0-9_-]{1,64}`.
     /// - [`ItzmaError::InvalidSchema`] if `schema.dim == 0`, or the attribute
     ///   schema has more than 256 fields, a field name outside
-    ///   `[A-Za-z0-9_]{1,64}`, or is free-form.
+    ///   `[A-Za-z0-9_]{1,64}`, or is free-form, or its chunk id convention
+    ///   breaks a rule of [`ChunkIds::validate`](crate::ChunkIds::validate), or
+    ///   its named vector fields break a rule of
+    ///   [`Schema::check_vector_fields`](crate::Schema::check_vector_fields).
     /// - [`ItzmaError::NamespaceExists`] if the id is taken.
     /// - [`ItzmaError::UnsupportedFormat`] or [`ItzmaError::Serde`] if the id
     ///   has a schema object this build cannot read.
@@ -198,6 +204,10 @@ impl Namespace {
             return Err(ItzmaError::InvalidSchema("dim must be at least 1"));
         }
         schema.attrs.check_declaration()?;
+        if let Some(chunks) = &schema.chunks {
+            chunks.validate()?;
+        }
+        schema.check_vector_fields()?;
         if let Some(existing) = schema_object::read(&*store, id).await? {
             if existing != schema {
                 return Err(ItzmaError::NamespaceExists(id.to_string()));
@@ -242,6 +252,13 @@ impl Namespace {
         if manifest.schema.attrs.is_free_form() {
             return Err(ItzmaError::UnsupportedFormat { version: 1 });
         }
+        // The rules `create` checks hold for what another writer stored too:
+        // a field name outside them would flow into object keys.
+        manifest.schema.check_vector_fields().map_err(|_| {
+            ItzmaError::CorruptManifest(format!(
+                "namespace {id}: the named vector fields break the rules `create` checks"
+            ))
+        })?;
         schema_object::ensure(&*store, id, &manifest.schema).await?;
         Ok(Self::from_manifest(store, id, &manifest))
     }
@@ -298,6 +315,8 @@ impl Namespace {
         doc.validate_id()?;
         self.schema.validate(&doc.vector)?;
         doc.validate_sparse()?;
+        doc.validate_payload()?;
+        doc.validate_named(&self.schema)?;
         self.schema.attrs.validate(doc.attrs.as_ref())
     }
 
@@ -469,7 +488,7 @@ impl Namespace {
     /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2))
     ///     .await?
     ///     .with_staleness(Duration::from_secs(1));
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![0.0], attrs: None, sparse: None }])
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![0.0], attrs: None, sparse: None, payload: None, named: Default::default() }])
     ///     .await?;
     /// // The handle's own write is visible at once.
     /// assert_eq!(ns.query(&[0.0], 1).await?[0].id, "a");
@@ -569,7 +588,7 @@ impl Namespace {
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
     ///
-    /// let doc = |v: f32| Document { id: "a".into(), vector: vec![v], attrs: None, sparse: None };
+    /// let doc = |v: f32| Document { id: "a".into(), vector: vec![v], attrs: None, sparse: None, payload: None, named: Default::default() };
     /// assert_eq!(ns.upsert(vec![doc(1.0)]).await?, 1);
     /// assert_eq!(ns.upsert(vec![doc(5.0)]).await?, 2); // replaces "a"
     ///
@@ -618,7 +637,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
     ///
     /// ns.delete(vec!["a".into()]).await?;
     /// assert!(ns.query(&[1.0], 10).await?.is_empty());
@@ -673,7 +692,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// let batch = || vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }];
+    /// let batch = || vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() }];
     ///
     /// let seq = ns.upsert_keyed(&WriteKey::new("load-7/batch-1"), batch()).await?;
     ///
@@ -726,7 +745,7 @@ impl Namespace {
     pub async fn upsert_columns(&self, cols: &DocColumns) -> Result<u64> {
         cols.validate(&self.schema)?;
         let bytes = wal_codec::encode_columns(cols, wal::MAX_BODY_BYTES)?;
-        self.append_bytes(bytes, cols.has_sparse()).await
+        self.append_bytes(bytes, cols.extras()).await
     }
 
     /// Load a stream of columnar batches in bounded memory.
@@ -841,8 +860,7 @@ impl Namespace {
         write.validate()?;
         cols.validate(&self.schema)?;
         let object = wal_codec::encode_columns_keyed(cols, wal::MAX_BODY_BYTES, &write.key)?;
-        self.append_bytes_keyed(write, object, cols.has_sparse())
-            .await
+        self.append_bytes_keyed(write, object, cols.extras()).await
     }
 
     /// Remove documents by id under an idempotency key. The keyed form of
@@ -1029,7 +1047,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
     ///
     /// let options = CompactionOptions::default();
     /// let outcome = ns.compact(&options).await?;
@@ -1122,7 +1140,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(2, Metric::L2)).await?;
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None }]).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
     /// ns.compact(&CompactionOptions::default()).await?;
     ///
     /// // One document is under the default minimum, so nothing is indexed.
@@ -1137,6 +1155,17 @@ impl Namespace {
     /// ```
     pub async fn index(&self, options: &IndexOptions) -> Result<IndexReport> {
         options.validate()?;
+        let field = match &options.field {
+            Some(name) => Some((
+                name.as_str(),
+                *self
+                    .schema
+                    .vector_fields
+                    .get(name)
+                    .ok_or(ItzmaError::InvalidQuery("no such named vector field"))?,
+            )),
+            None => None,
+        };
         let manifest = self.load_manifest().await?;
         if manifest.segment_format < MIN_SEGMENT_FORMAT {
             return Err(ItzmaError::SegmentFormatTooOld {
@@ -1146,18 +1175,40 @@ impl Namespace {
         }
         let mut report = IndexReport::default();
         for id in &manifest.live_segments {
-            let outcome = indexer::index_segment(
-                &*self.store,
-                &self.id,
-                self.schema.dim,
-                self.schema.metric,
-                id,
-                manifest.indexes.get(id),
-                options,
-                self.read_budget,
-                &self.read_policy,
-            )
-            .await;
+            let outcome = match field {
+                None => {
+                    indexer::index_segment(
+                        &*self.store,
+                        &self.id,
+                        self.schema.dim,
+                        self.schema.metric,
+                        id,
+                        manifest.indexes.get(id),
+                        options,
+                        self.read_budget,
+                        &self.read_policy,
+                    )
+                    .await
+                }
+                Some((name, vector_field)) => {
+                    indexer::index_named_segment(
+                        &*self.store,
+                        &self.id,
+                        name,
+                        vector_field,
+                        id,
+                        manifest.named_indexes.get(name).and_then(|by| by.get(id)),
+                        manifest
+                            .named_segments
+                            .get(name)
+                            .is_some_and(|segments| segments.contains(id)),
+                        options,
+                        self.read_budget,
+                        &self.read_policy,
+                    )
+                    .await
+                }
+            };
             let outcome = match outcome {
                 // The segment is gone because a merge and a collection ran
                 // after the manifest was loaded. If the manifest has not
@@ -1224,6 +1275,8 @@ impl Namespace {
     ///     vector: vec![1.0],
     ///     attrs: None,
     ///     sparse: Some(vec![(7, 0.5)]),
+    ///     payload: None,
+    ///     named: Default::default(),
     /// }])
     /// .await?;
     /// ns.compact(&CompactionOptions::default()).await?;
@@ -1299,6 +1352,8 @@ impl Namespace {
     ///     vector: vec![1.0],
     ///     attrs: Some(serde_json::json!({"price": 9.0})),
     ///     sparse: None,
+    ///     payload: None,
+    ///     named: Default::default(),
     /// }])
     /// .await?;
     /// ns.compact(&CompactionOptions::default()).await?;
@@ -1412,7 +1467,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None };
+    /// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() };
     ///
     /// // Two folds, then a merge that replaces both segments.
     /// let tight = CompactionOptions { max_segments: 1, max_segment_bytes: itzma_core::compaction::DEFAULT_MAX_SEGMENT_BYTES };
@@ -1479,7 +1534,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None };
+    /// let doc = |id: &str| Document { id: id.into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() };
     ///
     /// // Fold once the tail has two objects.
     /// let options = MaintenanceOptions {
@@ -1545,9 +1600,7 @@ impl Namespace {
     /// checked before anything is written; a plain batch never reads the
     /// level.
     async fn append(&self, ops: Vec<WalOp>) -> Result<u64> {
-        if has_sparse(&ops) {
-            self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
-        }
+        self.ensure_extras(extras_of(&ops)).await?;
         let hint = self.next_seq.load(Ordering::Relaxed);
         let seq = wal::append(&*self.store, &self.id, hint, ops).await?;
         self.next_seq.fetch_max(seq + 1, Ordering::Relaxed);
@@ -1555,11 +1608,13 @@ impl Namespace {
     }
 
     /// Commit an object `wal_codec` already encoded, with [`append`]'s level
-    /// check (`sparse`: the object has a sparse column) and hint bookkeeping.
-    pub(crate) async fn append_bytes(&self, bytes: bytes::Bytes, sparse: bool) -> Result<u64> {
-        if sparse {
-            self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
-        }
+    /// check (`extras`: the columns the object has) and hint bookkeeping.
+    pub(crate) async fn append_bytes(
+        &self,
+        bytes: bytes::Bytes,
+        extras: wal_codec::Extras,
+    ) -> Result<u64> {
+        self.ensure_extras(extras).await?;
         let hint = self.next_seq.load(Ordering::Relaxed);
         let seq = wal::put_encoded(&*self.store, &self.id, hint, bytes).await?;
         self.next_seq.fetch_max(seq + 1, Ordering::Relaxed);
@@ -1572,13 +1627,11 @@ impl Namespace {
         &self,
         write: &WriteKey,
         object: wal_codec::Keyed,
-        sparse: bool,
+        extras: wal_codec::Extras,
     ) -> Result<u64> {
         write.validate()?;
         self.ensure_wal_level(wal::KEYED_FORMAT_VERSION).await?;
-        if sparse {
-            self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
-        }
+        self.ensure_extras(extras).await?;
         let hint = self.next_seq.load(Ordering::Relaxed);
         let seq = wal::put_encoded_keyed(&*self.store, &self.id, hint, write, object).await?;
         self.next_seq.fetch_max(seq + 1, Ordering::Relaxed);
@@ -1594,13 +1647,27 @@ impl Namespace {
             return Err(ItzmaError::EmptyBatch);
         }
         self.ensure_wal_level(wal::KEYED_FORMAT_VERSION).await?;
-        if has_sparse(&ops) {
-            self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
-        }
+        self.ensure_extras(extras_of(&ops)).await?;
         let hint = self.next_seq.load(Ordering::Relaxed);
         let seq = wal::append_keyed(&*self.store, &self.id, hint, write, ops).await?;
         self.next_seq.fetch_max(seq + 1, Ordering::Relaxed);
         Ok(seq)
+    }
+
+    /// Check the levels a batch's extra columns need: sparse, payload and
+    /// named vectors. A plain batch reads nothing.
+    async fn ensure_extras(&self, extras: wal_codec::Extras) -> Result<()> {
+        if extras.sparse {
+            self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
+        }
+        if extras.payload {
+            self.ensure_wal_level(wal::PAYLOAD_FORMAT_VERSION).await?;
+        }
+        if extras.named {
+            self.ensure_wal_level(wal::NAMED_VECTORS_FORMAT_VERSION)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Check that the namespace's WAL format is at least `need`. A handle
@@ -1697,6 +1764,8 @@ impl Namespace {
     ///     vector: v.to_vec(),
     ///     attrs: Some(serde_json::json!({ "label": id })),
     ///     sparse: None,
+    ///     payload: None,
+    ///     named: Default::default(),
     /// };
     /// ns.upsert(vec![doc("east", [1.0, 0.0]), doc("north", [0.0, 1.0])]).await?;
     ///
@@ -1765,7 +1834,7 @@ impl Namespace {
     ///
     /// let store = Arc::new(InMemory::new());
     /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
     ///
     /// let exact = QueryOptions::default().exact(true);
     /// assert_eq!(ns.query(&[0.0], 1).await?, ns.query_with(&[0.0], 1, &exact).await?);
@@ -1787,6 +1856,7 @@ impl Namespace {
         loop {
             let outcome = self
                 .query_once(
+                    None,
                     vector,
                     top_k,
                     options,
@@ -1810,6 +1880,7 @@ impl Namespace {
     /// with no index it can search).
     async fn query_once(
         &self,
+        field: Option<(&str, crate::document::VectorField)>,
         vector: &[f32],
         top_k: usize,
         options: &QueryOptions,
@@ -1817,11 +1888,19 @@ impl Namespace {
         tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
     ) -> Result<Vec<Hit>> {
         let decoded = self.decoded();
+        // A named field is compared by its own dimension and metric, and
+        // `data.bin` is still read with the default vector's.
+        let (name, dim, metric) = match field {
+            Some((name, f)) => (Some(name), f.dim, f.metric),
+            None => (None, self.schema.dim, self.schema.metric),
+        };
         let q = query::Query {
             store: read.store,
             namespace: &self.id,
-            dim: self.schema.dim,
-            metric: self.schema.metric,
+            dim,
+            metric,
+            field: name,
+            seg_dim: self.schema.dim,
             vector,
             top_k,
             options,
@@ -1893,6 +1972,8 @@ impl Namespace {
     ///     vector: vec![0.0],
     ///     attrs: None,
     ///     sparse: Some(terms),
+    ///     payload: None,
+    ///     named: Default::default(),
     /// };
     /// ns.upsert(vec![doc("cats", vec![(1, 2.0), (2, 1.0)]), doc("dogs", vec![(3, 2.0)])]).await?;
     ///
@@ -1979,7 +2060,23 @@ impl Namespace {
     /// # }
     /// ```
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        let mut response = self.search_checked(request).await?;
+        request.stamp_labels(&mut response);
+        Ok(response)
+    }
+
+    async fn search_checked(&self, request: &SearchRequest) -> Result<SearchResponse> {
         request.check(&self.schema)?;
+        if request
+            .sources
+            .iter()
+            .any(|source| matches!(source, SourceSpec::Named(_)))
+        {
+            // A namespace below the named vector level cannot hold the
+            // sidecars; refuse before reading anything.
+            self.ensure_wal_level(wal::NAMED_VECTORS_FORMAT_VERSION)
+                .await?;
+        }
         if request.fused() || request.ranked() {
             return self.search_hybrid(request).await;
         }
@@ -2055,7 +2152,146 @@ impl Namespace {
             group_counts: Vec::new(),
             truncated: None,
             rounds: 0,
+            context: Vec::new(),
+            parent_snapshot: None,
+            truncated_sources: Vec::new(),
         })
+    }
+
+    /// Run several searches on one snapshot, sharing their reads.
+    ///
+    /// Every request is answered as [`search`](Self::search) would answer it
+    /// on the state the batch starts from: one manifest and one WAL tail, so
+    /// every response carries the same [`Snapshot`]. A write
+    /// that lands while the batch runs is not seen by any member. Members run
+    /// concurrently and identical fetches (the same object and range) go to
+    /// the store once; each member's own read budget and trace stay its own.
+    ///
+    /// The result has one entry per request, in order. A request that is
+    /// invalid, or fails for any reason, gets its own `Err` and the others
+    /// still run.
+    ///
+    /// # Errors
+    ///
+    /// The whole call fails, before any read, for an empty batch or one over
+    /// [`MAX_BATCH`] requests, and on a failed manifest read.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() -> itzma_core::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use itzma_core::{Document, Metric, Namespace, Schema, SearchRequest};
+    /// use object_store::memory::InMemory;
+    ///
+    /// let store = Arc::new(InMemory::new());
+    /// let ns = Namespace::create(store, "docs", Schema::new(1, Metric::L2)).await?;
+    /// let doc = |id: &str, x: f32| Document { id: id.into(), vector: vec![x], attrs: None, sparse: None, payload: None, named: Default::default() };
+    /// ns.upsert(vec![doc("a", 1.0), doc("b", 3.0)]).await?;
+    ///
+    /// let answers = ns
+    ///     .search_batch(&[
+    ///         SearchRequest::dense(vec![0.0], 1),
+    ///         SearchRequest::dense(vec![4.0], 1),
+    ///     ])
+    ///     .await?;
+    /// assert_eq!(answers[0].as_ref().unwrap().hits[0].id, "a");
+    /// assert_eq!(answers[1].as_ref().unwrap().hits[0].id, "b");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn search_batch(
+        &self,
+        requests: &[SearchRequest],
+    ) -> Result<Vec<Result<SearchResponse>>> {
+        if requests.is_empty() {
+            return Err(ItzmaError::InvalidQuery("a batch needs a request"));
+        }
+        if requests.len() > MAX_BATCH {
+            return Err(ItzmaError::InvalidQuery(
+                "a batch holds at most 256 requests",
+            ));
+        }
+        let mut results: Vec<Option<Result<SearchResponse>>> =
+            requests.iter().map(|_| None).collect();
+        let mut attempt = 1;
+        // The plan and the tail are read under a budget of their own, renewed
+        // for each attempt as a single search renews its.
+        let mut budget = ReadBudget::new(self.read_budget);
+        let mut plan = self.views.plan(&self.reader(&budget)).await?;
+        loop {
+            let views = match self.views.tail_state(&self.reader(&budget), &plan).await {
+                Ok(tail) => view::Views::pinned_to(&plan, tail),
+                // A fence or a missing object under the manifest just
+                // loaded: the batch was behind. Plan again, or fail with
+                // it when the manifest has not moved.
+                Err(err) if is_stale_read(&err) && attempt < MAX_READ_ATTEMPTS => {
+                    budget = ReadBudget::new(self.read_budget);
+                    match self.views.moved(&self.reader(&budget), &plan).await? {
+                        Some(fresh) => {
+                            plan = fresh;
+                            attempt += 1;
+                            continue;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            let fork = self.batch_fork(views);
+            let ran: Vec<(usize, Result<SearchResponse>)> =
+                futures::stream::iter(0..requests.len())
+                    .map(|at| {
+                        let fork = &fork;
+                        async move { (at, fork.search(&requests[at]).await) }
+                    })
+                    .buffer_unordered(batch::BATCH_PARALLEL)
+                    .collect()
+                    .await;
+            for (at, result) in ran {
+                results[at] = Some(result);
+            }
+            let stale = results
+                .iter()
+                .flatten()
+                .any(|r| r.as_ref().is_err_and(is_stale_read));
+            if !stale || attempt >= MAX_READ_ATTEMPTS {
+                break;
+            }
+            // A stale read in any member moves the whole batch together; an
+            // unchanged manifest means the object really is missing.
+            budget = ReadBudget::new(self.read_budget);
+            match self.views.moved(&self.reader(&budget), &plan).await? {
+                Some(fresh) => plan = fresh,
+                None => break,
+            }
+            attempt += 1;
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// A handle for one attempt of a batch: this one's settings, the views
+    /// the batch pinned, and a store that shares identical reads.
+    fn batch_fork(&self, views: view::Views) -> Namespace {
+        Namespace {
+            store: Arc::clone(&self.store),
+            query_store: Arc::new(batch::BatchStore::new(Arc::clone(&self.query_store))),
+            id: self.id.clone(),
+            schema: self.schema.clone(),
+            // Nothing written by this handle is read through the fork's own
+            // hint: the pinned tail is the state the batch answers from.
+            next_seq: AtomicU64::new(1),
+            wal_level: AtomicU32::new(self.wal_level.load(Ordering::Relaxed)),
+            read_budget: self.read_budget,
+            fetch_policy: self.fetch_policy,
+            read_policy: self.read_policy,
+            cached: self.cached,
+            upload: Uploader::default(),
+            decoded_cache: self.decoded_cache.clone(),
+            views,
+        }
     }
 
     /// A `search` whose source is a lookup: the lookup's records in its
@@ -2100,6 +2336,7 @@ impl Namespace {
                         source: 0,
                         raw: None,
                         rank: hits.len() as u32 + 1,
+                        label: None,
                     }],
                     attrs: record.attrs,
                     geo_distance_m: None,
@@ -2157,6 +2394,9 @@ impl Namespace {
             group_counts: Vec::new(),
             truncated: None,
             rounds: 0,
+            context: Vec::new(),
+            parent_snapshot: None,
+            truncated_sources: Vec::new(),
         })
     }
 
@@ -2222,7 +2462,35 @@ impl Namespace {
             })
             .collect();
         let (rounds, bound) = (gathered.rounds, gathered.bound);
+        let (context, parent_snapshot) = match gathered.context.take() {
+            Some(built) => {
+                rank_trace.context = Some(trace::ContextRecord {
+                    placed: built.placed as u64,
+                    dropped: built
+                        .dropped
+                        .into_iter()
+                        .map(|(id, why)| {
+                            let reason = match why {
+                                // Hidden and absent are one reason to the trace.
+                                context::Dropped::Restricted | context::Dropped::Missing => {
+                                    trace::DropReason::Missing
+                                }
+                                context::Dropped::OverBudget => trace::DropReason::OverBudget,
+                            };
+                            (id, reason)
+                        })
+                        .collect(),
+                });
+                (built.parents, built.parent_snapshot)
+            }
+            None => (Vec::new(), None),
+        };
         let Gathered { lists, .. } = gathered;
+        let truncated_sources: Vec<usize> = lists
+            .iter()
+            .enumerate()
+            .filter_map(|(at, list)| list.truncated.then_some(at))
+            .collect();
         // The request as its last round ran it, for the trace's replay.
         let deeper = request.at_round(rounds);
         if let Some(geo) = &request.geo_distance {
@@ -2266,6 +2534,9 @@ impl Namespace {
             group_counts,
             truncated: bound,
             rounds,
+            context,
+            parent_snapshot,
+            truncated_sources,
         })
     }
 
@@ -2337,6 +2608,13 @@ impl Namespace {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Arc<Layer>>>,
     {
+        // One scope per capped source, kept across rounds: a source's
+        // `max_bytes` is for the whole request, not for each round.
+        let scopes: Vec<Option<ReadBudget>> = request
+            .sources
+            .iter()
+            .map(|source| source.max_bytes().map(|cap| budget.scoped(cap)))
+            .collect();
         let mut round = 0u32;
         loop {
             if round > 0 {
@@ -2344,11 +2622,13 @@ impl Namespace {
             }
             let deeper = request.at_round(round);
             let mut gathered = self
-                .hybrid_once(&deeper, manifest, tail, budget, tracings)
+                .hybrid_once(&deeper, manifest, tail, budget, &scopes, tracings)
                 .await?;
             gathered.rounds = round;
             let Some(diversity) = &request.diversity else {
-                return Ok(gathered);
+                return self
+                    .attach_context(request, now, manifest, tail, budget, tracings, gathered)
+                    .await;
             };
             if request.top_k == 0 {
                 return Ok(gathered);
@@ -2364,6 +2644,7 @@ impl Namespace {
                 let open: Vec<usize> = (0..request.sources.len())
                     .filter(|&at| {
                         gathered.lists[at].hits.len() >= request.depth_in_round(at, round)
+                            && !gathered.lists[at].truncated
                             && !request.sources[at].past_threshold(&gathered.lists[at])
                     })
                     .collect();
@@ -2383,7 +2664,9 @@ impl Namespace {
             if let Some(bound) = stop {
                 gathered.bound = bound;
                 gathered.finished = Some(finished);
-                return Ok(gathered);
+                return self
+                    .attach_context(request, now, manifest, tail, budget, tracings, gathered)
+                    .await;
             }
             round += 1;
         }
@@ -2397,6 +2680,7 @@ impl Namespace {
         manifest: &Manifest,
         tail: &SharedTail<F>,
         budget: &ReadBudget,
+        scopes: &[Option<ReadBudget>],
         tracings: Option<&[Tracing<'_>]>,
     ) -> Result<Gathered>
     where
@@ -2415,7 +2699,7 @@ impl Namespace {
                     at,
                     manifest,
                     tail.get(),
-                    budget,
+                    scopes[at].as_ref().unwrap_or(budget),
                     tracings.map(|t| &t[at]),
                 )
             }))
@@ -2448,6 +2732,251 @@ impl Namespace {
             pins,
             vectors,
             ..Gathered::default()
+        })
+    }
+
+    /// Build the request's context from the page, if it asked for one, on the
+    /// attempt's own manifest and tail and its one budget. The page
+    /// is ranked here when expansion did not already do it, so the context is
+    /// built around exactly the hits the response returns.
+    #[allow(clippy::too_many_arguments)] // the attempt's manifest, tail, budget and tracing
+    async fn attach_context<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+        mut gathered: Gathered,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let Some(assembly) = &request.assembly else {
+            return Ok(gathered);
+        };
+        if request.top_k == 0 {
+            return Ok(gathered);
+        }
+        let finished = match gathered.finished.take() {
+            Some(finished) => finished,
+            None => finish::finish(request, self.schema.metric, now, &gathered),
+        };
+        let built = self
+            .context_once(
+                request,
+                assembly,
+                &finished.hits,
+                manifest,
+                tail,
+                budget,
+                tracings.and_then(<[Tracing<'_>]>::first),
+            )
+            .await?;
+        gathered.finished = Some(finished);
+        gathered.context = Some(built);
+        Ok(gathered)
+    }
+
+    /// The context around `hits`: group by parent, expand, fetch what the
+    /// windows want in one planned read, keep what the request's filter lets
+    /// through, fill the budget, cut the windows and attach the parents.
+    #[allow(clippy::too_many_arguments)] // the attempt's manifest, tail, budget and tracing
+    async fn context_once<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        assembly: &ContextAssembly,
+        hits: &[SearchHit],
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+    ) -> Result<context::Built>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let chunks = self.schema.chunks.as_ref();
+        let page: Vec<context::PageHit> = hits
+            .iter()
+            .enumerate()
+            .map(|(at, hit)| context::PageHit {
+                id: hit.id.clone(),
+                rank: at as u32 + 1,
+                score: hit.score.unwrap_or(0.0),
+            })
+            .collect();
+        let plan = context::plan(&page, chunks, assembly.window);
+        let matched: HashSet<&str> = plan
+            .parents
+            .iter()
+            .flat_map(|parent| parent.matched.values().map(|(id, _)| id.as_str()))
+            .collect();
+        let same_parents: BTreeSet<String> = if assembly.parents == ParentSource::SameNamespace {
+            plan.parents
+                .iter()
+                .filter(|parent| parent.chunked)
+                .map(|parent| parent.parent_id.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        // Everything this namespace holds that the context needs, read once:
+        // the page's own chunks, their neighbours and the parents' records.
+        let mut ids: BTreeSet<String> = context::wanted_ids(&plan, chunks).into_iter().collect();
+        ids.extend(matched.iter().map(|id| (*id).to_owned()));
+        ids.extend(same_parents.iter().cloned());
+        let limits = assembly
+            .budget
+            .as_ref()
+            .map(Budget::limits)
+            .unwrap_or_default();
+        let units_field = assembly
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.max_units.as_ref())
+            .map(|units| units.field.as_str());
+        // Attributes are read in full when the filter or the unit budget
+        // needs them, whatever the response carries; payload bytes when they
+        // are returned or counted.
+        let need_attrs = request.filter.is_some()
+            || units_field.is_some()
+            || assembly.hydrate.attrs != AttrColumns::None;
+        let options = GetOptions {
+            attrs: if need_attrs {
+                AttrColumns::All
+            } else {
+                AttrColumns::None
+            },
+            vectors: assembly.hydrate.vectors,
+            payload: assembly.hydrate.payload || limits.bytes.is_some(),
+            ..GetOptions::default()
+        };
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let found = get::run_wanted(&open, manifest, tail.get(), &get::Wanted::Ids(&ids)).await?;
+        let passes = |attrs: Option<&serde_json::Value>| {
+            request
+                .filter
+                .as_ref()
+                .is_none_or(|filter| filter.matches(attrs))
+        };
+        let mut fetched: HashMap<String, context::Fetched> = HashMap::new();
+        let mut same_records: HashMap<String, Record> = HashMap::new();
+        for (id, found) in found {
+            match found {
+                get::Found::Missing => {
+                    fetched.insert(id, context::Fetched::Missing);
+                }
+                get::Found::Doc(record) => {
+                    let is_match = matched.contains(id.as_str());
+                    // A record can be both: a hit that is the parent of
+                    // another hit's chunks is its own context and their
+                    // parent record.
+                    if same_parents.contains(&id) && passes(record.attrs.as_ref()) {
+                        same_records.insert(
+                            id.clone(),
+                            context::parent_record(record.clone(), &assembly.hydrate),
+                        );
+                    }
+                    if is_match {
+                        // A hit is eligible by construction.
+                        fetched.insert(
+                            id,
+                            context::Fetched::Admitted(context::chunk_info(
+                                record,
+                                &assembly.hydrate,
+                                units_field,
+                            )),
+                        );
+                    } else {
+                        // A neighbour has to pass the filter. A record that is
+                        // only a parent is never looked up as a chunk, so its
+                        // entry here costs nothing.
+                        let entry = if passes(record.attrs.as_ref()) {
+                            context::Fetched::Admitted(context::chunk_info(
+                                record,
+                                &assembly.hydrate,
+                                units_field,
+                            ))
+                        } else {
+                            context::Fetched::Restricted
+                        };
+                        fetched.insert(id, entry);
+                    }
+                }
+            }
+        }
+        let assembled = context::assemble(&plan, chunks, &fetched, limits);
+
+        let mut parent_snapshot = None;
+        let mut other_records: HashMap<String, Record> = HashMap::new();
+        if assembly.parents == ParentSource::Namespace {
+            if let Some(handle) = &assembly.parent_namespace {
+                let wanted: Vec<&str> = assembled
+                    .parents
+                    .iter()
+                    .filter(|parent| parent.chunked)
+                    .map(|parent| parent.parent_id.as_str())
+                    .collect();
+                if !wanted.is_empty() {
+                    // Its own handle's read budget bounds the read.
+                    let options = GetOptions {
+                        attrs: AttrColumns::All,
+                        vectors: assembly.hydrate.vectors,
+                        payload: assembly.hydrate.payload,
+                        ..GetOptions::default()
+                    };
+                    let got = handle.0.get(&wanted, &options).await?;
+                    parent_snapshot = Some(got.snapshot);
+                    other_records = got
+                        .records
+                        .into_iter()
+                        .filter(|record| passes(record.attrs.as_ref()))
+                        .map(|record| {
+                            (
+                                record.id.clone(),
+                                context::parent_record(record, &assembly.hydrate),
+                            )
+                        })
+                        .collect();
+                }
+            }
+        }
+        let parents = assembled
+            .parents
+            .into_iter()
+            .map(|parent| {
+                let record = if parent.chunked {
+                    same_records
+                        .remove(&parent.parent_id)
+                        .or_else(|| other_records.remove(&parent.parent_id))
+                } else {
+                    None
+                };
+                ParentContext {
+                    parent_id: parent.parent_id,
+                    parent: record,
+                    best_rank: parent.best_rank,
+                    windows: parent.windows,
+                }
+            })
+            .collect();
+        Ok(context::Built {
+            parents,
+            parent_snapshot,
+            placed: assembled.placed,
+            dropped: assembled.dropped,
         })
     }
 
@@ -2631,10 +3160,42 @@ impl Namespace {
                     .exact(dense.exact)
                     .filter(request.filter.clone());
                 let hits = self
-                    .query_once(&dense.vector, depth, &options, &read, tail)
+                    .query_once(None, &dense.vector, depth, &options, &read, tail)
                     .await?;
                 Ok(SourceList {
                     kind: SourceKind::Dense,
+                    truncated: budget.truncated(),
+                    hits: hits
+                        .into_iter()
+                        .map(|hit| ListedHit {
+                            id: hit.id,
+                            raw: Some(hit.distance),
+                            attrs: hit.attrs,
+                        })
+                        .collect(),
+                })
+            }
+            SourceSpec::Named(named) => {
+                let depth = request.depth_of(at);
+                let options = QueryOptions::default()
+                    .rerank(named.rerank)
+                    .nprobe(named.nprobe)
+                    .exact(named.exact)
+                    .filter(request.filter.clone());
+                let field = self.vector_field(&named.field)?;
+                let hits = self
+                    .query_once(
+                        Some((named.field.as_str(), field)),
+                        &named.vector,
+                        depth,
+                        &options,
+                        &read,
+                        tail,
+                    )
+                    .await?;
+                Ok(SourceList {
+                    kind: SourceKind::Dense,
+                    truncated: budget.truncated(),
                     hits: hits
                         .into_iter()
                         .map(|hit| ListedHit {
@@ -2653,6 +3214,7 @@ impl Namespace {
                     .await?;
                 Ok(SourceList {
                     kind: SourceKind::Sparse,
+                    truncated: budget.truncated(),
                     // The engine's distance is the negated dot product.
                     hits: hits
                         .into_iter()
@@ -2743,6 +3305,7 @@ impl Namespace {
         }
         Ok(SourceList {
             kind: SourceKind::Lookup,
+            truncated: false,
             hits,
         })
     }
@@ -2769,6 +3332,7 @@ impl Namespace {
                 SourceSpec::Dense(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Sparse(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Lookup(_) => (None, 0),
+                SourceSpec::Named(_) => (Some(self.scorer_of(source)?), 0),
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -2855,6 +3419,7 @@ impl Namespace {
                         } else {
                             SourceKind::Dense
                         },
+                        truncated: false,
                         hits: hits
                             .into_iter()
                             .map(|hit| ListedHit {
@@ -2869,6 +3434,15 @@ impl Namespace {
             });
         }
         Ok(lists)
+    }
+
+    /// The declared named vector field `name`.
+    fn vector_field(&self, name: &str) -> Result<crate::document::VectorField> {
+        self.schema
+            .vector_fields
+            .get(name)
+            .copied()
+            .ok_or(ItzmaError::InvalidVector("unknown named vector field"))
     }
 
     /// How an exhaustive search scores a dense or sparse `source`.
@@ -2886,6 +3460,11 @@ impl Namespace {
             SourceSpec::Lookup(_) => {
                 return Err(ItzmaError::InvalidQuery(
                     "a lookup source has no exhaustive scan",
+                ));
+            }
+            SourceSpec::Named(_) => {
+                return Err(ItzmaError::InvalidQuery(
+                    "an exhaustive search of a named vector source is not built yet",
                 ));
             }
         }))
@@ -2909,6 +3488,11 @@ impl Namespace {
                 }
                 SourceSpec::Lookup(_) => {
                     return Err(ItzmaError::InvalidQuery("lookup is already exact"));
+                }
+                SourceSpec::Named(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "an exhaustive search of a named vector source is not built yet",
+                    ));
                 }
             });
             let open = scan::merge::Open {
@@ -2950,7 +3534,7 @@ impl Namespace {
                     .nprobe(source.nprobe)
                     .exact(source.exact)
                     .filter(request.filter.clone());
-                self.query_once(&source.vector, request.top_k, &options, read, tail)
+                self.query_once(None, &source.vector, request.top_k, &options, read, tail)
                     .await
             }
             SourceSpec::Sparse(source) => {
@@ -2958,7 +3542,9 @@ impl Namespace {
                 self.sparse_once(&source.vector, request.top_k, &options, read, tail)
                     .await
             }
-            SourceSpec::Lookup(_) => Err(ItzmaError::InvalidQuery("lookup uses its own read plan")),
+            SourceSpec::Lookup(_) | SourceSpec::Named(_) => Err(ItzmaError::InvalidQuery(
+                "this source runs through a hybrid search",
+            )),
         }
     }
 
@@ -2990,7 +3576,7 @@ impl Namespace {
     /// use object_store::memory::InMemory;
     ///
     /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2)).await?;
-    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None }]).await?;
+    /// ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
     /// let got = ns.get(&["a", "b"], &GetOptions::default()).await?;
     /// assert_eq!(got.records[0].id, "a");
     /// assert_eq!(got.missing, ["b"]);
@@ -3184,6 +3770,8 @@ impl Namespace {
     ///     vector: vec![0.0],
     ///     attrs: Some(serde_json::json!({ "price": price })),
     ///     sparse: None,
+    ///     payload: None,
+    ///     named: Default::default(),
     /// };
     /// ns.upsert(vec![item("a", 5.0), item("b", 50.0), item("c", 12.0)]).await?;
     ///
@@ -3267,7 +3855,7 @@ impl Namespace {
     ///
     /// Before any storage call: [`ItzmaError::InvalidQuery`] for a
     /// `batch_rows` outside 1 to [`MAX_SCAN_BATCH_ROWS`](crate::scan::MAX_SCAN_BATCH_ROWS),
-    /// or a filter or [`AttrColumns::Fields`](crate::scan::AttrColumns::Fields)
+    /// or a filter or [`AttrColumns::Fields`]
     /// on a namespace without an attribute schema; [`ItzmaError::UnknownAttr`]
     /// and [`ItzmaError::AttrTypeMismatch`] for a filter or a field the schema
     /// does not have. As stream items, ending the stream: the errors of
@@ -3284,7 +3872,7 @@ impl Namespace {
     /// use object_store::memory::InMemory;
     ///
     /// let ns = Namespace::create(Arc::new(InMemory::new()), "docs", Schema::new(1, Metric::L2)).await?;
-    /// let doc = |id: &str| Document { id: id.into(), vector: vec![0.0], attrs: None, sparse: None };
+    /// let doc = |id: &str| Document { id: id.into(), vector: vec![0.0], attrs: None, sparse: None, payload: None, named: Default::default() };
     /// ns.upsert(vec![doc("b"), doc("a")]).await?;
     ///
     /// let batches: Vec<_> = ns.scan(ScanOptions::default())?.try_collect().await?;
@@ -3393,14 +3981,25 @@ pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
         || index::is_missing(err)
         || sparse_index::is_missing(err)
         || attr_index::is_missing(err)
+        || crate::payload::is_missing(err)
+        || crate::named::is_missing(err)
         || wal_codec::is_fenced(err)
 }
 
-/// Whether any upsert in `ops` carries a sparse vector — such a
-/// batch needs [`wal::SPARSE_FORMAT_VERSION`] before it is written.
-fn has_sparse(ops: &[WalOp]) -> bool {
-    ops.iter()
-        .any(|op| matches!(op, WalOp::Upsert(doc) if doc.sparse.is_some()))
+/// What the upserts in `ops` carry: a sparse vector needs
+/// [`wal::SPARSE_FORMAT_VERSION`], a payload [`wal::PAYLOAD_FORMAT_VERSION`]
+/// and a named vector [`wal::NAMED_VECTORS_FORMAT_VERSION`] before the batch
+/// is written.
+fn extras_of(ops: &[WalOp]) -> wal_codec::Extras {
+    let mut extras = wal_codec::Extras::default();
+    for op in ops {
+        if let WalOp::Upsert(doc) = op {
+            extras.sparse |= doc.sparse.is_some();
+            extras.payload |= doc.payload.is_some();
+            extras.named |= !doc.named.is_empty();
+        }
+    }
+    extras
 }
 
 /// Which request sources each recorder of a traced hybrid search serves: one
@@ -3522,6 +4121,15 @@ impl<'a> SearchRead<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_named_sidecar_is_a_stale_read_and_a_payload_one_stays_distinct() {
+        use object_store::path::Path;
+        let named = crate::named::missing(&Path::from("docs/segments/s/vec-title.bin"));
+        assert!(super::is_stale_read(&named));
+        let payload = crate::payload::missing(&Path::from("docs/segments/s/payload.bin"));
+        assert!(super::is_stale_read(&payload));
+        assert!(!crate::named::is_missing(&payload));
+    }
     use std::sync::Arc;
 
     use object_store::memory::InMemory;

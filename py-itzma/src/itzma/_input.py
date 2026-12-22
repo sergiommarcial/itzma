@@ -40,6 +40,7 @@ def to_batch(
     vectors: Any | None,
     attrs: Iterable[Mapping[str, Any] | None] | None,
     sparse: Iterable[SparseLike | None] | None,
+    payloads: Iterable[bytes | bytearray | None] | None = None,
 ) -> _itzma.Batch | _itzma.ArrowStream:
     """Dispatch rows, an Arrow stream, or columns to the matching converter.
 
@@ -57,9 +58,10 @@ def to_batch(
             _matrix(vectors),
             None if attrs is None else list(attrs),
             None if sparse is None else list(sparse),
+            None if payloads is None else list(payloads),
         )
-    if attrs is not None or sparse is not None:
-        raise InvalidInput("attrs= and sparse= go with ids= and vectors=")
+    if attrs is not None or sparse is not None or payloads is not None:
+        raise InvalidInput("attrs=, sparse= and payloads= go with ids= and vectors=")
     if data is None:
         raise InvalidInput("nothing to write: pass rows, an Arrow table, or ids= and vectors=")
     if hasattr(data, "__arrow_c_stream__"):
