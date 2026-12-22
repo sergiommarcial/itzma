@@ -2155,6 +2155,7 @@ impl Namespace {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
         })
     }
 
@@ -2397,6 +2398,7 @@ impl Namespace {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
         })
     }
 
@@ -2537,6 +2539,7 @@ impl Namespace {
             context,
             parent_snapshot,
             truncated_sources,
+            next: None,
         })
     }
 

@@ -3,6 +3,7 @@
 pub(crate) mod batch;
 mod boost;
 pub(crate) mod context;
+pub(crate) mod cursor;
 pub(crate) mod diversity;
 pub(crate) mod eligible;
 pub(crate) mod exhaustive;
@@ -23,6 +24,7 @@ pub use context::{
     Budget, ContextAssembly, ContextChunk, ContextHydrate, Evidence, MAX_CONTEXT_WINDOW,
     ParentContext, ParentHandle, ParentSource, UnitBudget, Window,
 };
+pub use cursor::{Cursor, MAX_CURSOR_POSITIONS};
 pub use diversity::{
     Bound, DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, Diversity,
     Expansion, Fingerprint, GroupBy, GroupCount, MissingGroup, Mmr,

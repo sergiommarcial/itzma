@@ -129,6 +129,16 @@ pub enum ItzmaError {
     #[error("invalid query options: {0}")]
     InvalidQuery(&'static str),
 
+    /// A search cursor names a state of the namespace that is gone. itzma
+    /// keeps no history, so a cursor works only while nothing was written
+    /// and no compaction or index build moved the manifest since the page
+    /// that made it. Start the walk again from the first page.
+    #[error("the cursor's snapshot (generation {generation}) is no longer current")]
+    CursorExpired {
+        /// The manifest generation the cursor named.
+        generation: u64,
+    },
+
     /// A process-wide setting was refused: for instance sizing the compute
     /// pools with [`configure_cpu`](crate::configure_cpu) after they started,
     /// or with zero threads.

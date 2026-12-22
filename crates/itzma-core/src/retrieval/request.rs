@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
 use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentSource};
+use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
 use crate::document::{Schema, SparseVector};
 use crate::error::{ItzmaError, Result};
@@ -180,6 +181,16 @@ pub struct SearchRequest {
     /// filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly: Option<ContextAssembly>,
+    /// Where the page starts: the `next` of the previous response, with the
+    /// same request. It works only while the namespace is unchanged since
+    /// that response; otherwise the search fails with `CursorExpired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+    /// How many leading hits a cursor's page drops: the request a cursor
+    /// expands to runs `positions + top_k` deep, and the first `positions` hits
+    /// were returned already. Set only when a cursor is opened.
+    #[serde(skip)]
+    pub(crate) skip: usize,
 }
 
 /// Which `geo_point` field to measure each hit's distance on, and from where.
@@ -242,6 +253,8 @@ impl SearchRequest {
             depth_policy: None,
             diversity: None,
             assembly: None,
+            cursor: None,
+            skip: 0,
         }
     }
 
@@ -432,6 +445,13 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`cursor`](Self::cursor).
+    #[must_use]
+    pub fn cursor(mut self, cursor: Option<Cursor>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
     /// Set [`now`](Self::now).
     #[must_use]
     pub fn now(mut self, now: Option<i64>) -> Self {
@@ -543,6 +563,11 @@ impl SearchRequest {
         self.check_ranking(schema)?;
         self.check_diversity(schema)?;
         self.check_assembly(schema)?;
+        if let Some(cursor) = &self.cursor {
+            if cursor.as_str().len() > super::cursor::MAX_CURSOR_BYTES {
+                return Err(ItzmaError::InvalidQuery("the cursor is too long"));
+            }
+        }
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -1344,6 +1369,10 @@ pub struct SearchResponse {
     /// callers must read this.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated_sources: Vec<usize>,
+    /// The cursor of the next page, set when this page is full and the
+    /// request has a `top_k`. Pass it back with the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Cursor>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1557,6 +1586,7 @@ mod tests {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
         };
         let mut request = SearchRequest::dense(vec![1.0, 0.0], 1);
         request.stamp_labels(&mut response);
@@ -1761,6 +1791,7 @@ mod tests {
             truncated: None,
             rounds: 0,
             truncated_sources: Vec::new(),
+            next: None,
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
