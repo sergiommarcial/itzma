@@ -91,6 +91,7 @@ async fn namespace(
                 attrs: attrs
                     .then(|| serde_json::json!({ "name": format!("n{}", i % 97), "price": i })),
                 sparse: None,
+                payload: None,
             })
             .collect();
         ns.upsert(docs).await.unwrap();

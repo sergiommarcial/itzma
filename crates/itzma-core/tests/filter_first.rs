@@ -41,6 +41,7 @@ fn fixture(rng: &mut Lcg, rows: usize, common: usize) -> Vec<Document> {
         vector: (0..DIM).map(|_| centre + rng.next_f32() * 0.1).collect(),
         attrs: Some(serde_json::json!({ "region": tag })),
         sparse: Some(vec![(1, 1.0 / (1.0 + centre)), (2, 0.5)]),
+        payload: None,
     };
     let mut docs: Vec<Document> = (0..100)
         .map(|i| make(format!("out-{i:03}"), 0.1, "out", rng))
@@ -187,6 +188,7 @@ async fn filter_first_respects_shadowing() {
             vector: vec![2.0; DIM],
             attrs: Some(serde_json::json!({ "region": "elsewhere" })),
             sparse: Some(vec![(1, 0.3)]),
+            payload: None,
         };
         moved.vector[0] = 2.05;
         ns.upsert(vec![moved]).await.unwrap();

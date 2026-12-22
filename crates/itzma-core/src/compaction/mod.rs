@@ -26,6 +26,7 @@ use crate::fetch::FetchPolicy;
 use crate::gc;
 use crate::layer;
 use crate::manifest::{self, Manifest};
+use crate::payload;
 use crate::put::{self, Body, Uploader};
 use crate::segment::SegmentWriter;
 use crate::sparse;
@@ -202,8 +203,8 @@ fn partition(sizes: &[u64], target_count: usize) -> Vec<usize> {
 /// What the folded tail adds to an output segment: its listed size is
 /// compressed (ZSTD), so a tail that compresses well would look
 /// small and a merge mostly of tail would not spill. Its decoded
-/// rows are in hand, so they are counted: each document's id, vector and
-/// sparse terms, each tombstone's id, plus a little per row. Attributes are
+/// rows are in hand, so they are counted: each document's id, vector, sparse
+/// terms and payload, each tombstone's id, plus a little per row. Attributes are
 /// not serialized to be measured, so this is a lower bound of the segment;
 /// the listed size is too, and the larger is kept.
 fn tail_stored(listed: u64, tail: &layer::Layer, dim: usize) -> u64 {
@@ -211,7 +212,8 @@ fn tail_stored(listed: u64, tail: &layer::Layer, dim: usize) -> u64 {
         .docs()
         .map(|doc| {
             let sparse = doc.sparse.as_ref().map_or(0, Vec::len);
-            (doc.id.len() + dim * 4 + sparse * 8 + 16) as u64
+            let payload = doc.payload.as_ref().map_or(0, bytes::Bytes::len);
+            (doc.id.len() + dim * 4 + sparse * 8 + payload + 16) as u64
         })
         .sum();
     let tombstones: u64 = tail
@@ -233,8 +235,8 @@ fn data_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str) ->
     object_size(found, id, "data.bin")
 }
 
-/// [`data_size`] for any object of the segment's directory, `sparse.bin` in
-/// particular (0 for a segment without one).
+/// [`data_size`] for any object of the segment's directory, `sparse.bin` or
+/// `payload.bin` in particular (0 for a segment without one).
 fn object_size(found: &std::collections::BTreeMap<String, gc::Found>, id: &str, name: &str) -> u64 {
     found
         .get(id)
@@ -330,12 +332,17 @@ pub(crate) async fn run(
         .map(|id| {
             let (lo, hi) = segment::parse_segment_id(id)
                 .expect("manifest invariant already validated by load_manifest");
-            let (data, sparse) = (data_size(&found, id), object_size(&found, id, "sparse.bin"));
+            let data = data_size(&found, id);
+            let sidecars = object_size(&found, id, "sparse.bin").saturating_add(object_size(
+                &found,
+                id,
+                "payload.bin",
+            ));
             Unit {
                 lo,
                 hi,
-                stored: data.saturating_add(sparse),
-                charge: merge::charge_estimate(data, sparse, merge::MERGE_WINDOW),
+                stored: data.saturating_add(sidecars),
+                charge: merge::charge_estimate(data, sidecars, merge::MERGE_WINDOW),
             }
         })
         .collect();
@@ -370,7 +377,7 @@ pub(crate) async fn run(
                 layer.drop_tombstones();
             }
             let (docs, tombstones) = (layer.doc_count(), layer.tombstone_count());
-            let (_layer, data, sparse) = segment::encode_parts_on(
+            let (_layer, data, sidecars) = segment::encode_parts_on(
                 Lane::Maintenance,
                 layer,
                 schema.dim,
@@ -379,13 +386,31 @@ pub(crate) async fn run(
             )
             .await?;
             write_segment(store, namespace, &id, data.into(), upload).await?;
-            write_sparse(store, namespace, &id, sparse.map(Body::from), upload).await?;
+            write_sparse(
+                store,
+                namespace,
+                &id,
+                sidecars.sparse.map(Body::from),
+                upload,
+            )
+            .await?;
+            let has_payload = write_payload(
+                store,
+                namespace,
+                &id,
+                sidecars.payload.map(Body::from),
+                upload,
+            )
+            .await?;
 
             let published = manifest::update_if(store, namespace, |m| {
                 if m.wal_folded_through != folded || m.live_segments != live {
                     return false;
                 }
                 m.live_segments.push(id.clone());
+                if has_payload {
+                    m.payload_segments.insert(id.clone());
+                }
                 m.wal_folded_through = newest;
                 true
             })
@@ -409,6 +434,7 @@ pub(crate) async fn run(
             let merged_segments = live.len();
 
             let mut new_live = Vec::with_capacity(cuts.len());
+            let mut new_payload = Vec::new();
             let mut docs = 0usize;
             let mut tombstones = 0usize;
             let mut tail_left = Some(tail);
@@ -433,8 +459,10 @@ pub(crate) async fn run(
                         &group_budget,
                         policy,
                         data_size(&found, &seg_ids[i])
-                            + object_size(&found, &seg_ids[i], "sparse.bin"),
+                            + object_size(&found, &seg_ids[i], "sparse.bin")
+                            + object_size(&found, &seg_ids[i], "payload.bin"),
                         merge::MERGE_WINDOW,
+                        manifest.payload_segments.contains(&seg_ids[i]),
                     )
                 }))
                 .await?;
@@ -456,9 +484,12 @@ pub(crate) async fn run(
                 docs += writer.docs();
                 tombstones += writer.tombstones();
                 let id = segment::segment_id(group_lo, group_hi);
-                let (data, sparse) = finish_on(writer).await?;
+                let (data, sidecars) = finish_on(writer).await?;
                 write_segment(store, namespace, &id, data, upload).await?;
-                write_sparse(store, namespace, &id, sparse, upload).await?;
+                write_sparse(store, namespace, &id, sidecars.sparse, upload).await?;
+                if write_payload(store, namespace, &id, sidecars.payload, upload).await? {
+                    new_payload.push(id.clone());
+                }
                 new_live.push(id);
                 start = end;
             }
@@ -468,6 +499,7 @@ pub(crate) async fn run(
                     return false;
                 }
                 m.live_segments = new_live.clone();
+                m.payload_segments.extend(new_payload.iter().cloned());
                 m.wal_folded_through = newest;
                 // An index belongs to the segment it was built for, so a
                 // merge takes the entries of the segments it retires with
@@ -478,6 +510,8 @@ pub(crate) async fn run(
                     .retain(|id, _| live_set.contains(id.as_str()));
                 m.attr_indexes
                     .retain(|id, _| live_set.contains(id.as_str()));
+                m.payload_segments
+                    .retain(|id| live_set.contains(id.as_str()));
                 true
             })
             .await?;
@@ -497,7 +531,7 @@ pub(crate) async fn run(
 
 /// [`SegmentWriter::finish`] on the maintenance lane: it builds the Bloom
 /// filter and the directory over every row.
-async fn finish_on(writer: SegmentWriter) -> Result<(Body, Option<Body>)> {
+async fn finish_on(writer: SegmentWriter) -> Result<(Body, segment::Sidecars<Body>)> {
     let cost = Cost::Bytes(writer.docs() * 64 + writer.tombstones() * 16);
     cpu::run(Lane::Maintenance, cost, move || writer.finish_body()).await
 }
@@ -553,6 +587,34 @@ pub(crate) async fn write_sparse(
     .await
 }
 
+/// Write the segment's payload sidecar with the same put-if-absent, when it
+/// has one.
+pub(crate) async fn write_payload(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    id: &str,
+    payload: Option<Body>,
+    upload: &Uploader,
+) -> Result<bool> {
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let path = payload::payload_path(namespace, id);
+    put::write(
+        store,
+        &path,
+        payload,
+        upload,
+        &put::Refusal {
+            missing: payload::missing,
+            differs: "an object already at this key differs from the payload sidecar this range \
+                      produces; if the manifest's segment is not live, delete it and rerun",
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +630,7 @@ mod tests {
                 vector: vec![0.0; 128],
                 attrs: None,
                 sparse: None,
+                payload: None,
             }));
         }
         tail.apply(crate::document::WalOp::Delete("gone".into()));

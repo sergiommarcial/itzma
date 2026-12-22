@@ -19,7 +19,7 @@
 //!   overwrite each other. Compaction publishes segments through
 //!   [`update_if`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use object_store::path::Path;
@@ -111,6 +111,16 @@ pub struct Manifest {
     /// scanned without pruning. A manifest without the field has none.
     #[serde(default)]
     pub attr_indexes: BTreeMap<String, AttrIndexEntry>,
+    /// The live segments that have a `payload.bin`. A segment not listed has
+    /// none and a read does not ask for one; a listed segment whose
+    /// `payload.bin` is gone was collected under the reader, so the read is
+    /// retried on a fresh manifest, never answered without its payloads. A
+    /// manifest without the field lists none, which is right: payloads need
+    /// WAL level 13, and a manifest that old has no segment with any. Compaction
+    /// adds an entry when it writes the sidecar and drops it when it retires
+    /// the segment; `recover` rebuilds the set from the store's listing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub payload_segments: BTreeSet<String>,
 }
 
 /// Which index object belongs to a segment: the object is
@@ -176,6 +186,7 @@ impl Manifest {
             indexes: BTreeMap::new(),
             sparse_indexes: BTreeMap::new(),
             attr_indexes: BTreeMap::new(),
+            payload_segments: BTreeSet::new(),
         }
     }
 }
@@ -457,6 +468,21 @@ mod tests {
             "{err:?}"
         );
     }
+    #[test]
+    fn payload_segments_are_left_out_when_empty_and_round_trip_when_not() {
+        let mut m = Manifest::new(Schema::new(3, crate::document::Metric::L2));
+        assert!(
+            !serde_json::to_string(&m)
+                .unwrap()
+                .contains("payload_segments")
+        );
+        m.payload_segments.insert("0001-0002".into());
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""payload_segments":["0001-0002"]"#));
+        let back: Manifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.payload_segments, m.payload_segments);
+    }
+
     #[test]
     fn a_fresh_manifest_has_an_empty_attr_indexes_map() {
         let m = Manifest::new(Schema::new(3, crate::document::Metric::L2));

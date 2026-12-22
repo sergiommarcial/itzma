@@ -2,7 +2,8 @@
 //!
 //! Columns: `id` (any string type), `vector` (a list, large list or fixed
 //! size list of floats), an optional `sparse` (a list of structs with `term`
-//! and `weight`), and every other column an attribute. Types are normalized
+//! and `weight`), an optional `payload` (binary, null for none), and every
+//! other column an attribute. Types are normalized
 //! with `arrow_cast::cast`, so Polars' `Utf8View` and `LargeList` work too.
 
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,9 @@ use arrow_cast::cast;
 use arrow_schema::{DataType, Field};
 #[cfg(test)]
 use itzma_core::Document;
-use itzma_core::{AttrColumn as Column, DocColumns, SparseColumn as Sparse};
+use itzma_core::{
+    AttrColumn as Column, DocColumns, PayloadColumn as Payload, SparseColumn as Sparse,
+};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatchReader;
 #[cfg(test)]
@@ -311,6 +314,22 @@ impl AttrColumn {
     }
 }
 
+/// The `payload` column as `itzma_core` takes it: any binary type, cast to
+/// 32-bit offsets, a null being no payload.
+fn payload_column(col: &ArrayRef) -> Result<Payload, String> {
+    let col = cast_to("payload", col, &DataType::Binary)?;
+    let binary = col.as_binary::<i32>();
+    let offsets = binary.value_offsets();
+    let start = offsets.first().copied().unwrap_or(0) as usize;
+    let end = offsets.last().copied().unwrap_or(0) as usize;
+    Payload::new(
+        validity(binary),
+        rebased(offsets),
+        binary.value_data()[start..end].to_vec(),
+    )
+    .map_err(|e| format!("column \"payload\": {e}"))
+}
+
 struct SparseColumn {
     list: ListArray,
     terms: ArrayRef,
@@ -409,10 +428,17 @@ pub(crate) fn columns_from_batch(batch: &RecordBatch) -> Result<DocColumns, Stri
         .column_by_name("sparse")
         .map(SparseColumn::new)
         .transpose()?;
+    let payload = batch
+        .column_by_name("payload")
+        .map(payload_column)
+        .transpose()?;
     let schema = batch.schema();
     let mut attrs = Vec::new();
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if !matches!(field.name().as_str(), "id" | "vector" | "sparse") {
+        if !matches!(
+            field.name().as_str(),
+            "id" | "vector" | "sparse" | "payload"
+        ) {
             attrs.push((field.name().clone(), AttrColumn::new(field.name(), column)?));
         }
     }
@@ -458,6 +484,9 @@ pub(crate) fn columns_from_batch(batch: &RecordBatch) -> Result<DocColumns, Stri
             .with_sparse(sparse.column()?)
             .map_err(|e| e.to_string())?;
     }
+    if let Some(payload) = payload {
+        cols = cols.with_payload(payload).map_err(|e| e.to_string())?;
+    }
     Ok(cols)
 }
 
@@ -477,10 +506,17 @@ pub(crate) fn documents(batch: &RecordBatch) -> Result<Vec<Document>, String> {
         .column_by_name("sparse")
         .map(SparseColumn::new)
         .transpose()?;
+    let payload = batch
+        .column_by_name("payload")
+        .map(|c| cast_to("payload", c, &DataType::Binary))
+        .transpose()?;
     let schema = batch.schema();
     let mut attrs = Vec::new();
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if !matches!(field.name().as_str(), "id" | "vector" | "sparse") {
+        if !matches!(
+            field.name().as_str(),
+            "id" | "vector" | "sparse" | "payload"
+        ) {
             attrs.push((field.name().clone(), AttrColumn::new(field.name(), column)?));
         }
     }
@@ -511,6 +547,12 @@ pub(crate) fn documents(batch: &RecordBatch) -> Result<Vec<Document>, String> {
             vector: values.values().to_vec(),
             attrs: doc_attrs,
             sparse: sparse.as_ref().and_then(|s| s.value(row)),
+            payload: payload.as_ref().and_then(|p| {
+                let binary = p.as_binary::<i32>();
+                binary
+                    .is_valid(row)
+                    .then(|| bytes::Bytes::copy_from_slice(binary.value(row)))
+            }),
         });
     }
     Ok(docs)
@@ -965,6 +1007,33 @@ mod tests {
         .expect("docs");
         assert_eq!(docs[0].sparse, Some(vec![(7, 0.5), (9, 1.0)]));
         assert_eq!(docs[1].sparse, None);
+    }
+
+    /// A binary column of any width is the payload, a null is none, and an
+    /// empty value is an empty payload; the column and the row-by-row path
+    /// agree.
+    #[test]
+    fn payload_column() {
+        use arrow_array::{BinaryArray, LargeBinaryArray};
+        let values: Vec<Option<&[u8]>> = vec![Some(b"first chunk"), None, Some(b"")];
+        let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let vectors = fixed_vectors(&[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
+        for payload in [
+            Arc::new(BinaryArray::from(values.clone())) as ArrayRef,
+            Arc::new(LargeBinaryArray::from(values.clone())) as ArrayRef,
+        ] {
+            let table = batch(vec![
+                ("id", ids.clone()),
+                ("vector", vectors.clone()),
+                ("payload", payload),
+            ]);
+            let docs = documents(&table).expect("docs");
+            let got: Vec<Option<&[u8]>> = docs.iter().map(|d| d.payload.as_deref()).collect();
+            assert_eq!(got, values);
+            // "payload" is a column of its own, never an attribute.
+            let cols = columns_from_batch(&table).expect("columns");
+            assert_eq!(cols.rows(), 3);
+        }
     }
 
     #[test]

@@ -2,17 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use itzma_core::{AttrSchema, AttrType, Metric, Schema};
+use itzma_core::{AttrSchema, AttrType, ChunkIds, Metric, Schema};
 use serde_json::Value;
 
 /// A typed schema. `attrs` maps field names to the type names `schema.json`
 /// uses (`bool`, `number`, `string`, `set<string>`, `set<number>`, `geo_point`), and
-/// `indexed` names the fields that get an attribute index, each one in `attrs`.
+/// `indexed` names the fields that get an attribute index, each one in `attrs`, and
+/// `chunks` is the core's JSON form of a [`ChunkIds`], which `create` validates.
 pub(crate) fn from_args(
     dim: usize,
     metric: &str,
     attrs: &BTreeMap<String, String>,
     indexed: &[String],
+    chunks: Option<&str>,
 ) -> Result<Schema, String> {
     if let Some(name) = indexed.iter().find(|name| !attrs.contains_key(*name)) {
         return Err(format!("indexed field {name:?} is not in attrs"));
@@ -33,7 +35,13 @@ pub(crate) fn from_args(
             fields.field(name.clone(), ty)
         };
     }
-    Ok(Schema::new(dim, metric).with_attrs(fields))
+    let schema = Schema::new(dim, metric).with_attrs(fields);
+    match chunks {
+        None => Ok(schema),
+        Some(json) => serde_json::from_str::<ChunkIds>(json)
+            .map(|ids| schema.with_chunks(ids))
+            .map_err(|e| format!("chunk ids: {e}")),
+    }
 }
 
 /// The schema as `schema.json` writes it. A free-form namespace (from before
@@ -56,7 +64,7 @@ mod tests {
             ("tag".to_string(), "string".to_string()),
             ("labels".to_string(), "set<string>".to_string()),
         ]);
-        let schema = from_args(4, "cosine", &attrs, &[]).expect("schema");
+        let schema = from_args(4, "cosine", &attrs, &[], None).expect("schema");
         assert_eq!(schema.dim, 4);
         assert_eq!(schema.metric, Metric::Cosine);
         assert_eq!(schema.attrs.get("tag"), Some(AttrType::Text));
@@ -65,7 +73,7 @@ mod tests {
 
     #[test]
     fn no_attrs_is_typed_and_empty() {
-        let schema = from_args(2, "l2", &BTreeMap::new(), &[]).expect("schema");
+        let schema = from_args(2, "l2", &BTreeMap::new(), &[], None).expect("schema");
         let json: serde_json::Value = serde_json::from_str(&to_json(&schema)).expect("json");
         assert_eq!(json["attrs"], serde_json::json!({}));
     }
@@ -73,13 +81,13 @@ mod tests {
     #[test]
     fn refuses_unknown_names() {
         assert!(
-            from_args(2, "euclid", &BTreeMap::new(), &[])
+            from_args(2, "euclid", &BTreeMap::new(), &[], None)
                 .unwrap_err()
                 .contains("euclid")
         );
         let attrs = BTreeMap::from([("x".to_string(), "int".to_string())]);
         assert!(
-            from_args(2, "l2", &attrs, &[])
+            from_args(2, "l2", &attrs, &[], None)
                 .unwrap_err()
                 .contains("\"x\"")
         );
@@ -91,7 +99,7 @@ mod tests {
             ("sku".to_string(), "string".to_string()),
             ("note".to_string(), "string".to_string()),
         ]);
-        let schema = from_args(2, "l2", &attrs, &["sku".to_string()]).expect("schema");
+        let schema = from_args(2, "l2", &attrs, &["sku".to_string()], None).expect("schema");
         let json: serde_json::Value = serde_json::from_str(&to_json(&schema)).expect("json");
         assert_eq!(
             json["attrs"],
@@ -101,7 +109,23 @@ mod tests {
 
     #[test]
     fn an_indexed_field_must_be_declared() {
-        let err = from_args(2, "l2", &BTreeMap::new(), &["nope".to_string()]).unwrap_err();
+        let err = from_args(2, "l2", &BTreeMap::new(), &["nope".to_string()], None).unwrap_err();
         assert!(err.contains("\"nope\""), "{err}");
+    }
+
+    #[test]
+    fn takes_chunk_ids_as_the_core_json() {
+        let schema = from_args(
+            2,
+            "l2",
+            &BTreeMap::new(),
+            &[],
+            Some(r##"{"separator":"#","width":4}"##),
+        )
+        .expect("schema");
+        assert_eq!(schema.chunks, Some(itzma_core::ChunkIds::new('#', 4)));
+        assert!(to_json(&schema).contains(r##""chunks":{"separator":"#","width":4}"##));
+        let err = from_args(2, "l2", &BTreeMap::new(), &[], Some(r#"{"width":4}"#)).unwrap_err();
+        assert!(err.starts_with("chunk ids: "), "{err}");
     }
 }

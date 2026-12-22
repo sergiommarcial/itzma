@@ -333,6 +333,7 @@ mod tests {
             vector: vec![1.0],
             attrs: None,
             sparse: None,
+            payload: None,
         }));
         let mut merge = Merge::of_layer(layer, "docs/wal");
         let plan = Arc::new(BatchPlan {

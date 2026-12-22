@@ -294,6 +294,7 @@ mod tests {
             vector: vec![v],
             attrs: None,
             sparse: None,
+            payload: None,
         })
     }
 

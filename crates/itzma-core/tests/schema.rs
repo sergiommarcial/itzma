@@ -12,7 +12,8 @@ use itzma_core::manifest::{self, Manifest};
 use itzma_core::schema_object::schema_path;
 use itzma_core::wal::FORMAT_VERSION;
 use itzma_core::{
-    AttrSchema, AttrType, CompactionOptions, GcOptions, ItzmaError, Metric, Namespace, Schema,
+    AttrSchema, AttrType, ChunkIds, CompactionOptions, GcOptions, ItzmaError, Metric, Namespace,
+    Schema,
 };
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -503,4 +504,114 @@ async fn recover_carries_the_attribute_schema_into_the_new_manifest() {
     assert_eq!(ns.schema(), &typed());
     let (m, _) = manifest::load(&*store, "docs").await.unwrap();
     assert_eq!(m.schema, typed());
+}
+
+fn chunked() -> Schema {
+    typed().with_chunks(ChunkIds::new('#', 4))
+}
+
+/// The chunk convention is in the manifest, in `schema.json` and on a
+/// reopened handle, and a namespace without one is stored as before.
+#[tokio::test]
+async fn a_chunk_convention_reaches_the_manifest_the_object_and_a_reopened_handle() {
+    for b in backends() {
+        let ns = Namespace::create(b.store.clone(), "docs", chunked())
+            .await
+            .unwrap();
+        assert_eq!(ns.schema().chunks, Some(ChunkIds::new('#', 4)));
+        let bytes = schema_bytes(&*b.store).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(r#""chunks":{"separator":"#),
+            "{}",
+            b.name
+        );
+        let (m, _) = manifest::load(&*b.store, "docs").await.unwrap();
+        assert_eq!(m.schema.chunks, Some(ChunkIds::new('#', 4)));
+        let reopened = Namespace::open(b.store.clone(), "docs").await.unwrap();
+        assert_eq!(reopened.schema(), &chunked());
+    }
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", typed())
+        .await
+        .unwrap();
+    let bytes = schema_bytes(&*store).await.unwrap();
+    assert!(!std::str::from_utf8(&bytes).unwrap().contains("chunks"));
+}
+
+#[tokio::test]
+async fn create_refuses_a_bad_chunk_convention_before_any_storage_call() {
+    let store = FaultyStore::new(common::memory());
+    store.reset_ops();
+    for bad in [
+        ChunkIds::new('#', 0),
+        ChunkIds::new('#', 10),
+        ChunkIds::new('3', 4),
+        ChunkIds::new('/', 4),
+        ChunkIds::new('\n', 4),
+    ] {
+        let err = Namespace::create(dynamic(&store), "docs", typed().with_chunks(bad))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, ItzmaError::InvalidSchema(_)),
+            "{bad:?}: {err:?}"
+        );
+    }
+    assert_eq!(store.ops(), 0);
+}
+
+#[tokio::test]
+async fn create_with_another_chunk_convention_is_namespace_exists() {
+    let store = common::memory();
+    Namespace::create(store.clone(), "docs", chunked())
+        .await
+        .unwrap();
+    for other in [
+        typed(),
+        typed().with_chunks(ChunkIds::new('#', 5)),
+        typed().with_chunks(ChunkIds::new('_', 4)),
+    ] {
+        let err = Namespace::create(store.clone(), "docs", other)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, ItzmaError::NamespaceExists(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_schema_object_whose_chunk_convention_differs_from_the_manifest() {
+    let store = common::memory();
+    manifest_only(&*store, chunked()).await;
+    store
+        .put(
+            &schema_path("docs"),
+            Bytes::from_static(
+                br#"{"format_version":2,"dim":3,"metric":"cosine","attrs":{"price":"number","tags":"set<string>"}}"#,
+            )
+            .into(),
+        )
+        .await
+        .unwrap();
+    let err = Namespace::open(store, "docs")
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, ItzmaError::CorruptManifest(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn open_heals_a_missing_schema_object_with_its_chunk_convention() {
+    let store = common::memory();
+    manifest_only(&*store, chunked()).await;
+    Namespace::open(store.clone(), "docs").await.unwrap();
+    let bytes = schema_bytes(&*store).await.unwrap();
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains(r#""chunks":{"separator":"#)
+    );
 }

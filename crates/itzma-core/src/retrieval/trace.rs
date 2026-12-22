@@ -149,6 +149,13 @@ pub enum DropReason {
     /// Another hit already had its fingerprint or a near-identical vector
     ///.
     Duplicate,
+    /// A chunk a context wanted that is not available to it: it has no live
+    /// record, or the request's filter excludes it. The two are not
+    /// told apart and neither is named, so a trace cannot be used to find out
+    /// that a record the filter hides exists.
+    Missing,
+    /// A chunk a context wanted that would have gone over its budget
+    OverBudget,
 }
 
 /// How a source searched.
@@ -213,6 +220,10 @@ pub enum Stage {
     Page,
     /// The page's attributes read.
     Hydrate,
+    /// The context built around the page: `input` is the chunks it
+    /// wanted (the page's own and their neighbours), `output` the chunks it
+    /// placed, and what it did not place is dropped by reason.
+    Context,
 }
 
 /// What one stage took in and gave out.
@@ -479,6 +490,15 @@ pub(crate) struct RankTrace {
     pub(crate) diversity_dropped: Vec<(String, DropReason)>,
     /// Each expansion round's total depth before and after.
     pub(crate) expansions: Vec<(u64, u64)>,
+    /// What the context stage placed and left out, when the request has one.
+    pub(crate) context: Option<ContextRecord>,
+}
+
+/// What a request's context placed and what it left out, for the trace.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContextRecord {
+    pub(crate) placed: u64,
+    pub(crate) dropped: Vec<(String, DropReason)>,
 }
 
 /// The trace of a hybrid search: every engine's sources by
@@ -655,6 +675,33 @@ pub(crate) fn hybrid_trace(
         BTreeMap::new(),
         Vec::new(),
     ));
+    if let Some(context) = &ranking.context {
+        let mut dropped = BTreeMap::new();
+        for (_, reason) in &context.dropped {
+            *dropped.entry(*reason).or_insert(0) += 1;
+        }
+        // A chunk that is unavailable is counted and never named, whether it
+        // is missing or hidden by the filter: the trace of a search must not
+        // say which record the filter hid. Only a chunk left out for the
+        // budget (a record the request could read) is named.
+        let ids = context
+            .dropped
+            .iter()
+            .filter(|(_, reason)| *reason != DropReason::Missing)
+            .map(|(id, reason)| RowRecord {
+                id: id.clone(),
+                reason: Some(*reason),
+                distance: None,
+            })
+            .collect();
+        stages.push(stage(
+            Stage::Context,
+            context.placed + context.dropped.len() as u64,
+            context.placed,
+            dropped,
+            ids,
+        ));
+    }
     Trace {
         snapshot,
         attempts,

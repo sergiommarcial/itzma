@@ -79,6 +79,7 @@ fn documents(rows: &Value) -> Vec<Document> {
                 .collect(),
             attrs: None,
             sparse: None,
+            payload: None,
         })
         .collect()
 }

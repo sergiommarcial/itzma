@@ -33,6 +33,7 @@ fn version(tag: &str, x: f32) -> Document {
         vector: vec![x; DIM],
         attrs: Some(serde_json::json!({ "v": tag })),
         sparse: Some(vec![(1, if tag == "a" { 2.0 } else { 3.0 })]),
+        payload: None,
     }
 }
 
@@ -51,6 +52,7 @@ fn fillers() -> Vec<Document> {
             vector: vec![0.5 + i as f32 * 0.001; DIM],
             attrs: Some(serde_json::json!({ "v": "f" })),
             sparse: Some(vec![(2, 1.0), (1, 0.01)]),
+            payload: None,
         })
         .collect()
 }

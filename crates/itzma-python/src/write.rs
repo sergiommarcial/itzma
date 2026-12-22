@@ -17,7 +17,8 @@ pub(crate) const BATCH_TARGET_BYTES: usize = itzma_core::wal::MAX_BODY_BYTES / 2
 pub(crate) fn doc_size(doc: &Document) -> usize {
     let attrs = doc.attrs.as_ref().map_or(0, |a| a.to_string().len());
     let sparse = doc.sparse.as_ref().map_or(0, |s| s.len() * 8);
-    doc.id.len() + doc.vector.len() * 4 + attrs + sparse + 16
+    let payload = doc.payload.as_ref().map_or(0, bytes::Bytes::len);
+    doc.id.len() + doc.vector.len() * 4 + attrs + sparse + payload + 16
 }
 
 /// Split `items` into runs of at most `target` bytes. An empty input stays
@@ -45,6 +46,7 @@ fn precheck(ns: &Namespace, docs: &[Document]) -> itzma_core::Result<()> {
     for doc in docs {
         ns.schema().validate(&doc.vector)?;
         doc.validate_sparse()?;
+        doc.validate_payload()?;
     }
     Ok(())
 }
@@ -230,6 +232,7 @@ mod tests {
             vector: vec![0.0; 4],
             attrs: Some(serde_json::json!({"a": 1})),
             sparse: Some(vec![(1, 1.0), (2, 2.0)]),
+            payload: None,
         };
         assert_eq!(doc_size(&doc), 3 + 16 + r#"{"a":1}"#.len() + 16 + 16);
     }

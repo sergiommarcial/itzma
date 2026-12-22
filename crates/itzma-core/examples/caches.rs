@@ -251,6 +251,7 @@ pub async fn run(
                 vector: vector(&row["vector"]),
                 attrs: None,
                 sparse: None,
+                payload: None,
             })
             .collect();
         writer.upsert(docs).await?;

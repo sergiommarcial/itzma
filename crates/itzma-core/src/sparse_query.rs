@@ -869,6 +869,7 @@ mod tests {
                         .map(|t| ((i + t * 7) % 500, 1.0 + (t % 5) as f32))
                         .collect(),
                 ),
+                payload: None,
             }));
         }
         let layer = Arc::new(layer);

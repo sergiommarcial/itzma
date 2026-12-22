@@ -31,6 +31,7 @@ from itzma.schema import Metric, Schema
 from itzma.search import (
     Base,
     Boost,
+    ContextAssembly,
     DepthPolicy,
     Diversity,
     Fusion,
@@ -105,6 +106,7 @@ def _get_options(
     attrs: bool | Sequence[str],
     vectors: bool,
     sparse: bool,
+    payload: bool,
 ) -> str:
     if isinstance(attrs, str):
         raise InvalidQuery("attrs takes True, False or a list of field names, not one string")
@@ -114,8 +116,13 @@ def _get_options(
             "attrs": wire,
             "vectors": vectors,
             "sparse": sparse,
+            "payload": payload,
         }
     )
+
+
+def _parent_handle(assembly: ContextAssembly | None) -> Any:
+    return None if assembly is None else assembly._parent_handle()
 
 
 def _keys(what: str, values: Iterable[str]) -> list[str]:
@@ -360,6 +367,7 @@ class Namespace(_Handle):
                 Metric(schema.metric).value,
                 schema._attr_names(),
                 indexed=sorted(schema.indexed),
+                chunks=schema._chunks_json(),
                 **_open_kwargs(cache, read_budget, fetch, staleness),
             )
         )
@@ -405,6 +413,7 @@ class Namespace(_Handle):
         vectors: Any | None = None,
         attrs: Iterable[Mapping[str, Any] | None] | None = None,
         sparse: Iterable[_input.SparseLike | None] | None = None,
+        payloads: Iterable[bytes | bytearray | None] | None = None,
         key: str | None = None,
         retry_from: int | None = None,
         target_bytes: int = 33554432,
@@ -414,7 +423,11 @@ class Namespace(_Handle):
 
         Pass rows (dicts with ``id``, ``vector``, optional ``attrs`` and
         ``sparse``), an Arrow table or stream (pyarrow, Polars, DuckDB), or
-        columns with ``ids=`` and ``vectors=`` (a 2-D array). A big unkeyed
+        columns with ``ids=`` and ``vectors=`` (a 2-D array). A record can carry
+        a ``payload`` (bytes, up to 1 MiB): a ``"payload"`` key in a row, a
+        binary ``payload`` column in an Arrow table, or ``payloads=`` beside
+        ``ids=``. It is stored apart from the attributes and read only by
+        ``get(..., payload=True)``. A big unkeyed
         write is split into batches; if one fails, the error's ``last_seq``
         says how far it got. ``key`` makes the write idempotent;
         ``retry_from`` looks for an earlier attempt from that sequence number.
@@ -429,7 +442,7 @@ class Namespace(_Handle):
         ``last_seq``) writes only the chunks that are missing. ``target_bytes`` and
         ``depth`` apply to Arrow input only.
         """
-        batch = _input.to_batch(data, ids, vectors, attrs, sparse)
+        batch = _input.to_batch(data, ids, vectors, attrs, sparse, payloads)
         return self._handle().upsert(
             batch, key=key, retry_from=retry_from, target_bytes=target_bytes, depth=depth
         )
@@ -480,6 +493,7 @@ class Namespace(_Handle):
         now: int | None = None,
         depth_policy: DepthPolicy | None = None,
         diversity: Diversity | None = None,
+        assembly: ContextAssembly | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -494,8 +508,11 @@ class Namespace(_Handle):
             ranking,
             depth_policy,
             diversity,
+            assembly,
         )
-        return SearchResponse._from_json(self._handle().search(request))
+        return SearchResponse._from_json(
+            self._handle().search(request, parents=_parent_handle(assembly))
+        )
 
     def query_sparse(
         self, terms: _input.SparseLike, top_k: int = 10, *, filter: Expr | None = None
@@ -532,11 +549,12 @@ class Namespace(_Handle):
         attrs: bool | Sequence[str] = True,
         vectors: bool = False,
         sparse: bool = False,
+        payload: bool = False,
     ) -> GetResult:
         """The live records with these ids (at most 1,000), newest version
         winning, in the order asked; ids with none are in ``missing``.
         ``attrs`` is ``True`` (all), ``False`` (none) or field names."""
-        options = _get_options(attrs, vectors, sparse)
+        options = _get_options(attrs, vectors, sparse, payload)
         return GetResult._from_json(self._handle().get(_keys("get", ids), options))
 
     def lookup(
@@ -547,12 +565,13 @@ class Namespace(_Handle):
         attrs: bool | Sequence[str] = True,
         vectors: bool = False,
         sparse: bool = False,
+        payload: bool = False,
     ) -> GetResult:
         """The live records whose indexed string (or string set) ``field``
         equals one of ``values`` (at most 1,000), by value asked then id;
         values matching nothing are in ``missing``. Exact, read through
         attribute indexes where ``index_attrs`` built them."""
-        options = _get_options(attrs, vectors, sparse)
+        options = _get_options(attrs, vectors, sparse, payload)
         return GetResult._from_json(self._handle().lookup(field, _keys("lookup", values), options))
 
     def index_attrs(self, *, rebuild: bool = False) -> IndexAttrsReport:
@@ -698,6 +717,7 @@ class AsyncNamespace(_Handle):
             Metric(schema.metric).value,
             schema._attr_names(),
             indexed=sorted(schema.indexed),
+            chunks=schema._chunks_json(),
             **_open_kwargs(cache, read_budget, fetch, staleness),
         )
         handle = cls(ns)
@@ -742,13 +762,14 @@ class AsyncNamespace(_Handle):
         vectors: Any | None = None,
         attrs: Iterable[Mapping[str, Any] | None] | None = None,
         sparse: Iterable[_input.SparseLike | None] | None = None,
+        payloads: Iterable[bytes | bytearray | None] | None = None,
         key: str | None = None,
         retry_from: int | None = None,
         target_bytes: int = 33554432,
         depth: int = 2,
     ) -> int:
         """Write documents; see ``Namespace.upsert``."""
-        batch = _input.to_batch(data, ids, vectors, attrs, sparse)
+        batch = _input.to_batch(data, ids, vectors, attrs, sparse, payloads)
         return await self._handle().upsert_async(
             batch, key=key, retry_from=retry_from, target_bytes=target_bytes, depth=depth
         )
@@ -794,6 +815,7 @@ class AsyncNamespace(_Handle):
         now: int | None = None,
         depth_policy: DepthPolicy | None = None,
         diversity: Diversity | None = None,
+        assembly: ContextAssembly | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -808,8 +830,11 @@ class AsyncNamespace(_Handle):
             ranking,
             depth_policy,
             diversity,
+            assembly,
         )
-        return SearchResponse._from_json(await self._handle().search_async(request))
+        return SearchResponse._from_json(
+            await self._handle().search_async(request, parents=_parent_handle(assembly))
+        )
 
     async def query_sparse(
         self, terms: _input.SparseLike, top_k: int = 10, *, filter: Expr | None = None
@@ -846,9 +871,10 @@ class AsyncNamespace(_Handle):
         attrs: bool | Sequence[str] = True,
         vectors: bool = False,
         sparse: bool = False,
+        payload: bool = False,
     ) -> GetResult:
         """Records by id; see ``Namespace.get``."""
-        options = _get_options(attrs, vectors, sparse)
+        options = _get_options(attrs, vectors, sparse, payload)
         return GetResult._from_json(await self._handle().get_async(_keys("get", ids), options))
 
     async def lookup(
@@ -859,9 +885,10 @@ class AsyncNamespace(_Handle):
         attrs: bool | Sequence[str] = True,
         vectors: bool = False,
         sparse: bool = False,
+        payload: bool = False,
     ) -> GetResult:
         """Records by an indexed key field; see ``Namespace.lookup``."""
-        options = _get_options(attrs, vectors, sparse)
+        options = _get_options(attrs, vectors, sparse, payload)
         raw = await self._handle().lookup_async(field, _keys("lookup", values), options)
         return GetResult._from_json(raw)
 

@@ -26,6 +26,8 @@ pub(crate) struct Gathered {
     pub(crate) bound: Option<Bound>,
     /// The last round's answer, when expansion already ranked it.
     pub(crate) finished: Option<Finished>,
+    /// The context built from the page, when the request asked for one
+    pub(crate) context: Option<super::context::Built>,
 }
 
 /// What a request's pins resolved to on the attempt's snapshot.
@@ -96,6 +98,7 @@ pub(crate) fn finish(
         diversity: request.diversity.is_some(),
         diversity_dropped: Vec::new(),
         expansions: Vec::new(),
+        context: None,
     };
     let (hits, group_counts, dropped) = match &request.diversity {
         None => {

@@ -375,7 +375,7 @@ impl PyNamespace {
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
-                        staleness_secs=None))]
+                        staleness_secs=None, chunks=None))]
     #[allow(clippy::too_many_arguments)]
     fn create(
         py: Python<'_>,
@@ -396,8 +396,10 @@ impl PyNamespace {
         fetch_part_size: Option<u64>,
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
+        chunks: Option<String>,
     ) -> PyResult<Self> {
-        let schema = schema::from_args(dim, metric, &attrs, &indexed).map_err(error::input)?;
+        let schema = schema::from_args(dim, metric, &attrs, &indexed, chunks.as_deref())
+            .map_err(error::input)?;
         let settings = Settings {
             read_budget,
             cache_ram_bytes,
@@ -420,7 +422,7 @@ impl PyNamespace {
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
-                        staleness_secs=None))]
+                        staleness_secs=None, chunks=None))]
     #[allow(clippy::too_many_arguments)]
     fn create_async<'py>(
         py: Python<'py>,
@@ -441,8 +443,10 @@ impl PyNamespace {
         fetch_part_size: Option<u64>,
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
+        chunks: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let schema = schema::from_args(dim, metric, &attrs, &indexed).map_err(error::input)?;
+        let schema = schema::from_args(dim, metric, &attrs, &indexed, chunks.as_deref())
+            .map_err(error::input)?;
         let settings = Settings {
             read_budget,
             cache_ram_bytes,
@@ -698,15 +702,27 @@ impl PyNamespace {
         self.report_async(py, |ns| lookup_call(ns, field, values, o))
     }
 
-    fn search(&self, py: Python<'_>, request: &str) -> PyResult<String> {
+    #[pyo3(signature = (request, parents=None))]
+    fn search(
+        &self,
+        py: Python<'_>,
+        request: &str,
+        parents: Option<&Bound<'_, PyNamespace>>,
+    ) -> PyResult<String> {
         let ns = self.handle()?;
-        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        let request = parse_search_with(request, parents)?;
         runtime::block_on(py, search_call(ns, request))
     }
 
-    fn search_async<'py>(&self, py: Python<'py>, request: &str) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (request, parents=None))]
+    fn search_async<'py>(
+        &self,
+        py: Python<'py>,
+        request: &str,
+        parents: Option<&Bound<'py, PyNamespace>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let ns = self.handle()?;
-        let request = serde_json::from_str(request).map_err(|e| error::input(e.to_string()))?;
+        let request = parse_search_with(request, parents)?;
         runtime::spawn(py, search_call(ns, request))
     }
 
@@ -880,6 +896,32 @@ async fn lookup_call(
     let values: Vec<&str> = values.iter().map(String::as_str).collect();
     let r = ns.lookup(&field, &values, &o).await.map_err(error::to_py)?;
     serde_json::to_string(&r).map_err(|e| error::input(e.to_string()))
+}
+
+/// A search request as the core's serde form, built by `itzma/search.py`.
+fn parse_search(request: &str) -> PyResult<SearchRequest> {
+    serde_json::from_str(request).map_err(|e| error::input(format!("search: {e}")))
+}
+
+/// [`parse_search`], with the namespace a context reads its parent records
+/// from: a handle is not part of the request's JSON, so the request names
+/// `"namespace"` and this attaches the handle.
+fn parse_search_with(
+    request: &str,
+    parents: Option<&Bound<'_, PyNamespace>>,
+) -> PyResult<SearchRequest> {
+    let mut request = parse_search(request)?;
+    if let Some(parents) = parents {
+        let handle = parents.get().handle()?;
+        request.assembly = Some(
+            request
+                .assembly
+                .take()
+                .ok_or_else(|| error::input("search: parents were given with no assembly".into()))?
+                .parents_in(handle),
+        );
+    }
+    Ok(request)
 }
 
 async fn search_call(ns: Arc<Namespace>, request: SearchRequest) -> PyResult<String> {

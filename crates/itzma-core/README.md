@@ -28,6 +28,7 @@ async fn main() -> itzma_core::Result<()> {
         vector: vec![0.9, 0.1, 0.0],
         attrs: None,
         sparse: None,
+        payload: None,
     }])
     .await?;
     Ok(())

@@ -30,6 +30,7 @@ async fn search_answers_have_stable_ids_scores_and_source_ranks() {
                 vector: vector.into(),
                 attrs: Some(serde_json::json!({ "group": group })),
                 sparse: Some(vec![(7, weight)]),
+                payload: None,
             })
             .collect(),
     )

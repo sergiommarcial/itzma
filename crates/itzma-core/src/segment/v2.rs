@@ -597,6 +597,7 @@ pub(super) fn decode(r: Reader<'_>, version: u32, dim: usize) -> Result<Layer> {
             vector,
             attrs,
             sparse: None,
+            payload: None,
         });
     }
 
@@ -743,6 +744,7 @@ mod tests {
             vector: v.to_vec(),
             attrs,
             sparse: None,
+            payload: None,
         })
     }
 

@@ -34,6 +34,7 @@ fn docs(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
             vector: rng.vector(DIM),
             attrs: Some(serde_json::json!({ "tag": if i % 10 == 0 { "rare" } else { "common" } })),
             sparse: Some(vec![((i % 7) as u32, 1.0), (7 + (i % 5) as u32, 0.5)]),
+            payload: None,
         })
         .collect()
 }
@@ -256,6 +257,7 @@ fn around(rng: &mut Lcg, prefix: &str, n: usize, centre: f32, rare_every: usize)
                 "tag": if i % rare_every == 0 { "rare" } else { "common" }
             })),
             sparse: Some(vec![(1, 1.0)]),
+            payload: None,
         })
         .collect()
 }

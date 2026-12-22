@@ -10,7 +10,9 @@ use common::faulty::{Fault, FaultyStore};
 use common::{assert_consistent, cas_backends, doc, schema, snapshot};
 use itzma_core::manifest;
 use itzma_core::segment;
-use itzma_core::wal::{self, FORMAT_VERSION, KEYED_FORMAT_VERSION, SPARSE_FORMAT_VERSION};
+use itzma_core::wal::{
+    self, FORMAT_VERSION, KEYED_FORMAT_VERSION, PAYLOAD_FORMAT_VERSION, SPARSE_FORMAT_VERSION,
+};
 use itzma_core::{CompactionOptions, Document, ItzmaError, Metric, Namespace, WriteKey};
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -92,6 +94,7 @@ fn sparse_doc(id: &str, v: &[f32], terms: &[(u32, f32)]) -> Document {
         vector: v.to_vec(),
         attrs: None,
         sparse: Some(terms.to_vec()),
+        payload: None,
     }
 }
 
@@ -750,4 +753,122 @@ async fn a_batch_made_too_big_by_its_sparse_column_is_refused_and_writes_nothing
     let err = ns.upsert(docs).await.unwrap_err();
     assert!(matches!(err, ItzmaError::BatchTooLarge { .. }), "{err:?}");
     assert_eq!(snapshot(&*store).await, before);
+}
+
+/// A namespace one level under the payload level (13): what a build
+/// that knows geo points but not payloads left behind.
+async fn at_level_12(store: Arc<dyn ObjectStore>) -> Namespace {
+    Namespace::create(store.clone(), "docs", schema(2, Metric::L2))
+        .await
+        .unwrap();
+    set_level(&*store, "docs", PAYLOAD_FORMAT_VERSION - 1).await;
+    Namespace::open(store, "docs").await.unwrap()
+}
+
+fn payload_doc(id: &str, payload: &[u8]) -> Document {
+    let mut d = doc(id, &[0.0, 0.0]);
+    d.payload = Some(payload.to_vec().into());
+    d
+}
+
+fn too_old_for_payload(err: ItzmaError) {
+    assert!(
+        matches!(err, ItzmaError::WalFormatTooOld { have: 12, need } if need == PAYLOAD_FORMAT_VERSION),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_namespace_below_level_13_refuses_every_payload_write_and_writes_nothing() {
+    for b in common::backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = at_level_12(b.store.clone()).await;
+        let before = snapshot(&*b.store).await;
+
+        too_old_for_payload(
+            ns.upsert(vec![payload_doc("a", b"text")])
+                .await
+                .unwrap_err(),
+        );
+        too_old_for_payload(
+            ns.upsert_keyed(&WriteKey::new("k"), vec![payload_doc("a", b"text")])
+                .await
+                .unwrap_err(),
+        );
+        // An empty payload is still a payload.
+        too_old_for_payload(ns.upsert(vec![payload_doc("a", b"")]).await.unwrap_err());
+
+        let ids = b"ab".to_vec();
+        let cols = itzma_core::DocColumns::new(ids, vec![0, 1, 2], vec![0.0; 4], 2)
+            .unwrap()
+            .with_payload(
+                itzma_core::PayloadColumn::new(vec![true, false], vec![0, 4, 4], b"text".to_vec())
+                    .unwrap(),
+            )
+            .unwrap();
+        too_old_for_payload(ns.upsert_columns(&cols).await.unwrap_err());
+        too_old_for_payload(
+            ns.upsert_columns_keyed(&WriteKey::new("k"), &cols)
+                .await
+                .unwrap_err(),
+        );
+
+        assert_eq!(snapshot(&*b.store).await, before, "the store changed");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_upsert_is_unaffected_by_being_below_the_payload_level() {
+    let ns = at_level_12(common::memory()).await;
+    ns.upsert(vec![doc("a", &[0.0, 0.0])]).await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrading_to_the_payload_level_allows_a_payload_upsert() {
+    for b in common::cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = at_level_12(b.store.clone()).await;
+        ns.upgrade_wal_format(PAYLOAD_FORMAT_VERSION).await.unwrap();
+
+        ns.upsert(vec![payload_doc("a", b"text")]).await.unwrap();
+        assert_eq!(level(&*b.store).await, PAYLOAD_FORMAT_VERSION);
+    }
+}
+
+/// The batch size limit counts the payload bytes, and a refused batch writes
+/// nothing.
+#[tokio::test]
+async fn a_batch_made_too_big_by_its_payloads_is_refused_and_writes_nothing() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", schema(2, Metric::L2))
+        .await
+        .unwrap();
+    let before = snapshot(&*store).await;
+    let payload = vec![7u8; itzma_core::document::MAX_PAYLOAD_BYTES];
+    // 1 MiB a document, so 70 pass the 64 MiB limit.
+    let docs: Vec<Document> = (0..70)
+        .map(|i| payload_doc(&format!("d{i:03}"), &payload))
+        .collect();
+    let err = ns.upsert(docs).await.unwrap_err();
+    assert!(matches!(err, ItzmaError::BatchTooLarge { .. }), "{err:?}");
+    assert_eq!(snapshot(&*store).await, before);
+}
+
+#[tokio::test]
+async fn a_payload_over_the_limit_is_refused_before_any_storage_call() {
+    let store = FaultyStore::new(common::memory());
+    let ns = Namespace::create(store.clone(), "docs", schema(2, Metric::L2))
+        .await
+        .unwrap();
+    store.reset_ops();
+    let too_big = vec![0u8; itzma_core::document::MAX_PAYLOAD_BYTES + 1];
+    let err = ns
+        .upsert(vec![payload_doc("a", &too_big)])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ItzmaError::InvalidVector(_)), "{err:?}");
+    assert_eq!(store.ops(), 0);
+    // Exactly the limit is fine.
+    let at_limit = vec![0u8; itzma_core::document::MAX_PAYLOAD_BYTES];
+    ns.upsert(vec![payload_doc("a", &at_limit)]).await.unwrap();
 }

@@ -349,6 +349,7 @@ async fn queries_are_unchanged_by_compaction() {
                         vector: rng.vector(DIM),
                         attrs: None,
                         sparse: None,
+                        payload: None,
                     })
                     .collect();
                 for d in &docs {
@@ -937,6 +938,7 @@ async fn a_fold_writes_sparse_bin_only_when_a_document_has_one() {
         vector: vec![1.0],
         attrs: None,
         sparse: Some(vec![(3, 0.5)]),
+        payload: None,
     }])
     .await
     .expect("upsert");
@@ -967,6 +969,162 @@ async fn a_fold_with_no_sparse_documents_writes_no_sparse_bin() {
     ));
 }
 
+fn payload_doc(id: &str, v: &[f32], payload: &[u8]) -> Document {
+    Document {
+        payload: Some(payload.to_vec().into()),
+        ..doc(id, v)
+    }
+}
+
+#[tokio::test]
+async fn a_fold_writes_payload_bin_only_when_a_row_has_a_payload() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", schema(1, Metric::L2))
+        .await
+        .expect("create");
+    ns.upsert(vec![doc("a", &[1.0])]).await.expect("upsert");
+    ns.compact(&DEFAULT).await.expect("compact");
+    let first = itzma_core::payload::payload_path("docs", &segment::segment_id(1, 1));
+    assert!(matches!(
+        store.get(&first).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+
+    // An empty payload is a payload: the sidecar exists.
+    ns.upsert(vec![payload_doc("b", &[1.0], b"")])
+        .await
+        .expect("upsert");
+    ns.compact(&DEFAULT).await.expect("compact");
+    let second = itzma_core::payload::payload_path("docs", &segment::segment_id(2, 2));
+    assert!(store.get(&second).await.is_ok(), "payload.bin must exist");
+    assert_consistent(store, 1, Metric::L2).await;
+}
+
+/// A fold whose publish fails leaves its segment as an orphan; the rerun
+/// reuses a `payload.bin` that is the same and refuses one that differs.
+#[tokio::test]
+async fn a_rerun_reuses_payload_bin_and_a_different_one_is_corrupt_segment() {
+    for damage in [None, Some(false), Some(true)] {
+        let inner = Arc::new(InMemory::new());
+        let store = FaultyStore::new(inner.clone());
+        let ns = Namespace::create(store.clone(), "docs", schema(1, Metric::L2))
+            .await
+            .unwrap();
+        ns.upsert(vec![
+            payload_doc("a", &[1.0], b"first chunk of text"),
+            doc("b", &[2.0]),
+        ])
+        .await
+        .unwrap();
+        store.fail_puts(
+            "manifest/current.json",
+            PutKind::Update,
+            Fault::Generic,
+            Some(1),
+        );
+        ns.compact(&DEFAULT).await.unwrap_err();
+        let path = itzma_core::payload::payload_path("docs", &segment::segment_id(1, 1));
+        let mut bytes = inner
+            .get(&path)
+            .await
+            .expect("the orphan's payload.bin stays")
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        match damage {
+            None => {}
+            Some(true) => {
+                bytes.pop();
+            }
+            Some(false) => {
+                let at = bytes.len() / 2;
+                bytes[at] ^= 1;
+            }
+        }
+        inner.put(&path, bytes.into()).await.unwrap();
+        let result = ns.compact(&DEFAULT).await;
+        match damage {
+            None => {
+                assert!(
+                    matches!(result, Ok(Compaction::Published { .. })),
+                    "{result:?}"
+                );
+                assert_consistent(store, 1, Metric::L2).await;
+            }
+            Some(_) => {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(&err, ItzmaError::CorruptSegment { reason, .. } if reason.contains("differs")),
+                    "{damage:?}: {err:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same for payloads: the merge must read each retired
+/// segment's `payload.bin`, or the new segment silently has none.
+#[tokio::test]
+async fn a_merge_keeps_the_payloads_of_the_segments_it_retires() {
+    let opts = CompactionOptions {
+        max_segments: 2,
+        max_segment_bytes: itzma_core::compaction::DEFAULT_MAX_SEGMENT_BYTES,
+    };
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = Namespace::create(b.store.clone(), "docs", schema(1, Metric::L2))
+            .await
+            .unwrap();
+        for id in ["a", "b"] {
+            ns.upsert(vec![payload_doc(
+                id,
+                &[1.0],
+                format!("text of {id}").as_bytes(),
+            )])
+            .await
+            .unwrap();
+            ns.compact(&opts).await.unwrap();
+        }
+        ns.upsert(vec![
+            payload_doc("c", &[1.0], b"text of c"),
+            doc("d", &[2.0]),
+        ])
+        .await
+        .unwrap();
+        let merged = segment::segment_id(1, 3);
+        assert!(matches!(
+            ns.compact(&opts).await.unwrap(),
+            Compaction::Published {
+                merged_segments: 2,
+                ..
+            }
+        ));
+        assert_eq!(live(&*b.store, "docs").await.0, vec![merged]);
+        let got = ns
+            .get(
+                &["a", "b", "c", "d"],
+                &itzma_core::GetOptions::default().payload(true),
+            )
+            .await
+            .unwrap();
+        let payloads: Vec<Option<&[u8]>> =
+            got.records.iter().map(|r| r.payload.as_deref()).collect();
+        assert_eq!(
+            payloads,
+            [
+                Some(&b"text of a"[..]),
+                Some(&b"text of b"[..]),
+                Some(&b"text of c"[..]),
+                None
+            ],
+            "{}",
+            b.name
+        );
+        assert_consistent(b.store.clone(), 1, Metric::L2).await;
+    }
+}
+
 /// A merge rebuilds its layer from the segments it retires, whose `data.bin`
 /// does not carry sparse vectors. The new segment's `sparse.bin` must still
 /// hold them.
@@ -981,6 +1139,7 @@ async fn a_merge_keeps_the_sparse_vectors_of_the_segments_it_retires() {
         vector: vec![1.0],
         attrs: None,
         sparse: Some(vec![(term, 1.0)]),
+        payload: None,
     };
     for b in cas_backends() {
         eprintln!("backend: {}", b.name);
@@ -1032,6 +1191,7 @@ async fn every_merge_group_fits_a_budget_validate_accepts() {
         vector: vec![1.0, 0.0],
         attrs: None,
         sparse: Some((0..500).map(|t| (t, 1.0)).collect()),
+        payload: None,
     };
     const BUDGET: u64 = 100 * 1024;
     let opts = CompactionOptions {
@@ -1297,6 +1457,7 @@ async fn orphaned_merge(inner: Arc<InMemory>) -> (Arc<FaultyStore>, Namespace, S
             .map(|i| {
                 let mut d = doc(&format!("s{s}-{i:04}"), &[i as f32, s as f32]);
                 d.sparse = Some(vec![(i, 1.0), (i + 1, 0.5)]);
+                d.payload = Some(format!("text of s{s}-{i:04}").into_bytes().into());
                 d
             })
             .collect();
@@ -1326,6 +1487,10 @@ async fn a_rerun_reuses_its_orphan_after_a_streamed_compare() {
         .head(&itzma_core::sparse::sparse_path("docs", &id))
         .await
         .expect("the orphan's sparse.bin stays");
+    inner
+        .head(&itzma_core::payload::payload_path("docs", &id))
+        .await
+        .expect("the orphan's payload.bin stays");
     let one = CompactionOptions {
         max_segments: 1,
         ..DEFAULT
@@ -1343,7 +1508,7 @@ async fn a_differing_orphan_is_refused_piece_by_piece() {
         max_segments: 1,
         ..DEFAULT
     };
-    for file in ["data.bin", "sparse.bin"] {
+    for file in ["data.bin", "sparse.bin", "payload.bin"] {
         for truncate in [false, true] {
             let inner = Arc::new(InMemory::new());
             let (store, ns, id) = orphaned_merge(inner.clone()).await;
@@ -1413,6 +1578,74 @@ async fn a_merge_with_a_cap_above_the_budget_is_refused_before_any_segment_is_re
     let err = small.compact(&one).await.unwrap_err();
     assert!(matches!(err, ItzmaError::InvalidConfig(_)), "{err:?}");
     assert_untouched(&*inner, &before).await;
+}
+
+/// Segments over 1 MiB are merged in windows; each window's payload rows come
+/// from `payload.bin`, aligned with the data rows, newest version winning.
+#[tokio::test]
+async fn a_streamed_merge_keeps_payloads() {
+    for b in cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let dim = 256;
+        let ns = Namespace::create(b.store.clone(), "docs", schema(dim, Metric::L2))
+            .await
+            .unwrap();
+        let roomy = CompactionOptions {
+            max_segments: 8,
+            ..DEFAULT
+        };
+        let mut rng = Lcg(11);
+        for s in 0..3u32 {
+            let docs = (0..1200u32)
+                .map(|i| {
+                    let mut d = doc(&format!("d{i:05}"), &rng.vector(dim));
+                    d.payload = match (i + s) % 3 {
+                        0 => None,
+                        1 => Some(bytes::Bytes::new()),
+                        _ => Some(format!("segment {s}, record {i}").into_bytes().into()),
+                    };
+                    d
+                })
+                .collect();
+            ns.upsert(docs).await.unwrap();
+            ns.compact(&roomy).await.unwrap();
+        }
+        ns.delete((0..1200).step_by(5).map(|i| format!("d{i:05}")).collect())
+            .await
+            .unwrap();
+
+        let ids: Vec<String> = (0..1200).map(|i| format!("d{i:05}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let options = itzma_core::GetOptions::default().payload(true);
+        let mut before = Vec::new();
+        for chunk in ids.chunks(500) {
+            before.extend(ns.get(chunk, &options).await.unwrap().records);
+        }
+        assert_eq!(before.len(), 960);
+
+        let largest = data_sizes(&*b.store).await[0];
+        assert!(largest > 1024 * 1024, "{largest}");
+        let merge = CompactionOptions {
+            max_segments: 1,
+            max_segment_bytes: largest + largest / 2,
+        };
+        match ns.compact(&merge).await.unwrap() {
+            Compaction::Published { segments, .. } => assert!(segments.len() >= 2),
+            other => panic!("expected a merge, got {other:?}"),
+        }
+        let mut after = Vec::new();
+        for chunk in ids.chunks(500) {
+            after.extend(ns.get(chunk, &options).await.unwrap().records);
+        }
+        assert_eq!(after, before, "{}", b.name);
+        assert!(
+            before
+                .iter()
+                .any(|r| r.payload.as_deref().is_some_and(|p| !p.is_empty())),
+            "the fixture holds payloads"
+        );
+        assert_consistent(b.store.clone(), dim, Metric::L2).await;
+    }
 }
 
 #[tokio::test]

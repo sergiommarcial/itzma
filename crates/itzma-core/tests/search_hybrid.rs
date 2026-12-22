@@ -156,6 +156,7 @@ async fn an_sq8_rank_inversion_does_not_reach_fusion() {
         vector: vec![x],
         attrs: None,
         sparse: None,
+        payload: None,
     };
     // 0 and 255 make the codec's step exactly 1.
     let rows = [("a", 10.45), ("b", 10.8), ("lo", 0.0), ("hi", 255.0)];
@@ -204,6 +205,7 @@ async fn a_sparse_only_match_is_eligible_inside_the_radius_and_not_outside() {
         vector: vec![x; 4],
         attrs: Some(serde_json::json!({ "loc": { "lat": lat, "lon": -3.0 } })),
         sparse: weight.map(|w| vec![(7, w)]),
+        payload: None,
     };
     let here = GeoPoint::new(40.0, -3.0).unwrap();
     let mut docs = vec![at("near", 40.0, 9.0, None)];
@@ -299,6 +301,7 @@ fn version(tag: &str, x: f32) -> Document {
         vector: vec![x; DIM],
         attrs: Some(serde_json::json!({ "tag": tag })),
         sparse: Some(vec![(1, if tag == "a" { 2.0 } else { 3.0 })]),
+        payload: None,
     }
 }
 
@@ -314,6 +317,7 @@ async fn staged(store: Arc<dyn ObjectStore>) -> (Namespace, Arc<FaultyStore>) {
             vector: vec![0.5 + i as f32 * 0.001; DIM],
             attrs: Some(serde_json::json!({ "tag": "f" })),
             sparse: Some(vec![(2, 1.0), (1, 0.01)]),
+            payload: None,
         })
         .collect();
     all.push(version("a", 0.01));
@@ -572,6 +576,7 @@ async fn the_read_budget_is_shared_by_the_sources() {
                     vector: rng.vector(DIM),
                     attrs: None,
                     sparse: None,
+                    payload: None,
                 })
                 .collect(),
         )

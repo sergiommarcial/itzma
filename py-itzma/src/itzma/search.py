@@ -11,17 +11,21 @@ by its own score.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
 from itzma.exceptions import InvalidInput, InvalidQuery, InvalidVector
 from itzma.geo import GeoPoint
+
+if TYPE_CHECKING:
+    from itzma.results import Record
 
 
 def _vector(vector: Any) -> list[float]:
@@ -471,6 +475,183 @@ class Diversity:
 
 
 @dataclass(frozen=True)
+class Budget:
+    """How much a context may hold: at most ``max_bytes`` of payload and
+    at most ``max_units`` of the ``number`` attribute named by ``units_field`` (token
+    counts the application stored at write time; Itzma has no tokenizer). Chunks are
+    placed in a fixed order, matches first, and one that does not fit is skipped whole,
+    never cut."""
+
+    max_bytes: int | None = None
+    max_units: int | None = None
+    units_field: str | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if (self.max_units is None) != (self.units_field is None):
+            raise InvalidInput("max_units and units_field go together")
+        wire: dict[str, Any] = {}
+        if self.max_bytes is not None:
+            wire["max_bytes"] = _index(self.max_bytes, "max_bytes")
+        if self.max_units is not None:
+            wire["max_units"] = {
+                "field": self.units_field,
+                "max": _index(self.max_units, "max_units"),
+            }
+        return wire
+
+
+@dataclass(frozen=True)
+class ContextHydrate:
+    """What each chunk and parent record of a context carries: ``attrs`` (``True``
+    for all, ``False`` for none, or field names), the ``payload`` (on by default) and
+    the ``vectors`` (off)."""
+
+    attrs: bool | Sequence[str] = True
+    payload: bool = True
+    vectors: bool = False
+
+    def _to_wire(self) -> dict[str, Any]:
+        if isinstance(self.attrs, str):
+            raise InvalidInput("attrs takes True, False or a list of field names, not one string")
+        attrs: Any = (
+            "All"
+            if self.attrs is True
+            else "None"
+            if self.attrs is False
+            else {"Fields": list(self.attrs)}
+        )
+        return {"attrs": attrs, "payload": self.payload, "vectors": self.vectors}
+
+
+class ParentNamespace(Protocol):
+    """A ``Namespace`` or ``AsyncNamespace``, for ``ContextAssembly.parents``."""
+
+    def _handle(self) -> Any: ...
+
+
+@dataclass(frozen=True)
+class ContextAssembly:
+    """Return, beside the hits, a context built from them: each matched
+    chunk's ``window`` neighbours on each side (at most 32), merged into ordered
+    windows per parent document, with the parent's own record when ``parents`` is
+    ``"same_namespace"`` (its id is the chunk ids' prefix) or a ``Namespace`` or
+    ``AsyncNamespace`` of parent records (read at that namespace's own state when the
+    request reaches it, and named in the response's ``parent_snapshot``). Everything it
+    adds passes the request's filter, and a chunk that does not, does not exist or does
+    not fit the ``budget`` ends its window and leaves no marker. It never changes which
+    hits are on the page, their order or their scores. In a namespace with no
+    ``ChunkIds`` every hit is its own parent."""
+
+    window: int
+    parents: Literal["none", "same_namespace"] | ParentNamespace = "none"
+    budget: Budget | None = None
+    hydrate: ContextHydrate = ContextHydrate()
+
+    def _to_wire(self) -> dict[str, Any]:
+        if self._parent_handle() is None and self.parents not in ("none", "same_namespace"):
+            raise InvalidInput('parents is "none", "same_namespace" or a namespace')
+        if self.budget is not None and not isinstance(self.budget, Budget):
+            raise InvalidInput(f"budget is a Budget, got {type(self.budget).__name__}")
+        if not isinstance(self.hydrate, ContextHydrate):
+            raise InvalidInput(f"hydrate is a ContextHydrate, got {type(self.hydrate).__name__}")
+        wire: dict[str, Any] = {
+            "window": _index(self.window, "window"),
+            "parents": "namespace" if self._parent_handle() is not None else self.parents,
+            "hydrate": self.hydrate._to_wire(),
+        }
+        if self.budget is not None:
+            wire["budget"] = self.budget._to_wire()
+        return wire
+
+    def _parent_handle(self) -> Any | None:
+        """The bridge handle of the namespace parents come from, if one was given."""
+        if isinstance(self.parents, str):
+            return None
+        return self.parents._handle() if hasattr(self.parents, "_handle") else None
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Where a matched chunk stood on the page: its ``rank`` from 1 and its ``score``."""
+
+    rank: int
+    score: float
+
+
+@dataclass(frozen=True)
+class ContextChunk:
+    """One chunk of a context: a hit (it has ``evidence``) or a neighbour added around
+    one. ``position`` is its place in its parent (0 for a hit that is no chunk)."""
+
+    id: str
+    position: int
+    evidence: Evidence | None
+    attrs: dict[str, Any] | None
+    vector: list[float] | None
+    payload: bytes | None
+
+
+@dataclass(frozen=True)
+class Window:
+    """A run of adjacent chunks of one parent, ``first`` to ``last`` by position."""
+
+    first: int
+    last: int
+    chunks: list[ContextChunk]
+
+
+@dataclass(frozen=True)
+class ParentContext:
+    """What came back for one parent document: its record (``parent``, when parents
+    are read and it passes the filter), its best hit's rank and its windows."""
+
+    parent_id: str
+    parent: Record | None
+    best_rank: int
+    windows: list[Window]
+
+    @staticmethod
+    def _from(raw: Mapping[str, Any]) -> ParentContext:
+        # results imports this module for `Snapshot`, so the import waits.
+        from itzma.results import Record
+
+        return ParentContext(
+            parent_id=raw["parent_id"],
+            parent=None if raw.get("parent") is None else Record._from(raw["parent"]),
+            best_rank=raw["best_rank"],
+            windows=[
+                Window(
+                    first=window["first"],
+                    last=window["last"],
+                    chunks=[
+                        ContextChunk(
+                            id=chunk["id"],
+                            position=chunk["position"],
+                            evidence=(
+                                None
+                                if chunk.get("evidence") is None
+                                else Evidence(
+                                    chunk["evidence"]["rank"],
+                                    _f32(chunk["evidence"]["score"]) or 0.0,
+                                )
+                            ),
+                            attrs=chunk.get("attrs"),
+                            vector=chunk.get("vector"),
+                            payload=(
+                                None
+                                if chunk.get("payload") is None
+                                else base64.b64decode(chunk["payload"], validate=True)
+                            ),
+                        )
+                        for chunk in window["chunks"]
+                    ],
+                )
+                for window in raw["windows"]
+            ],
+        )
+
+
+@dataclass(frozen=True)
 class GroupCount:
     """How many candidates a returned group had in the window the sources gave: a
     window count, not a count over the collection."""
@@ -529,6 +710,8 @@ class SearchResponse:
     group_counts: list[GroupCount] = field(default_factory=list)
     truncated: Literal["rounds", "candidates"] | None = None
     rounds: int = 0
+    context: list[ParentContext] = field(default_factory=list)
+    parent_snapshot: Snapshot | None = None
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -561,6 +744,12 @@ class SearchResponse:
             ],
             truncated=raw.get("truncated"),
             rounds=raw.get("rounds", 0),
+            context=[ParentContext._from(parent) for parent in raw.get("context", [])],
+            parent_snapshot=(
+                None
+                if raw.get("parent_snapshot") is None
+                else Snapshot(raw["parent_snapshot"]["generation"], raw["parent_snapshot"]["seq"])
+            ),
         )
 
 
@@ -602,6 +791,14 @@ def _diversity(diversity: Diversity | None) -> dict[str, Any]:
     if not isinstance(diversity, Diversity):
         raise InvalidInput(f"diversity is a Diversity, got {type(diversity).__name__}")
     return {"diversity": diversity._to_wire()}
+
+
+def _assembly(assembly: ContextAssembly | None) -> dict[str, Any]:
+    if assembly is None:
+        return {}
+    if not isinstance(assembly, ContextAssembly):
+        raise InvalidInput(f"assembly is a ContextAssembly, got {type(assembly).__name__}")
+    return {"assembly": assembly._to_wire()}
 
 
 def _trace(trace: SearchTrace) -> Any:
@@ -661,6 +858,7 @@ def _request_json(
     ranking: Ranking | None = None,
     depth_policy: DepthPolicy | None = None,
     diversity: Diversity | None = None,
+    assembly: ContextAssembly | None = None,
 ) -> str:
     """The core's ``SearchRequest`` as JSON."""
     ranking = ranking or Ranking()
@@ -676,6 +874,7 @@ def _request_json(
             **ranking._to_wire(),
             "depth_policy": _depth_policy(depth_policy),
             **_diversity(diversity),
+            **_assembly(assembly),
         },
         allow_nan=False,
     )

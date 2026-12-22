@@ -19,6 +19,7 @@ use crate::attrs::AttrSchema;
 use crate::bloom::Bloom;
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::payload::PayloadWriter;
 use crate::put::{Body, Spill, SpillFile};
 use crate::sparse::SparseWriter;
 
@@ -431,7 +432,27 @@ enum Layout {
     },
 }
 
-/// Encodes one segment object (version 2 or 3) and its `sparse.bin` from
+/// A segment's optional sidecar objects, written beside `data.bin`: each is
+/// present only when some row has what it holds. `T` is a [`Body`] while the
+/// segment is being written and a [`PutPayload`] once it is in memory.
+pub(crate) struct Sidecars<T> {
+    /// `sparse.bin`.
+    pub(crate) sparse: Option<T>,
+    /// `payload.bin`.
+    pub(crate) payload: Option<T>,
+}
+
+impl Sidecars<Body> {
+    /// Each sidecar in memory.
+    fn into_memory(self) -> Result<Sidecars<PutPayload>> {
+        Ok(Sidecars {
+            sparse: self.sparse.map(Body::into_memory).transpose()?,
+            payload: self.payload.map(Body::into_memory).transpose()?,
+        })
+    }
+}
+
+/// Encodes one segment object (version 2 or 3) and its sidecars from
 /// documents and tombstones given in strictly ascending id order.
 pub(crate) struct SegmentWriter {
     dim: usize,
@@ -445,6 +466,7 @@ pub(crate) struct SegmentWriter {
     last: String,
     any: bool,
     sparse: SparseWriter,
+    payload: PayloadWriter,
 }
 
 impl SegmentWriter {
@@ -490,6 +512,7 @@ impl SegmentWriter {
             last: String::new(),
             any: false,
             sparse: SparseWriter::new(),
+            payload: PayloadWriter::new(),
         })
     }
 
@@ -521,6 +544,7 @@ impl SegmentWriter {
         vector: &[f32],
         attrs: AttrIn<'_>,
         sparse: Option<&SparseVector>,
+        payload: Option<&Bytes>,
     ) -> Result<()> {
         if vector.len() != self.dim {
             return Err(ItzmaError::DimensionMismatch {
@@ -545,6 +569,7 @@ impl SegmentWriter {
         }
         self.vectors.push_f32s(vector);
         self.sparse.row(sparse)?;
+        self.payload.row(payload)?;
         self.docs += 1;
         Ok(())
     }
@@ -607,19 +632,17 @@ impl SegmentWriter {
         self.tombstones as usize
     }
 
-    /// The data object in file order, and its `sparse.bin` if any document
-    /// was given a sparse vector.
+    /// The data object in file order, and the sidecars the documents called
+    /// for: `sparse.bin` if any was given a sparse vector, `payload.bin` if
+    /// any was given a payload.
     ///
     /// # Errors
     ///
     /// [`ItzmaError::CorruptSegment`] for a first id longer than 4 GiB or more
-    /// rows than `sparse.bin` can count.
-    pub(crate) fn finish(self) -> Result<(PutPayload, Option<PutPayload>)> {
-        let (data, sparse) = self.finish_body()?;
-        Ok((
-            data.into_memory()?,
-            sparse.map(Body::into_memory).transpose()?,
-        ))
+    /// rows than a sidecar can count.
+    pub(crate) fn finish(self) -> Result<(PutPayload, Sidecars<PutPayload>)> {
+        let (data, sidecars) = self.finish_body()?;
+        Ok((data.into_memory()?, sidecars.into_memory()?))
     }
 
     /// Spill every section's sealed chunks to files under `spill`,
@@ -627,6 +650,7 @@ impl SegmentWriter {
     pub(crate) fn spill_to(&mut self, spill: &Spill) {
         self.vectors.spill_to(spill);
         self.sparse.spill_to(spill);
+        self.payload.spill_to(spill);
         match &mut self.layout {
             Layout::Blocked {
                 ids,
@@ -650,8 +674,9 @@ impl SegmentWriter {
     /// # Errors
     ///
     /// Those of `finish`, and a failed spill write.
-    pub(crate) fn finish_body(self) -> Result<(Body, Option<Body>)> {
+    pub(crate) fn finish_body(self) -> Result<(Body, Sidecars<Body>)> {
         let (sparse, any) = self.sparse.finish_body()?;
+        let (payload, any_payload) = self.payload.finish_body()?;
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(&MAGIC);
         header.extend_from_slice(&self.version.to_le_bytes());
@@ -753,7 +778,13 @@ impl SegmentWriter {
                 parts.push(Bytes::from(tail));
             }
         }
-        Ok((parts, any.then_some(sparse)))
+        Ok((
+            parts,
+            Sidecars {
+                sparse: any.then_some(sparse),
+                payload: any_payload.then_some(payload),
+            },
+        ))
     }
 }
 
@@ -850,11 +881,21 @@ mod tests {
                     .map(|t| (t as u32 * 7 + 1, rng.f32()))
                     .collect()
             });
+            // Payloads on a quarter of the layers' documents: none, empty and
+            // text of a few lengths.
+            let payload = match rng.below(8) {
+                0 => Some(Bytes::new()),
+                1 => Some(Bytes::from(
+                    "a payload of text ".repeat(rng.below(30) as usize + 1),
+                )),
+                _ => None,
+            };
             l.apply(WalOp::Upsert(Document {
                 id: id(rng, n),
                 vector: (0..dim).map(|_| rng.f32()).collect(),
                 attrs: attrs(rng),
                 sparse,
+                payload,
             }));
         }
         for _ in 0..rng.below(300) {
@@ -888,19 +929,28 @@ mod tests {
         for case in 0..300 {
             let dim = rng.below(9) as usize + 1;
             let layer = layer(&mut rng, dim);
-            let (data, sparse) = encode_parts(&layer, dim, 2, &AttrSchema::free_form()).unwrap();
+            let (data, sidecars) = encode_parts(&layer, dim, 2, &AttrSchema::free_form()).unwrap();
             same(
                 &join(&data),
                 &reference(&layer, dim),
                 &format!("data, case {case}"),
             );
             let want_sparse = layer.sorted_docs().iter().any(|d| d.sparse.is_some());
-            assert_eq!(sparse.is_some(), want_sparse, "case {case}");
-            if let Some(s) = sparse {
+            assert_eq!(sidecars.sparse.is_some(), want_sparse, "case {case}");
+            if let Some(s) = sidecars.sparse {
                 same(
                     &join(&s),
                     &crate::sparse::reference_encode(&layer).unwrap(),
                     &format!("sparse, case {case}"),
+                );
+            }
+            let want_payload = layer.sorted_docs().iter().any(|d| d.payload.is_some());
+            assert_eq!(sidecars.payload.is_some(), want_payload, "case {case}");
+            if let Some(p) = sidecars.payload {
+                same(
+                    &join(&p),
+                    &crate::payload::reference_encode(&layer).unwrap(),
+                    &format!("payload, case {case}"),
                 );
             }
         }
@@ -908,21 +958,21 @@ mod tests {
 
     #[test]
     fn an_empty_writer_is_an_empty_layer() {
-        let (data, sparse) = SegmentWriter::new(3, 2, &AttrSchema::free_form())
+        let (data, sidecars) = SegmentWriter::new(3, 2, &AttrSchema::free_form())
             .unwrap()
             .finish()
             .unwrap();
         assert_eq!(join(&data), reference(&Layer::new(), 3));
-        assert!(sparse.is_none());
+        assert!(sidecars.sparse.is_none() && sidecars.payload.is_none());
     }
 
     #[test]
     fn ids_out_of_order_are_refused() {
         {
             let mut w = SegmentWriter::new(1, 2, &AttrSchema::free_form()).unwrap();
-            w.doc("b", &[0.0], AttrIn::Json(b""), None).unwrap();
+            w.doc("b", &[0.0], AttrIn::Json(b""), None, None).unwrap();
             assert!(matches!(
-                w.doc("a", &[0.0], AttrIn::Json(b""), None),
+                w.doc("a", &[0.0], AttrIn::Json(b""), None, None),
                 Err(ItzmaError::CorruptSegment { .. })
             ));
             assert!(matches!(
@@ -931,7 +981,7 @@ mod tests {
             ));
             w.tombstone("c").unwrap();
             assert!(matches!(
-                w.doc("c", &[0.0], AttrIn::Json(b""), None),
+                w.doc("c", &[0.0], AttrIn::Json(b""), None, None),
                 Err(ItzmaError::CorruptSegment { .. })
             ));
         }
@@ -941,7 +991,7 @@ mod tests {
     fn a_vector_of_another_length_is_refused() {
         let mut w = SegmentWriter::new(2, 2, &AttrSchema::free_form()).unwrap();
         assert!(matches!(
-            w.doc("a", &[0.0], AttrIn::Json(b""), None),
+            w.doc("a", &[0.0], AttrIn::Json(b""), None, None),
             Err(ItzmaError::DimensionMismatch {
                 expected: 2,
                 got: 1
@@ -965,8 +1015,14 @@ mod tests {
         let mut w = SegmentWriter::new(dim, 2, &AttrSchema::free_form()).unwrap();
         let rows = 2 * SECTION_CHUNK / (dim * 4) + 10;
         for n in 0..rows {
-            w.doc(&format!("{n:08}"), &vec![0.5; dim], AttrIn::Json(b""), None)
-                .unwrap();
+            w.doc(
+                &format!("{n:08}"),
+                &vec![0.5; dim],
+                AttrIn::Json(b""),
+                None,
+                None,
+            )
+            .unwrap();
         }
         let (data, _) = w.finish().unwrap();
         assert!(data.iter().count() >= 3, "the vectors are several chunks");
@@ -984,6 +1040,12 @@ mod tests {
         let dim = 512;
         let rows = 2 * SECTION_CHUNK / (dim * 4) + 10;
         let sparse = vec![(3u32, 0.5f32), (9, 1.5)];
+        // Incompressible, so the payload blocks are big enough to seal.
+        let payload = Bytes::from(
+            (0..2000u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect::<Vec<u8>>(),
+        );
         let write = |spill: Option<&Spill>| {
             let mut w = SegmentWriter::new(dim, 2, &AttrSchema::free_form()).unwrap();
             if let Some(spill) = spill {
@@ -996,18 +1058,19 @@ mod tests {
                     &vec![n as f32; dim],
                     AttrIn::Json(attrs.as_bytes()),
                     Some(&sparse),
+                    Some(&payload),
                 )
                 .unwrap();
             }
             w.tombstone("zz").unwrap();
             w.finish_body().unwrap()
         };
-        let (plain, plain_sparse) = write(None);
+        let (plain, plain_sidecars) = write(None);
         let dir = tempfile::tempdir().unwrap();
         let spill = crate::put::UploadOptions::default()
             .spill_dir(Some(dir.path().to_owned()))
             .spill();
-        let (spilled, spilled_sparse) = write(Some(&spill));
+        let (spilled, spilled_sidecars) = write(Some(&spill));
         assert!(spilled.spilled(), "the sealed chunks went to files");
         let as_bytes = |p: PutPayload| Bytes::from(p);
         assert_eq!(
@@ -1015,8 +1078,33 @@ mod tests {
             as_bytes(plain.into_payload().await.unwrap())
         );
         assert_eq!(
-            as_bytes(spilled_sparse.unwrap().into_payload().await.unwrap()),
-            as_bytes(plain_sparse.unwrap().into_payload().await.unwrap())
+            as_bytes(
+                spilled_sidecars
+                    .sparse
+                    .unwrap()
+                    .into_payload()
+                    .await
+                    .unwrap()
+            ),
+            as_bytes(plain_sidecars.sparse.unwrap().into_payload().await.unwrap())
+        );
+        assert_eq!(
+            as_bytes(
+                spilled_sidecars
+                    .payload
+                    .unwrap()
+                    .into_payload()
+                    .await
+                    .unwrap()
+            ),
+            as_bytes(
+                plain_sidecars
+                    .payload
+                    .unwrap()
+                    .into_payload()
+                    .await
+                    .unwrap()
+            )
         );
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),
@@ -1060,6 +1148,7 @@ mod tests {
                 vector: vec![i as f32, 0.5, -1.0],
                 attrs,
                 sparse: None,
+                payload: None,
             }));
         }
         for i in 0..tombstones {
@@ -1098,7 +1187,7 @@ mod tests {
                         0 => AttrIn::Json(&json),
                         _ => AttrIn::Owned(doc.attrs.clone()),
                     };
-                    w.doc(&doc.id, &doc.vector, attrs, None).unwrap();
+                    w.doc(&doc.id, &doc.vector, attrs, None, None).unwrap();
                 }
                 for t in dead {
                     w.tombstone(t).unwrap();
@@ -1126,7 +1215,7 @@ mod tests {
                 } else {
                     AttrIn::Owned(doc.attrs.clone())
                 };
-                w.doc(&doc.id, &doc.vector, attrs, None).unwrap();
+                w.doc(&doc.id, &doc.vector, attrs, None, None).unwrap();
             }
             for t in dead {
                 w.tombstone(t).unwrap();
@@ -1156,6 +1245,7 @@ mod tests {
                 vector: vec![0.0; 3],
                 attrs,
                 sparse: None,
+                payload: None,
             }));
         }
         let bytes = encode_with_schema(&layer, &schema, 3).unwrap();
@@ -1180,6 +1270,7 @@ mod tests {
             vector: vec![0.0; 3],
             attrs: Some(serde_json::json!({"anything": [1, "x", null]})),
             sparse: None,
+            payload: None,
         }));
         let bytes = crate::segment::encode_as(&odd, 3, 3).unwrap();
         assert_eq!(
@@ -1196,6 +1287,7 @@ mod tests {
             vector: vec![0.0; 3],
             attrs: Some(serde_json::json!({"zz": 1})),
             sparse: None,
+            payload: None,
         }));
         let err = encode_with_schema(&layer, &typed(), 3).unwrap_err();
         assert!(matches!(err, ItzmaError::CorruptSegment { ref path, .. } if path == "(encoding)"));
@@ -1210,8 +1302,14 @@ mod tests {
             while let Some(t) = dead.next_if(|t| *t < doc.id.as_str()) {
                 w.tombstone(t).unwrap();
             }
-            w.doc(&doc.id, &doc.vector, AttrIn::Owned(doc.attrs.clone()), None)
-                .unwrap();
+            w.doc(
+                &doc.id,
+                &doc.vector,
+                AttrIn::Owned(doc.attrs.clone()),
+                None,
+                None,
+            )
+            .unwrap();
         }
         for t in dead {
             w.tombstone(t).unwrap();
@@ -1243,7 +1341,7 @@ mod tests {
             let mut w = SegmentWriter::new(3, 3, &schema.attrs)?;
             w.attr_blocks(blocks)?;
             for i in 0..docs {
-                w.doc(&format!("d{i:04}"), &[0.0; 3], AttrIn::Encoded, None)?;
+                w.doc(&format!("d{i:04}"), &[0.0; 3], AttrIn::Encoded, None, None)?;
             }
             w.finish().map(|_| ())
         };
