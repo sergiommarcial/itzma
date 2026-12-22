@@ -97,7 +97,7 @@ def test_chunk_ids_split_and_build_ids() -> None:
     assert ids_.split(ids_.id("p", 42) or "") == ("p", 42)
 
 
-def test_the_adr_fixture_gives_one_window_from_3_to_7(store: itzma.Store, ns_id: str) -> None:
+def test_the_fixture_gives_one_window_from_3_to_7(store: itzma.Store, ns_id: str) -> None:
     ns = world(store, ns_id)
     response = search(ns, ContextAssembly(window=1))
     assert [h.id for h in response.hits] == ["doc-17#0004", "doc-17#0006"]

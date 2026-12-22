@@ -858,6 +858,78 @@ def build_diverse_clusters(directory: Path, size: str, rng: random.Random) -> Bu
     return Built(files=("rows.jsonl",), rows=len(rows))
 
 
+_PAYLOAD_WORDS = ("amber", "birch", "cinder", "dune", "ember", "fjord", "grove", "harbor")
+
+
+def _payload_text(rng: random.Random, words: int) -> str:
+    return " ".join(rng.choice(_PAYLOAD_WORDS) for _ in range(words))
+
+
+def build_record_payloads(directory: Path, size: str, rng: random.Random) -> Built:
+    """Records with a payload of every kind: none, empty, a line, a paragraph and a long page.
+
+    `payload` is the text the record carries (null for none, "" for an empty one), so a
+    reader can tell no payload from an empty one after a round trip.
+    """
+    kinds = (None, "", "line", "paragraph", "page")
+    words = {"line": 6, "paragraph": 120, "page": 2_500}
+    rows = []
+    for number in range(30 if size == "small" else 10_000):
+        kind = kinds[number % len(kinds)]
+        payload = kind if kind in (None, "") else _payload_text(rng, words[kind])
+        rows.append(
+            {
+                "id": f"rec-{number:06d}",
+                "vector": [round(rng.random(), 6) for _ in range(4)],
+                "attrs": {"kind": kind or ("none" if kind is None else "empty")},
+                "payload": payload,
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    return Built(files=("rows.jsonl",), rows=len(rows))
+
+
+def build_chunked_documents(directory: Path, size: str, rng: random.Random) -> Built:
+    """Parent documents split into numbered chunks, with a parent record each and queries.
+
+    Chunk `doc-007#0012` is chunk 12 of `doc-007`. A chunk's vector sits in its document's
+    cluster and moves along the first axis with its position, so a query copied from a
+    chunk finds that chunk first. `queries.jsonl` names the chunk each query was copied
+    from. Even chunks belong to tenant `a`, odd ones to `b`.
+    """
+    parents = 6 if size == "small" else 400
+    per_parent = 12 if size == "small" else 40
+    rows = []
+    queries = []
+    for parent in range(parents):
+        center = [round(rng.uniform(-50, 50), 3) for _ in range(4)]
+        parent_id = f"doc-{parent:03d}"
+        rows.append(
+            {
+                "id": parent_id,
+                "vector": [1000.0, 0.0, 0.0, 0.0],
+                "attrs": {"tenant": "a", "tokens": 4},
+                "payload": f"title of {parent_id}",
+            }
+        )
+        for position in range(per_parent):
+            vector = [round(center[0] + position * 0.01, 6), *center[1:]]
+            rows.append(
+                {
+                    "id": f"{parent_id}#{position:04d}",
+                    "vector": vector,
+                    "attrs": {"tenant": "ab"[position % 2], "tokens": 10},
+                    "payload": _payload_text(rng, 40),
+                }
+            )
+        if parent % 2 == 0:
+            at = 3 + parent % (per_parent - 6)
+            queries.append({"vector": rows[-per_parent + at]["vector"], "parent": parent_id, "position": at})
+    write_jsonl(directory / "rows.jsonl", rows)
+    write_jsonl(directory / "queries.jsonl", queries)
+    return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -954,6 +1026,22 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_diverse_clusters,
         shown_by="py-itzma/tests/test_synthetic_diverse_clusters.py",
         readme="Diversity and expansion",
+    ),
+    Dataset(
+        name="record-payloads",
+        since="0.6.0",
+        summary="Records whose payload is absent, empty, a line, a paragraph or a long page, for payload storage and reads",
+        build=build_record_payloads,
+        shown_by="py-itzma/tests/test_synthetic_record_payloads.py",
+        readme="Record payloads",
+    ),
+    Dataset(
+        name="chunked-documents",
+        since="0.6.0",
+        summary="Parent documents split into numbered chunks with a parent record each and queries copied from chunks, for context assembly",
+        build=build_chunked_documents,
+        shown_by="py-itzma/tests/test_synthetic_chunked_documents.py",
+        readme="Context assembly",
     ),
     Dataset(
         name="ranked-documents",
