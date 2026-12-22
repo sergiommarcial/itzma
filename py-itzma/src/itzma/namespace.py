@@ -38,10 +38,13 @@ from itzma.search import (
     GeoDistance,
     Pin,
     Ranking,
+    SearchQuery,
     SearchResponse,
     SearchTrace,
     Source,
     _request_json,
+    batch_json,
+    batch_results,
 )
 from itzma.store import Cache, FetchPolicy, Store
 
@@ -131,8 +134,12 @@ def _keys(what: str, values: Iterable[str]) -> list[str]:
     return list(values)
 
 
-def _index_options(kind: str, min_rows: int, nlist: int | None, rebuild: bool) -> str:
-    return json.dumps({"kind": kind, "min_rows": min_rows, "nlist": nlist, "rebuild": rebuild})
+def _index_options(
+    kind: str, min_rows: int, nlist: int | None, rebuild: bool, field: str | None = None
+) -> str:
+    return json.dumps(
+        {"kind": kind, "min_rows": min_rows, "nlist": nlist, "rebuild": rebuild, "field": field}
+    )
 
 
 def _compact_options(max_segments: int, max_segment_bytes: int) -> str:
@@ -368,6 +375,7 @@ class Namespace(_Handle):
                 schema._attr_names(),
                 indexed=sorted(schema.indexed),
                 chunks=schema._chunks_json(),
+                vector_fields=schema._vector_fields_json(),
                 **_open_kwargs(cache, read_budget, fetch, staleness),
             )
         )
@@ -526,6 +534,21 @@ class Namespace(_Handle):
             self._handle().query_sparse(list(terms), _top_k(top_k), _sparse_options(filter))
         )
 
+    def search_batch(self, queries: Sequence[SearchQuery]) -> list[SearchResponse | ItzmaError]:
+        """Several searches on one snapshot, sharing their reads.
+
+        Each ``SearchQuery`` is answered as ``search`` would answer it on the
+        state the batch starts from, and every response carries the same
+        ``snapshot``. The result has one entry per query, in order: a
+        ``SearchResponse``, or the exception that query failed with (returned,
+        not raised; the others still run). An empty batch or one of more than
+        256 queries raises ``InvalidQuery``. Each query is charged for what it reads, so
+        sharing saves requests, not budget.
+        """
+        built, errors = batch_json(queries)
+        text = self._handle().search_batch(built) if built else ""
+        return batch_results(text, len(queries), errors)
+
     def filter(self, where: Expr, *, limit: int = 100, after: str | None = None) -> FilterPage:
         """Documents matching ``where``, in id order, ``limit`` at a time."""
         return FilterPage(self._handle().filter(where.to_json(), _filter_options(limit, after)))
@@ -537,9 +560,13 @@ class Namespace(_Handle):
         min_rows: int = 4096,
         nlist: int | None = None,
         rebuild: bool = False,
+        field: str | None = None,
     ) -> IndexReport:
-        """Build and publish an index for each live segment that has none."""
-        options = _index_options(kind, min_rows, nlist, rebuild)
+        """Build and publish an index for each live segment that has none.
+
+        ``field`` names a named vector field to index instead of the
+        default vector; a segment with no vector for it is skipped."""
+        options = _index_options(kind, min_rows, nlist, rebuild, field)
         return IndexReport(**json.loads(self._handle().index(options)))
 
     def get(
@@ -718,6 +745,7 @@ class AsyncNamespace(_Handle):
             schema._attr_names(),
             indexed=sorted(schema.indexed),
             chunks=schema._chunks_json(),
+            vector_fields=schema._vector_fields_json(),
             **_open_kwargs(cache, read_budget, fetch, staleness),
         )
         handle = cls(ns)
@@ -845,6 +873,14 @@ class AsyncNamespace(_Handle):
         )
         return Hits(data)
 
+    async def search_batch(
+        self, queries: Sequence[SearchQuery]
+    ) -> list[SearchResponse | ItzmaError]:
+        """Several searches on one snapshot; see ``Namespace.search_batch``."""
+        built, errors = batch_json(queries)
+        text = await self._handle().search_batch_async(built) if built else ""
+        return batch_results(text, len(queries), errors)
+
     async def filter(
         self, where: Expr, *, limit: int = 100, after: str | None = None
     ) -> FilterPage:
@@ -859,9 +895,13 @@ class AsyncNamespace(_Handle):
         min_rows: int = 4096,
         nlist: int | None = None,
         rebuild: bool = False,
+        field: str | None = None,
     ) -> IndexReport:
-        """Build and publish an index for each live segment that has none."""
-        options = _index_options(kind, min_rows, nlist, rebuild)
+        """Build and publish an index for each live segment that has none.
+
+        ``field`` names a named vector field to index instead of the
+        default vector; a segment with no vector for it is skipped."""
+        options = _index_options(kind, min_rows, nlist, rebuild, field)
         return IndexReport(**json.loads(await self._handle().index_async(options)))
 
     async def get(

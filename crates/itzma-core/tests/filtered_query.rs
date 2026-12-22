@@ -315,6 +315,7 @@ fn sdoc(id: &str, price: f64, terms: &[(u32, f32)]) -> Document {
         attrs: Some(json!({"price": price, "active": price < 5.0})),
         sparse: Some(terms.to_vec()),
         payload: None,
+        named: Default::default(),
     }
 }
 

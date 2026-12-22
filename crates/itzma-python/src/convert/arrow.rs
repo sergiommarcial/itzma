@@ -2,8 +2,9 @@
 //!
 //! Columns: `id` (any string type), `vector` (a list, large list or fixed
 //! size list of floats), an optional `sparse` (a list of structs with `term`
-//! and `weight`), an optional `payload` (binary, null for none), and every
-//! other column an attribute. Types are normalized
+//! and `weight`), an optional `payload` (binary, null for none), an optional
+//! `named` (a struct with one list of floats per named vector field, a null
+//! for a record without that vector), and every other column an attribute. Types are normalized
 //! with `arrow_cast::cast`, so Polars' `Utf8View` and `LargeList` work too.
 
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,8 @@ use arrow_schema::{DataType, Field};
 #[cfg(test)]
 use itzma_core::Document;
 use itzma_core::{
-    AttrColumn as Column, DocColumns, PayloadColumn as Payload, SparseColumn as Sparse,
+    AttrColumn as Column, DocColumns, NamedColumn as Named, PayloadColumn as Payload,
+    SparseColumn as Sparse,
 };
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatchReader;
@@ -330,6 +332,53 @@ fn payload_column(col: &ArrayRef) -> Result<Payload, String> {
     .map_err(|e| format!("column \"payload\": {e}"))
 }
 
+/// The `named` column as `itzma_core` takes it: a struct whose children are
+/// the named vector fields, each a list of floats with a null for a row
+/// without that vector. A field no row has is left out.
+fn named_columns(col: &ArrayRef) -> Result<Vec<Named>, String> {
+    let strukt = col
+        .as_struct_opt()
+        .ok_or("column \"named\": expected a struct with one list of floats per field")?;
+    let mut out = Vec::new();
+    for (field, child) in strukt.fields().iter().zip(strukt.columns()) {
+        let name = field.name();
+        let child = cast_to(name, child, &list_of(DataType::Float32))?;
+        let list = child.as_list::<i32>();
+        let offsets = list.value_offsets();
+        let items = list_items(list);
+        let items = items.as_primitive::<Float32Type>();
+        let valid: Vec<bool> = (0..list.len())
+            .map(|row| list.is_valid(row) && strukt.is_valid(row))
+            .collect();
+        let Some(first) = valid.iter().position(|&v| v) else {
+            continue;
+        };
+        let dim = (offsets[first + 1] - offsets[first]) as usize;
+        let mut values = Vec::new();
+        for (row, _) in valid.iter().enumerate().filter(|(_, v)| **v) {
+            let (start, end) = (
+                (offsets[row] - offsets[0]) as usize,
+                (offsets[row + 1] - offsets[0]) as usize,
+            );
+            if end - start != dim {
+                return Err(format!(
+                    "row {row}: the {name:?} vector has {} values, but the first has {dim}",
+                    end - start
+                ));
+            }
+            if (start..end).any(|i| items.is_null(i)) {
+                return Err(format!("row {row}: the {name:?} vector has a null element"));
+            }
+            values.extend_from_slice(&items.values()[start..end]);
+        }
+        out.push(
+            Named::new(name.clone(), dim, valid, values)
+                .map_err(|e| format!("column \"named\": {e}"))?,
+        );
+    }
+    Ok(out)
+}
+
 struct SparseColumn {
     list: ListArray,
     terms: ArrayRef,
@@ -432,12 +481,17 @@ pub(crate) fn columns_from_batch(batch: &RecordBatch) -> Result<DocColumns, Stri
         .column_by_name("payload")
         .map(payload_column)
         .transpose()?;
+    let named = batch
+        .column_by_name("named")
+        .map(named_columns)
+        .transpose()?
+        .unwrap_or_default();
     let schema = batch.schema();
     let mut attrs = Vec::new();
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
         if !matches!(
             field.name().as_str(),
-            "id" | "vector" | "sparse" | "payload"
+            "id" | "vector" | "sparse" | "payload" | "named"
         ) {
             attrs.push((field.name().clone(), AttrColumn::new(field.name(), column)?));
         }
@@ -487,6 +541,9 @@ pub(crate) fn columns_from_batch(batch: &RecordBatch) -> Result<DocColumns, Stri
     if let Some(payload) = payload {
         cols = cols.with_payload(payload).map_err(|e| e.to_string())?;
     }
+    for column in named {
+        cols = cols.with_named(column).map_err(|e| e.to_string())?;
+    }
     Ok(cols)
 }
 
@@ -515,7 +572,7 @@ pub(crate) fn documents(batch: &RecordBatch) -> Result<Vec<Document>, String> {
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
         if !matches!(
             field.name().as_str(),
-            "id" | "vector" | "sparse" | "payload"
+            "id" | "vector" | "sparse" | "payload" | "named"
         ) {
             attrs.push((field.name().clone(), AttrColumn::new(field.name(), column)?));
         }
@@ -553,6 +610,7 @@ pub(crate) fn documents(batch: &RecordBatch) -> Result<Vec<Document>, String> {
                     .is_valid(row)
                     .then(|| bytes::Bytes::copy_from_slice(binary.value(row)))
             }),
+            named: Default::default(),
         });
     }
     Ok(docs)

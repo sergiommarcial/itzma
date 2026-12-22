@@ -150,7 +150,7 @@ use object_store::{
 /// costs nothing in practice while keeping this cache's correctness bar low
 /// (a cached conditional read would need to re-check the precondition on
 /// every hit, which this design does not attempt).
-fn is_cacheable(options: &GetOptions) -> bool {
+pub(crate) fn is_cacheable(options: &GetOptions) -> bool {
     options.if_match.is_none()
         && options.if_none_match.is_none()
         && options.if_modified_since.is_none()
@@ -159,7 +159,7 @@ fn is_cacheable(options: &GetOptions) -> bool {
         && !options.head
 }
 
-fn to_get_result(cached: CachedRead) -> GetResult {
+pub(crate) fn to_get_result(cached: CachedRead) -> GetResult {
     let CachedRead {
         bytes,
         meta,

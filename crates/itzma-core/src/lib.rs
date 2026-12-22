@@ -22,7 +22,7 @@
 //! let schema = Schema::new(2, Metric::L2);
 //! let ns = Namespace::create(store, "docs", schema).await?;
 //!
-//! ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None, payload: None }]).await?;
+//! ns.upsert(vec![Document { id: "a".into(), vector: vec![1.0, 0.0], attrs: None, sparse: None, payload: None, named: Default::default() }]).await?;
 //! let hits = ns.query(&[0.0, 0.0], 5).await?;
 //! assert_eq!(hits[0].id, "a");
 //! # Ok(())
@@ -157,6 +157,7 @@ pub mod layer;
 pub mod lease;
 pub mod maintain;
 pub mod manifest;
+pub mod named;
 pub mod namespace;
 pub mod payload;
 pub mod predicate;
@@ -182,11 +183,14 @@ pub use attr_indexer::{IndexAttrsOptions, IndexAttrsReport};
 pub use attrs::{AttrSchema, AttrType};
 pub use budget::DEFAULT_READ_BUDGET;
 pub use cache::{CacheOptions, CacheStore, DEFAULT_RAM_MAX_BYTES, NvmeOptions};
-pub use columns::{AttrColumn, DocColumns, PayloadColumn, SparseColumn};
+pub use columns::{AttrColumn, DocColumns, NamedColumn, PayloadColumn, SparseColumn};
 pub use compaction::{Compaction, CompactionOptions};
 pub use cpu::{CpuThreads, configure_cpu};
 pub use decoded::{DEFAULT_DECODED_MAX_BYTES, DecodedCache, DecodedCacheOptions};
-pub use document::{ChunkIds, Document, MAX_CHUNK_WIDTH, Metric, Schema, SparseVector, WalOp};
+pub use document::{
+    ChunkIds, Document, MAX_CHUNK_WIDTH, MAX_VECTOR_FIELDS, Metric, Schema, SparseVector,
+    VectorField, WalOp,
+};
 pub use error::{ItzmaError, Result};
 pub use fetch::FetchPolicy;
 pub use filter::{FilterOptions, FilterPage, Row};
@@ -210,11 +214,11 @@ pub use retrieval::{
     DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN,
     DEFAULT_TRACE_IDS, Decay, DenseSource, DepthPolicy, Diversity, DropReason, Evidence, Expansion,
     Explanation, Fingerprint, Fusion, GeoDistance, GetOptions, GetResult, GroupBy, GroupCount,
-    IndexLabel, LookupOptions, LookupSource, MAX_BOOSTS, MAX_CONTEXT_WINDOW, MAX_GET_IDS,
-    MAX_LOOKUP_VALUES, MAX_SOURCES, MissingGroup, Mmr, ParentContext, ParentHandle, ParentSource,
-    Pin, Record, SearchHit, SearchRequest, SearchResponse, Snapshot, SourceLabel, SourceMatch,
-    SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace,
-    TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
+    IndexLabel, LookupOptions, LookupSource, MAX_BATCH, MAX_BOOSTS, MAX_CONTEXT_WINDOW,
+    MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES, MissingGroup, Mmr, NamedSource, ParentContext,
+    ParentHandle, ParentSource, Pin, Record, SearchHit, SearchRequest, SearchResponse, Snapshot,
+    SourceLabel, SourceMatch, SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage,
+    StageTrace, Trace, TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
 };
 pub use search::Hit;
 pub use segment::Matrix;

@@ -43,7 +43,7 @@ impl PyBatch {
     }
 }
 
-const ROW_KEYS: [&str; 5] = ["id", "vector", "attrs", "sparse", "payload"];
+const ROW_KEYS: [&str; 6] = ["id", "vector", "attrs", "sparse", "payload", "named"];
 
 /// A payload: `bytes` or `bytearray`, copied once; `None` is none.
 fn optional_payload(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<Bytes>> {
@@ -75,8 +75,28 @@ fn optional_sparse(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<Vec<(u32,
     }
 }
 
+/// A row's named vectors: a dict of field name to vector.
+fn optional_named(
+    value: Option<Bound<'_, PyAny>>,
+) -> PyResult<std::collections::BTreeMap<String, Vec<f32>>> {
+    let Some(v) = value.filter(|v| !v.is_none()) else {
+        return Ok(Default::default());
+    };
+    let dict = v
+        .cast::<PyDict>()
+        .map_err(|_| error::input("named must be a dict of field name to vector".into()))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (name, vector) in dict.iter() {
+        let name: String = name
+            .extract()
+            .map_err(|_| error::input("a named vector's field name must be a string".into()))?;
+        out.insert(name, vectors::vector(&vector)?);
+    }
+    Ok(out)
+}
+
 /// Documents from a list of dicts with `id`, `vector`, optional `attrs`,
-/// `sparse` and `payload`.
+/// `sparse`, `payload` and `named`.
 #[pyfunction]
 pub(crate) fn batch_from_rows(rows: &Bound<'_, PyList>) -> PyResult<PyBatch> {
     let mut docs = Vec::with_capacity(rows.len());
@@ -88,7 +108,7 @@ pub(crate) fn batch_from_rows(rows: &Bound<'_, PyList>) -> PyResult<PyBatch> {
             let key: String = key.extract()?;
             if !ROW_KEYS.contains(&key.as_str()) {
                 return Err(error::input(format!(
-                    "row {i}: unknown key {key:?}; a row has id, vector, attrs, sparse and payload"
+                    "row {i}: unknown key {key:?}; a row has id, vector, attrs, sparse, payload and named"
                 )));
             }
         }
@@ -104,12 +124,14 @@ pub(crate) fn batch_from_rows(rows: &Bound<'_, PyList>) -> PyResult<PyBatch> {
         let attrs = optional_attrs(row.get_item("attrs")?)?;
         let sparse = optional_sparse(row.get_item("sparse")?)?;
         let payload = optional_payload(row.get_item("payload")?)?;
+        let named = optional_named(row.get_item("named")?)?;
         docs.push(Document {
             id,
             vector,
             attrs,
             sparse,
             payload,
+            named,
         });
     }
     Ok(PyBatch::from_docs(docs))
@@ -156,6 +178,7 @@ pub(crate) fn batch_from_columns(
             attrs: optional_attrs(doc_attrs)?,
             sparse: optional_sparse(doc_sparse)?,
             payload: optional_payload(doc_payload)?,
+            named: Default::default(),
         });
     }
     Ok(PyBatch::from_docs(docs))

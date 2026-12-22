@@ -39,6 +39,7 @@ fn docs() -> Vec<Document> {
             attrs: Some(serde_json::json!({ "tag": "x", "sku": format!("S{i}") })),
             sparse: Some(vec![(1, (i + 1) as f32)]),
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -152,7 +153,8 @@ async fn a_single_source_hit_has_its_score_and_one_match() {
             vec![SourceMatch {
                 source: 0,
                 raw: Some(expected.distance),
-                rank: n as u32 + 1
+                rank: n as u32 + 1,
+                label: None,
             }]
         );
     }
@@ -167,7 +169,8 @@ async fn a_single_source_hit_has_its_score_and_one_match() {
         vec![SourceMatch {
             source: 0,
             raw: Some(6.0),
-            rank: 1
+            rank: 1,
+            label: None,
         }]
     );
     let lookup = ns

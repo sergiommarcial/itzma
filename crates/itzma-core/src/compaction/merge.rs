@@ -18,6 +18,7 @@ use crate::document::{Document, SparseVector};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
 use crate::layer::{Layer, NewestWins};
+use crate::named::{self, NamedRows};
 use crate::payload::{self, PayloadRows};
 use crate::segment::{self, AttrIn, RangedSegment, SegmentWriter};
 use crate::sparse::{self, SparseRows};
@@ -149,6 +150,9 @@ pub(crate) struct RangedInput<'a> {
     segment: RangedSegment<'a>,
     sparse: Option<SparseRows<'a>>,
     payload: Option<PayloadRows<'a>>,
+    /// The segment's `vec-<field>.bin` for each declared field it has
+    ///.
+    named: std::collections::BTreeMap<String, NamedRows<'a>>,
     window: u64,
     next_doc_block: usize,
     next_tombstone_block: usize,
@@ -189,13 +193,22 @@ impl RangedInput<'_> {
         let end = self.window_end(start, count, |b| {
             let rows = self.rows_of_block(b);
             let sparse = self.sparse.as_ref().map_or(0, |s| s.bytes_of(rows.clone()));
-            let payload = self.payload.as_ref().map_or(0, |p| p.bytes_of(rows));
+            let payload = self
+                .payload
+                .as_ref()
+                .map_or(0, |p| p.bytes_of(rows.clone()));
+            let named = self
+                .named
+                .values()
+                .map(|n| n.bytes_of(rows.clone()))
+                .fold(0, u64::saturating_add);
             // A damaged sidecar directory can claim nearly u64::MAX bytes;
             // reading it is then an error, not an overflow here.
             self.segment
                 .doc_window_bytes(b)
                 .saturating_add(sparse)
                 .saturating_add(payload)
+                .saturating_add(named)
         });
         let rows = self.rows_of_block(start).start..self.rows_of_block(end - 1).end;
         let sparse_rows = async {
@@ -210,17 +223,23 @@ impl RangedInput<'_> {
                 None => Ok(None),
             }
         };
-        let (window, sparse, payloads) = futures::try_join!(
+        let named_rows =
+            futures::future::try_join_all(self.named.iter().map(|(field, rows_of)| {
+                let rows = rows.clone();
+                async move { rows_of.rows(rows).await.map(|got| (field.clone(), got)) }
+            }));
+        let (window, sparse, payloads, named) = futures::try_join!(
             self.segment.doc_window(start..end),
             sparse_rows,
-            payload_rows
+            payload_rows,
+            named_rows
         )?;
         let sparse = sparse.unwrap_or_else(|| vec![None; window.ids.len()]);
         let payloads = payloads.unwrap_or_else(|| vec![None; window.ids.len()]);
         let label = self.label.clone();
         let cost = Cost::Bytes(window.vectors.values.len() * 4 + window.attrs.stored_bytes());
         let docs = cpu::run(Lane::Maintenance, cost, move || {
-            documents(&label, window, sparse, payloads)
+            documents(&label, window, sparse, payloads, named)
         })
         .await?;
         // The queue is empty here, so the decoded window becomes it as is.
@@ -260,8 +279,24 @@ fn documents(
     window: segment::DocWindow,
     sparse: Vec<Option<SparseVector>>,
     payloads: Vec<Option<bytes::Bytes>>,
+    named: Vec<(String, Vec<Option<Vec<f32>>>)>,
 ) -> Result<Vec<Document>> {
     let dim = window.vectors.dim;
+    // Each row's vectors by field, built from the fields' row-ordered lists.
+    // Only a segment with named vectors builds them: the usual window has
+    // none and holds no per-row map.
+    let mut named_rows: Vec<std::collections::BTreeMap<String, Vec<f32>>> = Vec::new();
+    if !named.is_empty() {
+        named_rows.resize_with(window.ids.len(), std::collections::BTreeMap::new);
+        for (field, rows) in named {
+            for (at, vector) in rows.into_iter().enumerate() {
+                if let Some(vector) = vector {
+                    named_rows[at].insert(field.clone(), vector);
+                }
+            }
+        }
+    }
+    let mut named_rows = named_rows.into_iter();
     window
         .ids
         .into_iter()
@@ -276,6 +311,7 @@ fn documents(
                 attrs,
                 sparse,
                 payload,
+                named: named_rows.next().unwrap_or_default(),
             })
         })
         .collect()
@@ -313,6 +349,8 @@ impl<'a> Input<'a> {
         size: u64,
         window: u64,
         expect_payload: bool,
+        fields: &std::collections::BTreeMap<String, crate::document::VectorField>,
+        expect_named: &std::collections::BTreeSet<String>,
     ) -> Result<Input<'a>> {
         let path = segment::segment_path(namespace, id);
         let label = path.to_string();
@@ -331,11 +369,33 @@ impl<'a> Input<'a> {
             } else {
                 None
             };
+            let mut named = std::collections::BTreeMap::new();
+            for (field, vector_field) in fields {
+                let path = named::named_path(namespace, id, field);
+                let rows = NamedRows::open(
+                    store,
+                    path.clone(),
+                    segment.doc_count(),
+                    vector_field.dim,
+                    budget,
+                )
+                .await?;
+                match rows {
+                    Some(rows) => {
+                        named.insert(field.clone(), rows);
+                    }
+                    None if expect_named.contains(field) => {
+                        return Err(named::missing(&path));
+                    }
+                    None => {}
+                }
+            }
             return Ok(Input::Ranged(RangedInput {
                 label,
                 segment,
                 sparse,
                 payload,
+                named,
                 window,
                 next_doc_block: 0,
                 next_tombstone_block: 0,
@@ -355,6 +415,10 @@ impl<'a> Input<'a> {
                 sparse: true,
                 payload: expect_payload,
                 require_payload: expect_payload,
+                named: (!fields.is_empty()).then_some(sparse::NamedWanted {
+                    fields,
+                    required: expect_named,
+                }),
             },
         )
         .await?;
@@ -466,6 +530,7 @@ async fn write(
                     AttrIn::Owned(doc.attrs),
                     doc.sparse.as_ref(),
                     doc.payload.as_ref(),
+                    &doc.named,
                 )?,
                 Entry::Tombstone(id) => writer.tombstone(&id)?,
             }
@@ -503,6 +568,16 @@ mod tests {
 
     const DIM: usize = 3;
 
+    /// The named vector fields the cases use: two, of different sizes.
+    fn fields() -> std::collections::BTreeMap<String, crate::document::VectorField> {
+        use crate::document::{Metric, VectorField};
+        [
+            ("a".to_owned(), VectorField::new(2, Metric::L2)),
+            ("b".to_owned(), VectorField::new(4, Metric::Cosine)),
+        ]
+        .into()
+    }
+
     /// One input: upserts and deletes over a shared id space, so ids repeat
     /// across inputs, deletes hit ids a later input inserts again, and some
     /// ids are only ever tombstones.
@@ -527,6 +602,11 @@ mod tests {
                         )),
                         _ => None,
                     },
+                    named: [("a", 2usize), ("b", 4)]
+                        .into_iter()
+                        .filter(|_| rng.below(3) == 0)
+                        .map(|(field, dim)| (field.to_owned(), vec![v + dim as f32; dim]))
+                        .collect(),
                 }));
             }
         }
@@ -547,8 +627,27 @@ mod tests {
             .collect()
     }
 
-    /// A merge's bytes: `data.bin`, `sparse.bin` and `payload.bin`.
-    type Merged = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    /// A merge's bytes: `data.bin`, `sparse.bin`, `payload.bin` and each
+    /// `vec-<field>.bin`.
+    type Merged = (
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        std::collections::BTreeMap<String, Vec<u8>>,
+    );
+
+    fn joined(sidecars: crate::segment::Sidecars<object_store::PutPayload>) -> Merged {
+        (
+            Vec::new(),
+            sidecars.sparse.map(|s| Bytes::from(s).to_vec()),
+            sidecars.payload.map(|p| Bytes::from(p).to_vec()),
+            sidecars
+                .named
+                .into_iter()
+                .map(|(field, bytes)| (field, Bytes::from(bytes).to_vec()))
+                .collect(),
+        )
+    }
 
     fn expected(inputs: &[Layer], drop: bool) -> Merged {
         let mut all = Layer::new();
@@ -558,27 +657,24 @@ mod tests {
         if drop {
             all.drop_tombstones();
         }
-        let (data, sidecars) = encode_parts(&all, DIM, 2, &AttrSchema::free_form()).unwrap();
-        (
-            Bytes::from(data).to_vec(),
-            sidecars.sparse.map(|s| Bytes::from(s).to_vec()),
-            sidecars.payload.map(|p| Bytes::from(p).to_vec()),
-        )
+        let (data, sidecars) =
+            encode_parts(&all, DIM, 2, &AttrSchema::free_form(), &fields()).unwrap();
+        let mut merged = joined(sidecars);
+        merged.0 = Bytes::from(data).to_vec();
+        merged
     }
 
     async fn merged(inputs: Vec<Input<'_>>, drop: bool) -> Result<Merged> {
         let writer = merge_into(
             inputs,
             drop,
-            SegmentWriter::new(DIM, 2, &AttrSchema::free_form())?,
+            SegmentWriter::new(DIM, 2, &AttrSchema::free_form())?.with_named_fields(&fields()),
         )
         .await?;
         let (data, sidecars) = writer.finish()?;
-        Ok((
-            Bytes::from(data).to_vec(),
-            sidecars.sparse.map(|s| Bytes::from(s).to_vec()),
-            sidecars.payload.map(|p| Bytes::from(p).to_vec()),
-        ))
+        let mut merged = joined(sidecars);
+        merged.0 = Bytes::from(data).to_vec();
+        Ok(merged)
     }
 
     #[tokio::test]
@@ -598,13 +694,9 @@ mod tests {
         for (i, layer) in inputs.iter().enumerate() {
             let id = segment_id(i as u64 + 1, i as u64 + 1);
             let version = versions[i % versions.len()];
-            let (_, sidecars) =
-                encode_parts(layer, DIM, version, &AttrSchema::free_form()).unwrap();
-            let data = encode_as(layer, DIM, version).unwrap();
-            store
-                .put(&segment_path("ns", &id), data.into())
-                .await
-                .unwrap();
+            let (data, sidecars) =
+                encode_parts(layer, DIM, version, &AttrSchema::free_form(), &fields()).unwrap();
+            store.put(&segment_path("ns", &id), data).await.unwrap();
             if let Some(sparse) = sidecars.sparse {
                 store
                     .put(&crate::sparse::sparse_path("ns", &id), sparse)
@@ -617,8 +709,45 @@ mod tests {
                     .await
                     .unwrap();
             }
+            for (field, bytes) in sidecars.named {
+                store
+                    .put(&crate::named::named_path("ns", &id, &field), bytes)
+                    .await
+                    .unwrap();
+            }
         }
         store
+    }
+
+    /// [`Input::segment`] with the cases' named fields declared and the
+    /// manifest naming none of their sidecars.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_segment<'a>(
+        store: &'a dyn ObjectStore,
+        id: &str,
+        budget: &'a ReadBudget,
+        policy: &'a FetchPolicy,
+        size: u64,
+        window: u64,
+        expect_payload: bool,
+        expect_named: &[&str],
+    ) -> Result<Input<'a>> {
+        let named: std::collections::BTreeSet<String> =
+            expect_named.iter().map(|f| (*f).to_owned()).collect();
+        Input::segment(
+            store,
+            "ns",
+            id,
+            DIM,
+            budget,
+            policy,
+            size,
+            window,
+            expect_payload,
+            &fields(),
+            &named,
+        )
+        .await
     }
 
     async fn open_all<'a>(
@@ -637,6 +766,7 @@ mod tests {
                 .head(&crate::payload::payload_path("ns", &id))
                 .await
                 .is_ok();
+            let (fields, expected) = (fields(), std::collections::BTreeSet::new());
             let input = Input::segment(
                 store,
                 "ns",
@@ -647,8 +777,12 @@ mod tests {
                 size,
                 window,
                 has_payload,
-            );
-            inputs.push(input.await.unwrap());
+                &fields,
+                &expected,
+            )
+            .await
+            .unwrap();
+            inputs.push(input);
         }
         inputs
     }
@@ -697,6 +831,7 @@ mod tests {
                 attrs: Some(serde_json::json!({ "n": n })),
                 sparse: Some(vec![(n, 1.0)]),
                 payload: None,
+                named: Default::default(),
             }));
         }
         for n in 0..700 {
@@ -729,7 +864,8 @@ mod tests {
         );
         let stored: u64 = {
             let data = encode_as(&layer, DIM, 2).unwrap().len() as u64;
-            let (_, sidecars) = encode_parts(&layer, DIM, 2, &AttrSchema::free_form()).unwrap();
+            let (_, sidecars) =
+                encode_parts(&layer, DIM, 2, &AttrSchema::free_form(), &fields()).unwrap();
             data + sidecars.sparse.map_or(0, |s| s.content_length() as u64)
         };
         assert!(
@@ -749,6 +885,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         let store = store_of(std::slice::from_ref(&layer), &[2]).await;
@@ -776,6 +913,7 @@ mod tests {
                 attrs: None,
                 sparse: Some(vec![(n, 1.0)]),
                 payload: None,
+                named: Default::default(),
             }));
         }
         let store = store_of(std::slice::from_ref(&layer), &[2]).await;
@@ -815,6 +953,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: Some(Bytes::from(format!("text {n}"))),
+                named: Default::default(),
             }));
         }
         let store = store_of(std::slice::from_ref(&layer), &[2]).await;
@@ -837,20 +976,10 @@ mod tests {
         let policy = FetchPolicy::local();
         let id = segment_id(1, 1);
         let size = store.head(&segment_path("ns", &id)).await.unwrap().size;
-        let err = Input::segment(
-            &store,
-            "ns",
-            &id,
-            DIM,
-            &budget,
-            &policy,
-            size,
-            SMALL_WINDOW,
-            true,
-        )
-        .await
-        .err()
-        .expect("damage is an error");
+        let err = open_segment(&store, &id, &budget, &policy, size, SMALL_WINDOW, true, &[])
+            .await
+            .err()
+            .expect("damage is an error");
         assert!(matches!(err, ItzmaError::CorruptSegment { .. }), "{err:?}");
     }
 
@@ -866,6 +995,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: Some(Bytes::from(format!("text {n}"))),
+                named: Default::default(),
             }));
         }
         let budget = ReadBudget::unlimited();
@@ -878,16 +1008,51 @@ mod tests {
                 .await
                 .unwrap();
             let size = store.head(&segment_path("ns", &id)).await.unwrap().size;
-            let named =
-                Input::segment(&store, "ns", &id, DIM, &budget, &policy, size, window, true).await;
+            let named = open_segment(&store, &id, &budget, &policy, size, window, true, &[]).await;
             let err = named.err().expect("a named sidecar must exist");
             assert!(crate::payload::is_missing(&err), "{err:?}");
             // Not named by the manifest (a segment from before payloads, or
             // one without any): no payloads, no error.
-            let unnamed = Input::segment(
-                &store, "ns", &id, DIM, &budget, &policy, size, window, false,
-            )
-            .await;
+            let unnamed =
+                open_segment(&store, &id, &budget, &policy, size, window, false, &[]).await;
+            assert!(unnamed.is_ok());
+        }
+    }
+
+    /// A merge that does not find a `vec-<field>.bin` the manifest names
+    /// stops: carrying on would write a segment without those vectors
+    ///.
+    #[tokio::test]
+    async fn a_missing_named_sidecar_the_manifest_names_stops_the_merge() {
+        let mut layer = Layer::new();
+        for n in 0..600 {
+            layer.apply(WalOp::Upsert(Document {
+                id: format!("d{n:04}"),
+                vector: vec![n as f32; DIM],
+                attrs: None,
+                sparse: None,
+                payload: None,
+                named: [("a".to_owned(), vec![n as f32; 2])].into(),
+            }));
+        }
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let id = segment_id(1, 1);
+        for (window, version) in [(SMALL_WINDOW, 2), (u64::MAX, 2)] {
+            let store = store_of(std::slice::from_ref(&layer), &[version]).await;
+            store
+                .delete(&crate::named::named_path("ns", &id, "a"))
+                .await
+                .unwrap();
+            let size = store.head(&segment_path("ns", &id)).await.unwrap().size;
+            let named =
+                open_segment(&store, &id, &budget, &policy, size, window, false, &["a"]).await;
+            let err = named.err().expect("a named sidecar must exist");
+            assert!(crate::named::is_missing(&err), "{err:?}");
+            assert!(!crate::payload::is_missing(&err));
+            // Not named by the manifest: no vectors for the field, no error.
+            let unnamed =
+                open_segment(&store, &id, &budget, &policy, size, window, false, &[]).await;
             assert!(unnamed.is_ok());
         }
     }
@@ -902,6 +1067,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         let input = Input::Whole(WholeInput::from_parts_unchecked("forged", docs, vec![]));
@@ -920,6 +1086,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         }];
         let input = Input::Whole(WholeInput::from_parts_unchecked(
             "forged",

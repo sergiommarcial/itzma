@@ -524,6 +524,7 @@ async fn a_segments_sparse_data_and_index_show_in_the_report() {
             attrs: None,
             sparse: Some(vec![(3, 0.5)]),
             payload: None,
+            named: Default::default(),
         }])
         .await
         .unwrap();
@@ -564,6 +565,7 @@ async fn a_named_sparse_index_with_no_object_is_a_problem() {
         attrs: None,
         sparse: Some(vec![(3, 0.5)]),
         payload: None,
+        named: Default::default(),
     }])
     .await
     .unwrap();

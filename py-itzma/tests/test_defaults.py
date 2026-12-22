@@ -44,6 +44,7 @@ EXPECTED: dict[tuple[str, str], Any] = {
     ("index", "min_rows"): D["index"]["min_rows"],
     ("index", "nlist"): D["index"]["nlist"],
     ("index", "rebuild"): D["index"]["rebuild"],
+    ("index", "field"): D["index"]["field"],
     ("index_sparse", "rebuild"): D["index_sparse"]["rebuild"],
     ("index_attrs", "rebuild"): D["index_attrs"]["rebuild"],
     ("get", "vectors"): D["get"]["vectors"],

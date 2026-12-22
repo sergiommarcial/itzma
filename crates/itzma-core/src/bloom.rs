@@ -119,6 +119,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         let start = std::time::Instant::now();

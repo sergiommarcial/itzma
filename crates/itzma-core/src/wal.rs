@@ -45,7 +45,7 @@ use crate::wal_codec::{self, Peek};
 /// produces version 3, needing a namespace at level [`KEYED_FORMAT_VERSION`];
 /// a batch with any sparse vector produces version 4 (or 5 if also keyed),
 /// needing level [`SPARSE_FORMAT_VERSION`].
-pub const FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+pub const FORMAT_VERSION: u32 = NAMED_VECTORS_FORMAT_VERSION;
 
 /// The WAL format of an object with an idempotency key, and the level a
 /// namespace's `wal_format` must have reached before a keyed write is allowed.
@@ -69,6 +69,11 @@ pub const GEO_FORMAT_VERSION: u32 = 12;
 /// the payload flag, which older builds cannot read. Only such a batch checks
 /// it; every other batch is byte-identical to what it was.
 pub const PAYLOAD_FORMAT_VERSION: u32 = 13;
+
+/// The level a batch with named vectors needs: WAL object version 6 with the
+/// named flag, which older builds cannot read. Only such a batch checks it;
+/// every other batch is byte-identical to what it was.
+pub const NAMED_VECTORS_FORMAT_VERSION: u32 = 14;
 
 /// Check the namespace's manifest gate before interpreting its schema.
 pub(crate) fn check_level(level: u32) -> Result<()> {
@@ -299,6 +304,7 @@ pub(crate) fn parse_seq(path: &Path) -> Option<u64> {
 ///     attrs: None,
 ///     sparse: None,
 ///     payload: None,
+///     named: Default::default(),
 /// });
 ///
 /// assert_eq!(wal::append(&store, "docs", 1, vec![op("a")]).await?, 1);
@@ -382,6 +388,7 @@ pub(crate) async fn put_encoded(
 ///     attrs: None,
 ///     sparse: None,
 ///     payload: None,
+///     named: Default::default(),
 /// })];
 ///
 /// let seq = wal::append_keyed(&store, "docs", 1, &WriteKey::new("load-7/batch-1"), batch()).await?;
@@ -735,6 +742,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
     }
 
@@ -773,7 +781,8 @@ mod tests {
         assert_eq!(SPARSE_FORMAT_VERSION, 5);
         assert_eq!(GEO_FORMAT_VERSION, 12);
         assert_eq!(PAYLOAD_FORMAT_VERSION, 13);
-        assert_eq!(FORMAT_VERSION, PAYLOAD_FORMAT_VERSION);
+        assert_eq!(NAMED_VECTORS_FORMAT_VERSION, 14);
+        assert_eq!(FORMAT_VERSION, NAMED_VECTORS_FORMAT_VERSION);
     }
 
     #[test]

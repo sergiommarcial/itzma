@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
-from itzma.exceptions import InvalidInput, InvalidQuery, InvalidVector
+from itzma.exceptions import InvalidInput, InvalidQuery, InvalidVector, ItzmaError
 from itzma.geo import GeoPoint
 
 if TYPE_CHECKING:
@@ -91,6 +91,18 @@ def _terms(terms: Mapping[int, float] | Sequence[tuple[int, float]]) -> list[lis
     return wire
 
 
+def _named(label: str | None, max_bytes: int | None) -> dict[str, Any]:
+    """A source's ``label`` and ``max_bytes``, left out of the request when unset."""
+    wire: dict[str, Any] = {}
+    if label is not None:
+        if not isinstance(label, str):
+            raise InvalidInput(f"a label is a string, got {type(label).__name__}")
+        wire["label"] = label
+    if max_bytes is not None:
+        wire["max_bytes"] = _index(max_bytes, "max_bytes")
+    return wire
+
+
 @dataclass(frozen=True)
 class Dense:
     """The ``vector``'s nearest records, through each segment's index where it has one.
@@ -102,7 +114,11 @@ class Dense:
     source gives fusion (``None``: the request's ``DepthPolicy``, by default
     ``max(2 * top_k, 20)``). ``max_distance``
     drops a match whose distance is above it, before fusion, in the metric's
-    own units (equal passes).
+    own units (equal passes). ``label`` names the source: each ``SourceMatch``
+    and trace entry it produced carries it, and labels in one request must
+    differ. ``max_bytes`` caps what the source reads within the request's
+    budget: past it the source stops widening, the answer is still returned,
+    and the source is listed in ``SearchResponse.truncated_sources``.
     """
 
     vector: Any
@@ -111,6 +127,8 @@ class Dense:
     exact: bool = False
     depth: int | None = None
     max_distance: float | None = None
+    label: str | None = None
+    max_bytes: int | None = None
 
     def _to_wire(self) -> dict[str, Any]:
         return {
@@ -121,6 +139,7 @@ class Dense:
                 "exact": bool(self.exact),
                 "depth": _int(self.depth, "depth"),
                 "max_distance": _optional_finite(self.max_distance, "max_distance"),
+                **_named(self.label, self.max_bytes),
             }
         }
 
@@ -130,11 +149,13 @@ class Sparse:
     """The records with the highest dot product against ``terms``, a mapping
     or list of ``(term id, weight)``. ``depth`` as for ``Dense``;
     ``min_score`` drops a match whose dot product is below it, before fusion
-    (equal passes)."""
+    (equal passes). ``label`` and ``max_bytes`` as for ``Dense``."""
 
     terms: Mapping[int, float] | Sequence[tuple[int, float]]
     depth: int | None = None
     min_score: float | None = None
+    label: str | None = None
+    max_bytes: int | None = None
 
     def _to_wire(self) -> dict[str, Any]:
         return {
@@ -142,6 +163,7 @@ class Sparse:
                 "vector": _terms(self.terms),
                 "depth": _int(self.depth, "depth"),
                 "min_score": _optional_finite(self.min_score, "min_score"),
+                **_named(self.label, self.max_bytes),
             }
         }
 
@@ -150,11 +172,13 @@ class Sparse:
 class Lookup:
     """The records holding one of ``values`` in the indexed string (or set of
     strings) field ``field``, in the order the values are given. A lookup hit
-    has no score or raw value of its own. ``depth`` as for ``Dense``."""
+    has no score or raw value of its own. ``depth`` and ``label`` as for
+    ``Dense`` (a lookup takes no ``max_bytes``)."""
 
     field: str
     values: Sequence[str]
     depth: int | None = None
+    label: str | None = None
 
     def _to_wire(self) -> dict[str, Any]:
         if isinstance(self.values, str):
@@ -164,11 +188,44 @@ class Lookup:
                 "field": self.field,
                 "values": list(self.values),
                 "depth": _int(self.depth, "depth"),
+                **_named(self.label, None),
             }
         }
 
 
-Source = Dense | Sparse | Lookup
+@dataclass(frozen=True)
+class Named:
+    """The nearest vectors of the named vector field ``field``, ranked
+    with that field's own dimension and metric. A record without a vector for the
+    field is never a candidate. ``rerank``, ``nprobe``, ``exact``, ``depth``,
+    ``max_distance``, ``label`` and ``max_bytes`` are as for ``Dense``."""
+
+    field: str
+    vector: Any
+    rerank: int | None = 4
+    nprobe: int | None = None
+    exact: bool = False
+    depth: int | None = None
+    max_distance: float | None = None
+    label: str | None = None
+    max_bytes: int | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        return {
+            "named": {
+                "field": self.field,
+                "vector": _vector(self.vector),
+                "rerank": _int(self.rerank, "rerank"),
+                "nprobe": _int(self.nprobe, "nprobe"),
+                "exact": bool(self.exact),
+                "depth": _int(self.depth, "depth"),
+                "max_distance": _optional_finite(self.max_distance, "max_distance"),
+                **_named(self.label, self.max_bytes),
+            }
+        }
+
+
+Source = Dense | Sparse | Lookup | Named
 
 
 @dataclass(frozen=True)
@@ -206,7 +263,18 @@ class Rrf:
         return {"rrf": {"k": _index(self.k, "k"), "weights": weights}}
 
 
-Fusion = Rrf | Literal["single"]
+@dataclass(frozen=True)
+class BestRank:
+    """A record's rank is its best rank in any source and its score is
+    ``1 / rank``. Ties go to the record more sources returned, then to the
+    smaller id. Suits several phrasings of one question better than ``Rrf``,
+    which rewards a record for being found twice."""
+
+    def _to_wire(self) -> str:
+        return "best_rank"
+
+
+Fusion = Rrf | BestRank | Literal["single"]
 
 
 @dataclass(frozen=True)
@@ -665,11 +733,13 @@ class SourceMatch:
     """What one source said of a record: ``source`` is its position in the
     request, ``raw`` its own value (a distance for ``Dense``, a dot product
     for ``Sparse``, ``None`` for ``Lookup``) and ``rank`` the record's place
-    in the source's list, from 1."""
+    in the source's list, from 1. ``label`` is the name the request gave the
+    source, if any."""
 
     source: int
     raw: float | None
     rank: int
+    label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -712,17 +782,22 @@ class SearchResponse:
     rounds: int = 0
     context: list[ParentContext] = field(default_factory=list)
     parent_snapshot: Snapshot | None = None
+    truncated_sources: list[int] = field(default_factory=list)
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
-        raw = json.loads(text)
+        return SearchResponse._from_raw(json.loads(text))
+
+    @staticmethod
+    def _from_raw(raw: Mapping[str, Any]) -> SearchResponse:
         return SearchResponse(
             hits=[
                 SearchHit(
                     id=hit["id"],
                     score=_f32(hit["score"]),
                     sources=[
-                        SourceMatch(m["source"], _f32(m["raw"]), m["rank"]) for m in hit["sources"]
+                        SourceMatch(m["source"], _f32(m["raw"]), m["rank"], m.get("label"))
+                        for m in hit["sources"]
                     ],
                     attrs=hit["attrs"],
                     geo_distance_m=hit.get("geo_distance_m"),
@@ -750,21 +825,24 @@ class SearchResponse:
                 if raw.get("parent_snapshot") is None
                 else Snapshot(raw["parent_snapshot"]["generation"], raw["parent_snapshot"]["seq"])
             ),
+            truncated_sources=list(raw.get("truncated_sources", [])),
         )
 
 
 def _sources(sources: Source | Sequence[Source]) -> list[Source]:
-    if isinstance(sources, (Dense, Sparse, Lookup)):
+    if isinstance(sources, (Dense, Sparse, Lookup, Named)):
         return [sources]
     if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
-        raise InvalidInput("search takes a Dense, Sparse or Lookup source, or a list of them")
+        raise InvalidInput(
+            "search takes a Dense, Sparse, Lookup or Named source, or a list of them"
+        )
     listed = list(sources)
     if not listed:
         raise InvalidInput("search needs at least one source")
     for source in listed:
-        if not isinstance(source, (Dense, Sparse, Lookup)):
+        if not isinstance(source, (Dense, Sparse, Lookup, Named)):
             raise InvalidInput(
-                f"a source is a Dense, Sparse or Lookup, got {type(source).__name__}"
+                f"a source is a Dense, Sparse, Lookup or Named, got {type(source).__name__}"
             )
     return listed
 
@@ -772,9 +850,9 @@ def _sources(sources: Source | Sequence[Source]) -> list[Source]:
 def _fusion(fusion: Fusion | None) -> Any:
     if fusion is None or fusion == "single":
         return fusion
-    if isinstance(fusion, Rrf):
+    if isinstance(fusion, (Rrf, BestRank)):
         return fusion._to_wire()
-    raise InvalidInput('fusion is an Rrf, "single" or None')
+    raise InvalidInput('fusion is an Rrf, a BestRank, "single" or None')
 
 
 def _depth_policy(policy: DepthPolicy | None) -> Any:
@@ -878,3 +956,105 @@ def _request_json(
         },
         allow_nan=False,
     )
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    """One request of ``search_batch``: the same fields ``search`` takes as
+    arguments, in the same order and with the same defaults."""
+
+    sources: Source | Sequence[Source]
+    top_k: int = 10
+    filter: Any = None
+    fusion: Fusion | None = None
+    exhaustive: bool = False
+    trace: Literal["off", "counts"] | int = "off"
+    geo_distance: GeoDistance | None = None
+    boosts: Sequence[Boost] = ()
+    pins: Sequence[Pin] = ()
+    base: Base | None = None
+    min_base: float | None = None
+    min_final: float | None = None
+    explain: bool = False
+    now: int | None = None
+    depth_policy: DepthPolicy | None = None
+    diversity: Diversity | None = None
+    assembly: ContextAssembly | None = None
+
+    def _to_json(self) -> str:
+        if self.top_k < 0:
+            raise InvalidQuery(f"top_k must be 0 or more, got {self.top_k}")
+        if self.assembly is not None and self.assembly._parent_handle() is not None:
+            raise InvalidInput("a batch member cannot read its parents from another namespace")
+        return _request_json(
+            self.sources,
+            self.top_k,
+            self.filter,
+            self.fusion,
+            self.exhaustive,
+            self.trace,
+            self.geo_distance,
+            Ranking(
+                self.boosts,
+                self.pins,
+                self.base,
+                self.min_base,
+                self.min_final,
+                self.explain,
+                self.now,
+            ),
+            self.depth_policy,
+            self.diversity,
+            self.assembly,
+        )
+
+
+MAX_BATCH = 256
+
+
+def batch_json(queries: Sequence[SearchQuery]) -> tuple[list[str], dict[int, ItzmaError]]:
+    """The request JSON of each query that can be built, and the error of each that
+    cannot, by position. A query that fails its own checks is that slot's answer;
+    the others still run. An empty or oversized batch, or a member that is not a
+    ``SearchQuery``, raises."""
+    if isinstance(queries, (str, bytes)) or not isinstance(queries, Sequence):
+        raise InvalidInput("search_batch takes a list of SearchQuery")
+    if not queries:
+        raise InvalidQuery("a batch needs a request")
+    if len(queries) > MAX_BATCH:
+        raise InvalidQuery(f"a batch holds at most {MAX_BATCH} requests")
+    for query in queries:
+        if not isinstance(query, SearchQuery):
+            raise InvalidInput(f"a batch member is a SearchQuery, got {type(query).__name__}")
+    built: list[str] = []
+    errors: dict[int, ItzmaError] = {}
+    for at, query in enumerate(queries):
+        try:
+            built.append(query._to_json())
+        except ItzmaError as error:
+            errors[at] = error
+    return built, errors
+
+
+def batch_results(
+    text: str, total: int, errors: Mapping[int, ItzmaError]
+) -> list[SearchResponse | ItzmaError]:
+    """The answers of a batch, one per query in order: a ``SearchResponse``, or the
+    error that member failed with (returned, not raised, so the others are kept).
+    ``errors`` are the members that never left Python; the rest come from ``text``."""
+    from itzma import exceptions
+
+    answered = iter(json.loads(text) if text else [])
+    answers: list[SearchResponse | ItzmaError] = []
+    for at in range(total):
+        if at in errors:
+            answers.append(errors[at])
+            continue
+        item = next(answered)
+        if "ok" in item:
+            answers.append(SearchResponse._from_raw(item["ok"]))
+        else:
+            failed = item["error"]
+            kind = getattr(exceptions, failed["kind"], ItzmaError)
+            answers.append(kind(failed["message"]))
+    return answers

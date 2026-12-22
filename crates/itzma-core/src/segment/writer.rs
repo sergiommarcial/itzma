@@ -19,6 +19,7 @@ use crate::attrs::AttrSchema;
 use crate::bloom::Bloom;
 use crate::document::SparseVector;
 use crate::error::{ItzmaError, Result};
+use crate::named::NamedWriter;
 use crate::payload::PayloadWriter;
 use crate::put::{Body, Spill, SpillFile};
 use crate::sparse::SparseWriter;
@@ -440,6 +441,9 @@ pub(crate) struct Sidecars<T> {
     pub(crate) sparse: Option<T>,
     /// `payload.bin`.
     pub(crate) payload: Option<T>,
+    /// `vec-<field>.bin` for each named field some row has a vector for
+    ///.
+    pub(crate) named: std::collections::BTreeMap<String, T>,
 }
 
 impl Sidecars<Body> {
@@ -448,6 +452,11 @@ impl Sidecars<Body> {
         Ok(Sidecars {
             sparse: self.sparse.map(Body::into_memory).transpose()?,
             payload: self.payload.map(Body::into_memory).transpose()?,
+            named: self
+                .named
+                .into_iter()
+                .map(|(name, body)| Ok((name, body.into_memory()?)))
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -467,6 +476,8 @@ pub(crate) struct SegmentWriter {
     any: bool,
     sparse: SparseWriter,
     payload: PayloadWriter,
+    /// One writer per declared named field, in name order.
+    named: std::collections::BTreeMap<String, NamedWriter>,
 }
 
 impl SegmentWriter {
@@ -513,7 +524,23 @@ impl SegmentWriter {
             any: false,
             sparse: SparseWriter::new(),
             payload: PayloadWriter::new(),
+            named: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// This writer with a sidecar for each of the schema's named vector
+    /// fields: every document then gives the vector it has for each
+    /// one, or none.
+    #[must_use]
+    pub(crate) fn with_named_fields(
+        mut self,
+        fields: &std::collections::BTreeMap<String, crate::document::VectorField>,
+    ) -> Self {
+        self.named = fields
+            .iter()
+            .map(|(name, field)| (name.clone(), NamedWriter::new(field.dim)))
+            .collect();
+        self
     }
 
     /// Ids across documents and tombstones must rise strictly.
@@ -545,6 +572,7 @@ impl SegmentWriter {
         attrs: AttrIn<'_>,
         sparse: Option<&SparseVector>,
         payload: Option<&Bytes>,
+        named: &std::collections::BTreeMap<String, Vec<f32>>,
     ) -> Result<()> {
         if vector.len() != self.dim {
             return Err(ItzmaError::DimensionMismatch {
@@ -570,6 +598,14 @@ impl SegmentWriter {
         self.vectors.push_f32s(vector);
         self.sparse.row(sparse)?;
         self.payload.row(payload)?;
+        if let Some(unknown) = named.keys().find(|name| !self.named.contains_key(*name)) {
+            return Err(refuse(&format!(
+                "a document has a vector for the undeclared field {unknown}"
+            )));
+        }
+        for (name, writer) in &mut self.named {
+            writer.row(named.get(name).map(Vec::as_slice))?;
+        }
         self.docs += 1;
         Ok(())
     }
@@ -651,6 +687,9 @@ impl SegmentWriter {
         self.vectors.spill_to(spill);
         self.sparse.spill_to(spill);
         self.payload.spill_to(spill);
+        for writer in self.named.values_mut() {
+            writer.spill_to(spill);
+        }
         match &mut self.layout {
             Layout::Blocked {
                 ids,
@@ -677,6 +716,13 @@ impl SegmentWriter {
     pub(crate) fn finish_body(self) -> Result<(Body, Sidecars<Body>)> {
         let (sparse, any) = self.sparse.finish_body()?;
         let (payload, any_payload) = self.payload.finish_body()?;
+        let mut named = std::collections::BTreeMap::new();
+        for (name, writer) in self.named {
+            let (body, any) = writer.finish_body()?;
+            if any {
+                named.insert(name, body);
+            }
+        }
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(&MAGIC);
         header.extend_from_slice(&self.version.to_le_bytes());
@@ -783,6 +829,7 @@ impl SegmentWriter {
             Sidecars {
                 sparse: any.then_some(sparse),
                 payload: any_payload.then_some(payload),
+                named,
             },
         ))
     }
@@ -896,6 +943,7 @@ mod tests {
                 attrs: attrs(rng),
                 sparse,
                 payload,
+                named: Default::default(),
             }));
         }
         for _ in 0..rng.below(300) {
@@ -929,7 +977,14 @@ mod tests {
         for case in 0..300 {
             let dim = rng.below(9) as usize + 1;
             let layer = layer(&mut rng, dim);
-            let (data, sidecars) = encode_parts(&layer, dim, 2, &AttrSchema::free_form()).unwrap();
+            let (data, sidecars) = encode_parts(
+                &layer,
+                dim,
+                2,
+                &AttrSchema::free_form(),
+                &Default::default(),
+            )
+            .unwrap();
             same(
                 &join(&data),
                 &reference(&layer, dim),
@@ -970,9 +1025,24 @@ mod tests {
     fn ids_out_of_order_are_refused() {
         {
             let mut w = SegmentWriter::new(1, 2, &AttrSchema::free_form()).unwrap();
-            w.doc("b", &[0.0], AttrIn::Json(b""), None, None).unwrap();
+            w.doc(
+                "b",
+                &[0.0],
+                AttrIn::Json(b""),
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
             assert!(matches!(
-                w.doc("a", &[0.0], AttrIn::Json(b""), None, None),
+                w.doc(
+                    "a",
+                    &[0.0],
+                    AttrIn::Json(b""),
+                    None,
+                    None,
+                    &Default::default()
+                ),
                 Err(ItzmaError::CorruptSegment { .. })
             ));
             assert!(matches!(
@@ -981,7 +1051,14 @@ mod tests {
             ));
             w.tombstone("c").unwrap();
             assert!(matches!(
-                w.doc("c", &[0.0], AttrIn::Json(b""), None, None),
+                w.doc(
+                    "c",
+                    &[0.0],
+                    AttrIn::Json(b""),
+                    None,
+                    None,
+                    &Default::default()
+                ),
                 Err(ItzmaError::CorruptSegment { .. })
             ));
         }
@@ -991,7 +1068,14 @@ mod tests {
     fn a_vector_of_another_length_is_refused() {
         let mut w = SegmentWriter::new(2, 2, &AttrSchema::free_form()).unwrap();
         assert!(matches!(
-            w.doc("a", &[0.0], AttrIn::Json(b""), None, None),
+            w.doc(
+                "a",
+                &[0.0],
+                AttrIn::Json(b""),
+                None,
+                None,
+                &Default::default()
+            ),
             Err(ItzmaError::DimensionMismatch {
                 expected: 2,
                 got: 1
@@ -1021,6 +1105,7 @@ mod tests {
                 AttrIn::Json(b""),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap();
         }
@@ -1059,6 +1144,7 @@ mod tests {
                     AttrIn::Json(attrs.as_bytes()),
                     Some(&sparse),
                     Some(&payload),
+                    &Default::default(),
                 )
                 .unwrap();
             }
@@ -1149,6 +1235,7 @@ mod tests {
                 attrs,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         for i in 0..tombstones {
@@ -1187,7 +1274,8 @@ mod tests {
                         0 => AttrIn::Json(&json),
                         _ => AttrIn::Owned(doc.attrs.clone()),
                     };
-                    w.doc(&doc.id, &doc.vector, attrs, None, None).unwrap();
+                    w.doc(&doc.id, &doc.vector, attrs, None, None, &Default::default())
+                        .unwrap();
                 }
                 for t in dead {
                     w.tombstone(t).unwrap();
@@ -1215,7 +1303,8 @@ mod tests {
                 } else {
                     AttrIn::Owned(doc.attrs.clone())
                 };
-                w.doc(&doc.id, &doc.vector, attrs, None, None).unwrap();
+                w.doc(&doc.id, &doc.vector, attrs, None, None, &Default::default())
+                    .unwrap();
             }
             for t in dead {
                 w.tombstone(t).unwrap();
@@ -1246,6 +1335,7 @@ mod tests {
                 attrs,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         let bytes = encode_with_schema(&layer, &schema, 3).unwrap();
@@ -1271,6 +1361,7 @@ mod tests {
             attrs: Some(serde_json::json!({"anything": [1, "x", null]})),
             sparse: None,
             payload: None,
+            named: Default::default(),
         }));
         let bytes = crate::segment::encode_as(&odd, 3, 3).unwrap();
         assert_eq!(
@@ -1288,6 +1379,7 @@ mod tests {
             attrs: Some(serde_json::json!({"zz": 1})),
             sparse: None,
             payload: None,
+            named: Default::default(),
         }));
         let err = encode_with_schema(&layer, &typed(), 3).unwrap_err();
         assert!(matches!(err, ItzmaError::CorruptSegment { ref path, .. } if path == "(encoding)"));
@@ -1308,6 +1400,7 @@ mod tests {
                 AttrIn::Owned(doc.attrs.clone()),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap();
         }
@@ -1341,7 +1434,14 @@ mod tests {
             let mut w = SegmentWriter::new(3, 3, &schema.attrs)?;
             w.attr_blocks(blocks)?;
             for i in 0..docs {
-                w.doc(&format!("d{i:04}"), &[0.0; 3], AttrIn::Encoded, None, None)?;
+                w.doc(
+                    &format!("d{i:04}"),
+                    &[0.0; 3],
+                    AttrIn::Encoded,
+                    None,
+                    None,
+                    &Default::default(),
+                )?;
             }
             w.finish().map(|_| ())
         };

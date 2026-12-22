@@ -156,6 +156,21 @@ pub(crate) async fn rebuild(
         })
         .cloned()
         .collect();
+    for field in schema.vector_fields.keys() {
+        let listed: std::collections::BTreeSet<String> = chain
+            .iter()
+            .filter(|id| {
+                let path = crate::named::named_path(namespace, id, field);
+                found
+                    .get(id.as_str())
+                    .is_some_and(|dir| dir.objects.iter().any(|(object, _)| *object == path))
+            })
+            .cloned()
+            .collect();
+        if !listed.is_empty() {
+            manifest.named_segments.insert(field.clone(), listed);
+        }
+    }
     manifest.wal_folded_through = folded;
     match manifest::create(store, namespace, &manifest).await {
         Ok(()) => {}

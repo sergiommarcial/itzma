@@ -70,6 +70,7 @@ fn documents(rng: &mut Rng, first: usize, count: usize) -> Vec<Document> {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -226,6 +227,7 @@ fn load_documents() -> Vec<Document> {
             ),
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -516,6 +518,7 @@ fn sparse_documents(rng: &mut Rng, first: usize, count: usize) -> Vec<Document> 
             attrs: None,
             sparse: Some(rng.sparse(DOC_TERMS)),
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }
@@ -648,6 +651,7 @@ async fn filter_segment(batches: usize) -> Namespace {
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -708,6 +712,7 @@ async fn filtered_query_segment_at(batches: usize, level: u32) -> Namespace {
                     attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                     sparse: Some(vec![(1 + (n % 50) as u32, 1.0 + (n % 5) as f32)]),
                     payload: None,
+                    named: Default::default(),
                 }
             })
             .collect();
@@ -847,6 +852,7 @@ async fn context_segment() -> Namespace {
                 attrs: Some(serde_json::json!({ "tenant": if n % 7 == 0 { "b" } else { "a" } })),
                 sparse: None,
                 payload: Some(format!("chunk {n}: {text}").into_bytes().into()),
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1083,6 +1089,7 @@ async fn filter_segment_at(batches: usize, level: u32, segments: usize) -> Names
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1125,6 +1132,7 @@ async fn wide_segment_at(level: u32) -> Namespace {
                 })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");
@@ -1266,6 +1274,7 @@ async fn columnar_input(level: u32, parts: usize, fold: bool) -> Namespace {
                 attrs: Some(serde_json::json!({ "bucket": n % 100, "active": n % 2 == 0 })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         ns.upsert(docs).await.expect("upsert");

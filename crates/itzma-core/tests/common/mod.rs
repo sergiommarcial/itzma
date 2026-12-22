@@ -145,6 +145,7 @@ pub fn doc(id: &str, vector: &[f32]) -> Document {
         attrs: None,
         sparse: None,
         payload: None,
+        named: Default::default(),
     }
 }
 

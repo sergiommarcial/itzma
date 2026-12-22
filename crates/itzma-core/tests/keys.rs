@@ -11,9 +11,12 @@ use common::{assert_consistent, cas_backends, doc, schema, snapshot};
 use itzma_core::manifest;
 use itzma_core::segment;
 use itzma_core::wal::{
-    self, FORMAT_VERSION, KEYED_FORMAT_VERSION, PAYLOAD_FORMAT_VERSION, SPARSE_FORMAT_VERSION,
+    self, FORMAT_VERSION, KEYED_FORMAT_VERSION, NAMED_VECTORS_FORMAT_VERSION,
+    PAYLOAD_FORMAT_VERSION, SPARSE_FORMAT_VERSION,
 };
-use itzma_core::{CompactionOptions, Document, ItzmaError, Metric, Namespace, WriteKey};
+use itzma_core::{
+    CompactionOptions, Document, ItzmaError, Metric, Namespace, VectorField, WriteKey,
+};
 use object_store::{ObjectStore, ObjectStoreExt};
 
 /// Put the manifest's `wal_format` at `level`, whatever it was. A plain put, so
@@ -95,6 +98,7 @@ fn sparse_doc(id: &str, v: &[f32], terms: &[(u32, f32)]) -> Document {
         attrs: None,
         sparse: Some(terms.to_vec()),
         payload: None,
+        named: Default::default(),
     }
 }
 
@@ -871,4 +875,105 @@ async fn a_payload_over_the_limit_is_refused_before_any_storage_call() {
     // Exactly the limit is fine.
     let at_limit = vec![0u8; itzma_core::document::MAX_PAYLOAD_BYTES];
     ns.upsert(vec![payload_doc("a", &at_limit)]).await.unwrap();
+}
+
+fn named_schema() -> itzma_core::Schema {
+    schema(2, Metric::L2).with_vector_field("title", VectorField::new(3, Metric::Cosine))
+}
+
+fn named_doc(id: &str) -> Document {
+    let mut d = doc(id, &[0.0, 0.0]);
+    d.named.insert("title".into(), vec![1.0, 0.0, 0.5]);
+    d
+}
+
+/// A namespace with a named field whose level was set one under the named
+/// vector level (14), as a build that did not know them left it.
+async fn at_level_13(store: Arc<dyn ObjectStore>) -> Namespace {
+    Namespace::create(store.clone(), "docs", named_schema())
+        .await
+        .unwrap();
+    set_level(&*store, "docs", NAMED_VECTORS_FORMAT_VERSION - 1).await;
+    Namespace::open(store, "docs").await.unwrap()
+}
+
+fn too_old_for_named(err: ItzmaError) {
+    assert!(
+        matches!(err, ItzmaError::WalFormatTooOld { have: 13, need } if need == NAMED_VECTORS_FORMAT_VERSION),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_batch_needs_level_14_and_a_plain_batch_does_not() {
+    for b in common::backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = at_level_13(b.store.clone()).await;
+        ns.upsert(vec![doc("plain", &[0.0, 0.0])]).await.unwrap();
+        let before = snapshot(&*b.store).await;
+        too_old_for_named(ns.upsert(vec![named_doc("a")]).await.unwrap_err());
+        too_old_for_named(
+            ns.upsert_keyed(&WriteKey::new("k"), vec![named_doc("a")])
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(snapshot(&*b.store).await, before, "the store changed");
+    }
+}
+
+#[tokio::test]
+async fn upgrading_to_the_named_level_allows_a_named_upsert() {
+    for b in common::cas_backends() {
+        eprintln!("backend: {}", b.name);
+        let ns = at_level_13(b.store.clone()).await;
+        ns.upgrade_wal_format(NAMED_VECTORS_FORMAT_VERSION)
+            .await
+            .unwrap();
+        ns.upsert(vec![named_doc("a")]).await.unwrap();
+        assert_eq!(level(&*b.store).await, NAMED_VECTORS_FORMAT_VERSION);
+    }
+}
+
+#[tokio::test]
+async fn a_new_namespace_starts_at_the_named_level_and_takes_a_named_batch() {
+    let store = common::memory();
+    let ns = Namespace::create(store.clone(), "docs", named_schema())
+        .await
+        .unwrap();
+    assert_eq!(level(&*store).await, FORMAT_VERSION);
+    ns.upsert(vec![named_doc("a"), doc("b", &[1.0, 1.0])])
+        .await
+        .unwrap();
+    assert_eq!(
+        ns.get(&["a"], &Default::default())
+            .await
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+
+/// The batch size limit counts the named bytes, and a refused batch writes
+/// nothing.
+#[tokio::test]
+async fn a_named_batch_counts_toward_the_64_mib_limit() {
+    let store = common::memory();
+    let schema =
+        schema(2, Metric::L2).with_vector_field("big", VectorField::new(1 << 20, Metric::L2));
+    let ns = Namespace::create(store.clone(), "docs", schema)
+        .await
+        .unwrap();
+    let before = snapshot(&*store).await;
+    // 4 MiB a vector, so 17 pass the 64 MiB limit.
+    let docs: Vec<Document> = (0..17)
+        .map(|i| {
+            let mut d = doc(&format!("d{i:02}"), &[0.0, 0.0]);
+            d.named.insert("big".into(), vec![0.5; 1 << 20]);
+            d
+        })
+        .collect();
+    let err = ns.upsert(docs).await.unwrap_err();
+    assert!(matches!(err, ItzmaError::BatchTooLarge { .. }), "{err:?}");
+    assert_eq!(snapshot(&*store).await, before);
 }

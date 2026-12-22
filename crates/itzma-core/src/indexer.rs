@@ -55,6 +55,12 @@ pub struct IndexOptions {
     /// [`ItzmaError::InvalidQuery`], and a number
     /// above the segment's rows is cut to it.
     pub nlist: Option<usize>,
+    /// Index this named vector field's vectors instead of the
+    /// default vector. `None` indexes the default vector. A field the schema
+    /// does not declare is [`ItzmaError::InvalidQuery`]. The index is built
+    /// over the rows that have a vector for the field, and a segment with
+    /// none is skipped.
+    pub field: Option<String>,
 }
 
 impl Default for IndexOptions {
@@ -64,6 +70,7 @@ impl Default for IndexOptions {
             rebuild: false,
             kind: IndexKind::default(),
             nlist: None,
+            field: None,
         }
     }
 }
@@ -87,6 +94,13 @@ impl IndexOptions {
     #[must_use]
     pub fn nlist(mut self, nlist: Option<usize>) -> Self {
         self.nlist = nlist;
+        self
+    }
+
+    /// Set [`field`](Self::field).
+    #[must_use]
+    pub fn field(mut self, field: Option<String>) -> Self {
+        self.field = field;
         self
     }
 
@@ -251,6 +265,113 @@ pub(crate) async fn index_segment(
     put_or_reuse(store, &path, built, kind, dim, rows as u64, data_size).await?;
 
     publish(store, namespace, id, have, generation, kind).await
+}
+
+/// Index the live segment `id` over the named vector field `field`, whose
+/// current entry in the manifest is `have`: as [`index_segment`], over the
+/// vectors in the field's sidecar. Index rows number the sidecar's present
+/// rows, the field's `dim` and `metric` apply, and a segment with no vector
+/// for the field, or fewer than `min_rows`, is skipped, unless
+/// `expect_sidecar` says the manifest's digests record one, when its absence
+/// is an error.
+///
+/// # Errors
+///
+/// As for [`index_segment`], and what reading the sidecar gives.
+#[allow(clippy::too_many_arguments)] // the field's own settings join the segment's
+pub(crate) async fn index_named_segment(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    field: &str,
+    vector_field: crate::document::VectorField,
+    id: &str,
+    have: Option<&IndexEntry>,
+    expect_sidecar: bool,
+    options: &IndexOptions,
+    read_budget: u64,
+    policy: &FetchPolicy,
+) -> Result<Outcome> {
+    if have.is_some() && !options.rebuild {
+        return Ok(Outcome::AlreadyIndexed);
+    }
+    let (dim, metric) = (vector_field.dim, vector_field.metric);
+    let budget = ReadBudget::new(read_budget);
+    let data_path = segment::segment_path(namespace, id);
+    let head = segment::peek(store, &data_path, &budget).await?;
+    let sidecar = crate::named::named_path(namespace, id, field);
+    let bytes = match crate::named::fetch_bytes(store, &sidecar, &budget, policy).await {
+        Ok(bytes) => bytes,
+        // A sidecar the manifest lists is damage or a stale read, not "no
+        // vectors".
+        Err(e) if crate::named::is_missing(&e) && !expect_sidecar => {
+            return Ok(Outcome::SkippedSmall);
+        }
+        Err(e) => return Err(e),
+    };
+    let data_size = bytes.len() as u64;
+    let decoded = crate::named::decode(sidecar.as_ref(), &bytes, head.doc_count, dim)?;
+    let rows = decoded.vectors.len();
+    if rows < options.min_rows || rows == 0 {
+        return Ok(Outcome::SkippedSmall);
+    }
+    let matrix: Vec<f32> = decoded.vectors.into_iter().flatten().collect();
+
+    let names = segment::object_names(store, namespace, id).await?;
+    let floor = segment::generation_floor(
+        have.map(|entry| entry.generation),
+        &names,
+        // The fn pointer cannot capture the field: every field's generations
+        // raise the floor, which only skips a number.
+        |name| index::named_generation_of(name).map(|(_, generation)| generation),
+    );
+    let generation = segment::claim_generation(store, namespace, id, floor).await?;
+    let path = index::named_index_path(namespace, id, field, generation);
+    let kind = options.kind.as_kind();
+    let nlist = options.nlist.unwrap_or_else(|| sq8::default_nlist(rows));
+    let cost = build_cost(kind, rows, nlist, dim);
+    let built = cpu::run(Lane::Maintenance, cost, move || match kind {
+        Kind::Sq8 => sq8::build(&matrix, dim, rows, data_size, nlist, metric),
+        Kind::Hnsw => hnsw::build(&matrix, dim, rows, data_size, metric),
+    })
+    .await?;
+    put_or_reuse(store, &path, built, kind, dim, rows as u64, data_size).await?;
+    publish_named(store, namespace, field, id, have, generation, kind).await
+}
+
+/// List a named index in the manifest, if the manifest still looks the way
+/// it did when the run planned: the segment live and its entry unchanged.
+#[allow(clippy::too_many_arguments)]
+async fn publish_named(
+    store: &dyn ObjectStore,
+    namespace: &str,
+    field: &str,
+    id: &str,
+    have: Option<&IndexEntry>,
+    generation: u32,
+    kind: Kind,
+) -> Result<Outcome> {
+    let mut lost = Outcome::AlreadyIndexed;
+    let published = manifest::update_if(store, namespace, |m| {
+        if !m.live_segments.iter().any(|live| live == id) {
+            lost = Outcome::Superseded;
+            return false;
+        }
+        if m.named_indexes.get(field).and_then(|by| by.get(id)) != have {
+            lost = Outcome::AlreadyIndexed;
+            return false;
+        }
+        let entry = IndexEntry {
+            generation,
+            kind: kind.name().to_string(),
+        };
+        m.named_indexes
+            .entry(field.to_owned())
+            .or_default()
+            .insert(id.to_string(), entry);
+        true
+    })
+    .await?;
+    Ok(published.map_or(lost, |_| Outcome::Indexed))
 }
 
 /// How much work a build is, for the compute pool's hand-off: SQ8

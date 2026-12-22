@@ -348,6 +348,9 @@ async fn a_new_manifest_has_exactly_the_known_fields() {
             "wal_format"
         ]
     );
-    assert_eq!(json["wal_format"], itzma_core::wal::PAYLOAD_FORMAT_VERSION);
+    assert_eq!(
+        json["wal_format"],
+        itzma_core::wal::NAMED_VECTORS_FORMAT_VERSION
+    );
     assert_eq!(json["generation"], 1);
 }

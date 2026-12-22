@@ -54,6 +54,7 @@ pub fn doc(
         attrs: Some(attrs),
         sparse,
         payload: None,
+        named: Default::default(),
     }
 }
 

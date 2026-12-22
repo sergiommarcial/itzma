@@ -10,19 +10,26 @@
 //! [`Namespace::open`](crate::Namespace::open) reads it. Queries, writes,
 //! compaction and GC never look at it.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::AttrSchema;
-use crate::document::{ChunkIds, Metric, Schema};
+use crate::document::{ChunkIds, Metric, Schema, VectorField};
 use crate::error::{ItzmaError, Result};
 
-/// Version stamped into a typed schema object. A reader that finds a version
-/// above it fails with [`ItzmaError::UnsupportedFormat`]. Format 1, from before
-/// attribute types, stays readable and means a free-form namespace.
-pub const FORMAT_VERSION: u32 = 2;
+/// The newest schema object version this build reads; a reader that finds a
+/// version above it, or one this build does not write, fails with
+/// [`ItzmaError::UnsupportedFormat`]. Format 4 is a typed schema with named
+/// vector fields and is written only for one that declares them. Format 2 is a
+/// typed schema without them. Formats 1 and 3 are unassigned.
+pub const FORMAT_VERSION: u32 = NAMED_FORMAT_VERSION;
+/// The schema format of a typed schema with named vector fields.
+pub const NAMED_FORMAT_VERSION: u32 = 4;
+const TYPED_FORMAT_VERSION: u32 = 2;
 
 /// Object key of a namespace's schema: `<namespace>/schema.json`.
 ///
@@ -45,15 +52,23 @@ struct Stored {
     attrs: AttrSchema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chunks: Option<ChunkIds>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    vector_fields: BTreeMap<String, VectorField>,
 }
 
 fn encode(schema: &Schema) -> Result<Bytes> {
+    let format_version = if schema.vector_fields.is_empty() {
+        TYPED_FORMAT_VERSION
+    } else {
+        NAMED_FORMAT_VERSION
+    };
     let stored = Stored {
-        format_version: FORMAT_VERSION,
+        format_version,
         dim: schema.dim,
         metric: schema.metric,
         attrs: schema.attrs.clone(),
         chunks: schema.chunks,
+        vector_fields: schema.vector_fields.clone(),
     };
     serde_json::to_vec(&stored)
         .map(Bytes::from)
@@ -71,6 +86,8 @@ fn encode(schema: &Schema) -> Result<Bytes> {
 ///   names the object key.
 /// - [`ItzmaError::UnsupportedFormat`] if `format_version` is not
 ///   [`FORMAT_VERSION`].
+/// - [`ItzmaError::CorruptManifest`] if the version does not fit the fields:
+///   1 is free-form, 2 typed, 4 typed with named vector fields.
 /// - [`ItzmaError::Storage`] for any backend failure.
 pub(crate) async fn read(store: &dyn ObjectStore, namespace: &str) -> Result<Option<Schema>> {
     let path = schema_path(namespace);
@@ -84,20 +101,24 @@ pub(crate) async fn read(store: &dyn ObjectStore, namespace: &str) -> Result<Opt
         path: path.to_string(),
         source,
     })?;
-    match (stored.format_version, stored.attrs.is_free_form()) {
-        (FORMAT_VERSION, false) => {}
-        (FORMAT_VERSION, true) => {
+    let free_form = stored.attrs.is_free_form();
+    let named = !stored.vector_fields.is_empty();
+    match stored.format_version {
+        TYPED_FORMAT_VERSION if !free_form && !named => {}
+        NAMED_FORMAT_VERSION if !free_form && named => {}
+        version @ (TYPED_FORMAT_VERSION | NAMED_FORMAT_VERSION) => {
             return Err(ItzmaError::CorruptManifest(format!(
-                "{path}: format {FORMAT_VERSION} needs an attrs field"
+                "{path}: format {version} does not fit the schema's fields"
             )));
         }
-        (version, _) => return Err(ItzmaError::UnsupportedFormat { version }),
+        version => return Err(ItzmaError::UnsupportedFormat { version }),
     }
     Ok(Some(Schema {
         dim: stored.dim,
         metric: stored.metric,
         attrs: stored.attrs,
         chunks: stored.chunks,
+        vector_fields: stored.vector_fields,
     }))
 }
 

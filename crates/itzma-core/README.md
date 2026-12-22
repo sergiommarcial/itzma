@@ -29,6 +29,7 @@ async fn main() -> itzma_core::Result<()> {
         attrs: None,
         sparse: None,
         payload: None,
+        named: Default::default(),
     }])
     .await?;
     Ok(())

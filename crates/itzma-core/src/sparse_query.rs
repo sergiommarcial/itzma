@@ -289,12 +289,21 @@ pub(crate) async fn run<'a>(
     let weights = weights_of(q.query);
     let sources = &sources;
     let weights = &weights;
-    let mut live: Vec<Scored> =
-        try_join_all((0..sources.len()).map(|at| search_source(q, sources, at, weights)))
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+    // A capped source's parts each read under a scope of the cap.
+    let parts = q.budget.parts(sources.len());
+    let parts = &parts;
+    let found = try_join_all((0..sources.len()).map(|at| async move {
+        let part = Query {
+            budget: parts.get(at).unwrap_or(q.budget),
+            ..*q
+        };
+        search_source(&part, sources, at, weights).await
+    }))
+    .await?;
+    if parts.iter().any(ReadBudget::truncated) {
+        q.budget.mark_truncated();
+    }
+    let mut live: Vec<Scored> = found.into_iter().flatten().collect();
     live.sort_by(|a, b| {
         a.distance
             .total_cmp(&b.distance)
@@ -464,6 +473,12 @@ async fn evaluate_indexed(
     while next < ranked.len() {
         if kept.len() >= q.top_k && ranked[next].1 < -kept[q.top_k - 1].distance {
             stop = SourceStop::TopK;
+            break;
+        }
+        // Between chunks only, so a chunk is never cut in the middle.
+        if next > 0 && q.budget.cap_reached() {
+            q.budget.mark_truncated();
+            stop = SourceStop::Cap;
             break;
         }
         let mut traced: Option<Vec<RowRecord>> = q.trace.map(|_| Vec::new());
@@ -870,6 +885,7 @@ mod tests {
                         .collect(),
                 ),
                 payload: None,
+                named: Default::default(),
             }));
         }
         let layer = Arc::new(layer);

@@ -1124,6 +1124,7 @@ mod tests {
                 attrs: (i % 3 != 0).then(|| serde_json::json!({ "n": i })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         for i in 0..tombstones {

@@ -2011,6 +2011,7 @@ mod tests {
                 attrs: (i % 3 == 0).then(|| json!({ "n": i, "tag": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         for i in 0..tombstones {

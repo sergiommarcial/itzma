@@ -41,6 +41,7 @@ fn doc(i: usize, size: usize) -> Document {
         attrs: Some(serde_json::json!({ "price": i })),
         sparse: Some(vec![(1, 1.0 + i as f32)]),
         payload: Some(text.into()),
+        named: Default::default(),
     }
 }
 

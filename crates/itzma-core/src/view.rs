@@ -109,6 +109,15 @@ pub(crate) struct Reader<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Views {
     staleness: Option<Duration>,
+    shared: Arc<Shared>,
+    /// Set for a batch's handle: it answers from one snapshot and never
+    /// moves to a newer one on its own.
+    pinned: bool,
+}
+
+/// The snapshot and its refresh lock, held by one handle or shared by many.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
     current: Mutex<Option<Arc<Snapshot>>>,
     /// Held while a bounded refresh runs, so concurrent queries past the bound
     /// wait for one refresh instead of each sending their own.
@@ -118,6 +127,19 @@ pub(crate) struct Views {
 impl Views {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Views that always answer with `plan`'s manifest and `tail`, however
+    /// old, and never refresh. A stale read is the caller's to replan, since
+    /// moving one member of a batch would split its snapshot.
+    pub(crate) fn pinned_to(plan: &Plan, tail: Arc<TailView>) -> Self {
+        let views = Self {
+            staleness: Some(Duration::MAX),
+            shared: Arc::default(),
+            pinned: true,
+        };
+        views.publish(plan, tail);
+        views
     }
 
     /// A bound of zero is strict: a snapshot that is never young would only
@@ -138,7 +160,7 @@ impl Views {
         if let Some(snap) = self.young(max_age) {
             return Ok(snap.plan());
         }
-        let _turn = self.refreshing.lock().await;
+        let _turn = self.shared.refreshing.lock().await;
         if let Some(snap) = self.young(max_age) {
             return Ok(snap.plan());
         }
@@ -172,7 +194,7 @@ impl Views {
         stale: &Plan,
         err: ItzmaError,
     ) -> Result<Plan> {
-        if !is_stale_read(&err) {
+        if !is_stale_read(&err) || self.pinned {
             return Err(err);
         }
         let plan = fresh_plan(r).await?;
@@ -180,6 +202,14 @@ impl Views {
             return Err(err);
         }
         Ok(plan)
+    }
+
+    /// A plan on the current manifest if it differs from `stale`'s, else
+    /// `None`: a batch's members hit stale reads against one pinned plan, and
+    /// the batch, not a member, decides whether to move.
+    pub(crate) async fn moved(&self, r: &Reader<'_>, stale: &Plan) -> Result<Option<Plan>> {
+        let plan = fresh_plan(r).await?;
+        Ok((*plan.manifest != *stale.manifest).then_some(plan))
     }
 
     /// The tail on `plan`'s manifest. A tail the plan already holds is used
@@ -217,7 +247,8 @@ impl Views {
     }
 
     fn current(&self) -> Option<Arc<Snapshot>> {
-        self.current
+        self.shared
+            .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -235,7 +266,11 @@ impl Views {
             tail,
             loaded_at: plan.loaded_at,
         });
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self
+            .shared
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let newer = current.as_ref().is_none_or(|old| snap.rank() >= old.rank());
         if newer {
             *current = Some(snap.clone());
@@ -295,6 +330,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
     }
 

@@ -44,6 +44,7 @@ fn chunk(parent: &str, position: u32, distance: f32, tenant: &str) -> Document {
         sparse: None,
         payload: Some(text_of(&id).into_bytes().into()),
         id,
+        named: Default::default(),
     }
 }
 
@@ -54,6 +55,7 @@ fn parent_record(id: &str, tenant: &str) -> Document {
         attrs: Some(serde_json::json!({ "tenant": tenant, "tokens": 3 })),
         sparse: None,
         payload: Some(format!("title of {id}").into_bytes().into()),
+        named: Default::default(),
     }
 }
 
@@ -358,6 +360,7 @@ async fn a_namespace_without_chunk_ids_gives_every_hit_its_own_context() {
             attrs: Some(serde_json::json!({ "tenant": "a" })),
             sparse: None,
             payload: Some(format!("body {i}").into_bytes().into()),
+            named: Default::default(),
         })
         .collect();
     ns.upsert(docs).await.unwrap();
@@ -682,6 +685,7 @@ async fn a_neighbour_that_is_also_a_parent_is_a_chunk_and_a_parent() {
         attrs: Some(serde_json::json!({ "tenant": "a", "tokens": 1 })),
         sparse: None,
         payload: Some(text_of(id).into_bytes().into()),
+        named: Default::default(),
     };
     ns.upsert(vec![
         doc("a#0000", 9.0),
@@ -747,7 +751,6 @@ async fn context_applies_to_exhaustive_requests_and_reads_the_handles_own_writes
 
 /// A segment collected under a context in progress is a stale read: the
 /// attempt is replanned, and the answer is the new state, whole.
-// requirement: CAL-REQ-065
 #[tokio::test]
 async fn a_stale_read_mid_assembly_replans_the_attempt() {
     let inner = common::memory();

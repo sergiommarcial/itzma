@@ -252,6 +252,7 @@ pub async fn run(
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             })
             .collect();
         writer.upsert(docs).await?;
