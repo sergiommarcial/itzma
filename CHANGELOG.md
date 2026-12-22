@@ -10,6 +10,61 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+
+- Record payloads. A document can carry up to 1 MiB of opaque bytes
+  (`Document::payload`, a `payload` key in Python rows, `payloads=` on columns
+  and a binary `payload` column in Arrow). A fold or merge writes them to
+  `payload.bin` (magic `ITZY`) in blocks of 256 rows, and `get` reads them only
+  when asked (`GetOptions::payload`, `payload=True`). The manifest lists the
+  segments that have one in `payload_segments`; a listed `payload.bin` that is
+  gone is retried on a fresh manifest, or `CorruptSegment` if it is really
+  lost. Needs WAL gate level 13.
+- Context assembly. A schema can declare a chunk id convention
+  (`Schema::with_chunks`, `chunks=ChunkIds(...)`), and `SearchRequest::assembly`
+  returns the chunks around each hit, grouped by parent document, merged into
+  windows and cut to a budget. Everything added passes the request's filter, and
+  a chunk that is hidden, missing or over budget is never named.
+- Batch search. `Namespace::search_batch` (`search_batch` with `SearchQuery` in
+  Python) runs up to 256 requests on one snapshot and sends an identical fetch
+  to the store once. A source takes a `label` and a soft `max_bytes` cap (the
+  response lists the capped sources in `truncated_sources`), and
+  `Fusion::BestRank` scores a record by `1 / best rank`.
+- Named vector fields. A schema can declare up to eight more vector fields
+  with their own dimension and metric (`Schema::with_vector_field`,
+  `Schema(vector_fields=...)`), a document sets them in `named`, and a `Named`
+  source searches one. Each field has its own sidecar `vec-<field>.bin` (magic
+  `ITZV`) and an optional index `vindex-<field>-<n>.bin` built with
+  `IndexOptions::field` (`index(field=...)`). The manifest lists them in
+  `named_segments` and `named_indexes`. An Arrow batch takes a `named` struct
+  column. An exhaustive search of a named source is refused. Needs WAL gate
+  level 14 and schema format 4.
+- `record-payloads`, `chunked-documents`, `batch-queries` and `named-vectors`
+  synthetic datasets, each read by a test, and a golden digest for context,
+  batch and named answers.
+- `make clean-all` removes what a checkout and its tests leave on a machine:
+  the build output, the Python environment and caches, generated demo data,
+  this project's containers, volumes and images, and its temporary files.
+  `DRY=1` only reports, `make clean-repo`, `clean-docker`, `clean-session` and
+  `clean-check` run one part, and the shared caches go only with
+  `CONFIRM=1`. It never touches tracked files or other projects' containers.
+
+### Changed
+
+- New namespaces start at WAL gate level 14, one more than before.
+  `upgrade_wal_format` raises an older namespace.
+- A version 6 WAL object carries a flags byte and a payload column, a named
+  vector column or both. There is no other column in it.
+
+### Compatibility
+
+- A namespace created by 0.6.0 starts at WAL level 14, so 0.5.x refuses it
+  with `WalFormatTooNew`. A namespace upgraded to level 13 or 14 is refused the
+  same way. A namespace that stays at level 12 or below, and a schema with no
+  named vector fields, opens in every release.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
