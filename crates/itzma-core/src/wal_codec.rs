@@ -66,6 +66,13 @@ const FLAG_KEY: u8 = 1;
 const FLAG_SPARSE: u8 = 2;
 /// A payload column after the sparse column. Flag value 4 is unassigned.
 const FLAG_PAYLOAD: u8 = 8;
+/// A named-vector column after the payload column. A version 6
+/// object has an envelope, a payload column, a named column or any of them.
+const FLAG_NAMED: u8 = 16;
+/// The most named fields one body holds, which is the most a schema declares.
+const MAX_NAMED_FIELDS: usize = crate::document::MAX_VECTOR_FIELDS;
+/// The longest field name in a named column, as in a schema.
+const MAX_FIELD_NAME_LEN: usize = 64;
 /// The fixed part of a binary header: magic, version, codec and `body_len`.
 pub(crate) const HEADER_LEN: usize = 13;
 /// The longest idempotency key, in bytes.
@@ -149,6 +156,8 @@ pub(crate) struct Extras {
     pub(crate) sparse: bool,
     /// A payload column: needs [`crate::wal::PAYLOAD_FORMAT_VERSION`].
     pub(crate) payload: bool,
+    /// A named-vector column: needs [`crate::wal::NAMED_VECTORS_FORMAT_VERSION`].
+    pub(crate) named: bool,
 }
 
 /// A keyed object and the `body_len` in its header, which a later attempt
@@ -214,6 +223,7 @@ fn encode_with(ops: &[WalOp], max_body: usize, key: Option<&str>) -> Result<Keye
         .iter()
         .any(|op| matches!(op, WalOp::Upsert(doc) if doc.payload.is_some()));
     let payloads = has_payload.then(|| payload_rows(ops));
+    let named = named_fields(ops)?;
     let size = body_size(
         ops,
         upserts,
@@ -221,6 +231,7 @@ fn encode_with(ops: &[WalOp], max_body: usize, key: Option<&str>) -> Result<Keye
         &attrs,
         sparse.as_deref(),
         payloads.as_deref(),
+        &named,
     );
     if size > max_body as u64 {
         return Err(ItzmaError::BatchTooLarge {
@@ -229,23 +240,31 @@ fn encode_with(ops: &[WalOp], max_body: usize, key: Option<&str>) -> Result<Keye
         });
     }
 
-    let body = build_body(
-        ops,
-        upserts,
-        dim,
-        &attrs,
-        sparse.as_deref(),
-        payloads.as_deref(),
-        size,
-    )?;
-    frame(body, key, has_sparse, has_payload)
+    let parts = Parts {
+        attrs: &attrs,
+        sparse: sparse.as_deref(),
+        payloads: payloads.as_deref(),
+        named: &named,
+    };
+    let body = build_body(ops, upserts, dim, &parts, size)?;
+    let extras = Extras {
+        sparse: has_sparse,
+        payload: has_payload,
+        named: !named.is_empty(),
+    };
+    frame(body, key, extras)
 }
 
 /// Compress `body` when that makes it smaller, and put the header (and the
 /// key, for a keyed object) in front. The version follows from the key and
-/// whether the body has a sparse column; a body with a payload column is
-/// version 6 with the payload flag.
-fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool, has_payload: bool) -> Result<Keyed> {
+/// whether the body has a sparse column; a body with a payload or a named
+/// column is version 6 with its flags.
+fn frame(body: Vec<u8>, key: Option<&str>, extras: Extras) -> Result<Keyed> {
+    let Extras {
+        sparse: has_sparse,
+        payload: has_payload,
+        named: has_named,
+    } = extras;
     let body_len = len32(body.len())?;
     let compressed = zstd::bulk::compress(&body, ZSTD_LEVEL)
         .map_err(|e| encoding_error(format!("ZSTD failed: {e}")))?;
@@ -255,7 +274,7 @@ fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool, has_payload: bool) 
         (CODEC_RAW, body)
     };
 
-    let version = match (has_payload, key.is_some(), has_sparse) {
+    let version = match (has_payload || has_named, key.is_some(), has_sparse) {
         (true, ..) => V6,
         (false, false, false) => V2,
         (false, true, false) => V3,
@@ -268,8 +287,14 @@ fn frame(body: Vec<u8>, key: Option<&str>, has_sparse: bool, has_payload: bool) 
     out.extend_from_slice(&version.to_le_bytes());
     out.push(codec);
     out.extend_from_slice(&body_len.to_le_bytes());
-    if has_payload {
-        let mut flags = FLAG_PAYLOAD;
+    if has_payload || has_named {
+        let mut flags = 0;
+        if has_payload {
+            flags |= FLAG_PAYLOAD;
+        }
+        if has_named {
+            flags |= FLAG_NAMED;
+        }
         if key.is_some() {
             flags |= FLAG_KEY;
         }
@@ -346,6 +371,12 @@ pub(crate) fn row_body_bytes(
         None => 0,
         Some(column) => 4 + column.row(row).map_or(0, |bytes| bytes.len() as u64),
     };
+    let named_bytes: u64 = cols
+        .named()
+        .iter()
+        .filter(|column| column.has(row))
+        .map(|column| column.dim() as u64 * 4)
+        .sum();
     1 + 4
         + cols.id(row).len() as u64
         + cols.dim() as u64 * 4
@@ -353,6 +384,7 @@ pub(crate) fn row_body_bytes(
         + scratch.len() as u64
         + sparse_bytes
         + payload_bytes
+        + named_bytes
 }
 
 /// The body length given the attribute column's total length (length
@@ -379,7 +411,22 @@ fn columns_size(cols: &DocColumns, attrs: u64) -> u64 {
             .map(|row| 4 + payload.row(row).map_or(0, |bytes| bytes.len() as u64))
             .sum(),
     };
-    COUNTS_LEN as u64 + rows + ids + vectors + attrs + sparse + payload
+    let named = named_size(&named_of(cols), cols.rows());
+    COUNTS_LEN as u64 + rows + ids + vectors + attrs + sparse + payload + named
+}
+
+/// The batch's named columns that some row carries, as the row path's
+/// `named_fields` lists them.
+fn named_of(cols: &DocColumns) -> Vec<NamedField<'_>> {
+    cols.named()
+        .iter()
+        .filter(|column| column.any())
+        .map(|column| NamedField {
+            name: column.name(),
+            dim: column.dim(),
+            rows: column.per_row(),
+        })
+        .collect()
 }
 
 fn encode_columns_with(cols: &DocColumns, max_body: usize, key: Option<&str>) -> Result<Keyed> {
@@ -450,7 +497,14 @@ fn encode_columns_with(cols: &DocColumns, max_body: usize, key: Option<&str>) ->
             body.extend_from_slice(payload.row(row).unwrap_or_default());
         }
     }
-    frame(body, key, sparse.is_some(), payload.is_some())
+    let named = named_of(cols);
+    write_named(&mut body, &named, rows)?;
+    let extras = Extras {
+        sparse: sparse.is_some(),
+        payload: payload.is_some(),
+        named: !named.is_empty(),
+    };
+    frame(body, key, extras)
 }
 
 /// Row `row`'s attributes as the JSON `serde_json::to_vec` writes for the
@@ -660,6 +714,7 @@ fn body_size(
     attrs: &[Vec<u8>],
     sparse: Option<&[Vec<(u32, f32)>]>,
     payloads: Option<&[Option<&[u8]>]>,
+    named: &[NamedField<'_>],
 ) -> u64 {
     let ids: u64 = ops.iter().map(|op| 4 + op_id(op).len() as u64).sum();
     let vectors = (upserts as u64)
@@ -676,18 +731,38 @@ fn body_size(
                 .sum()
         })
         .unwrap_or(0);
-    COUNTS_LEN as u64 + ops.len() as u64 + ids + vectors + attrs + sparse + payloads
+    COUNTS_LEN as u64
+        + ops.len() as u64
+        + ids
+        + vectors
+        + attrs
+        + sparse
+        + payloads
+        + named_size(named, upserts)
+}
+
+/// The columns of a body after the ids and vectors, each worked out once for
+/// both the size and the bytes.
+struct Parts<'a> {
+    attrs: &'a [Vec<u8>],
+    sparse: Option<&'a [Vec<(u32, f32)>]>,
+    payloads: Option<&'a [Option<&'a [u8]>]>,
+    named: &'a [NamedField<'a>],
 }
 
 fn build_body(
     ops: &[WalOp],
     upserts: usize,
     dim: usize,
-    attrs: &[Vec<u8>],
-    sparse: Option<&[Vec<(u32, f32)>]>,
-    payloads: Option<&[Option<&[u8]>]>,
+    parts: &Parts<'_>,
     size: u64,
 ) -> Result<Vec<u8>> {
+    let Parts {
+        attrs,
+        sparse,
+        payloads,
+        named,
+    } = *parts;
     let mut body = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     body.extend_from_slice(&len32(ops.len())?.to_le_bytes());
     body.extend_from_slice(&len32(upserts)?.to_le_bytes());
@@ -743,7 +818,111 @@ fn build_body(
             body.extend_from_slice(row.unwrap_or_default());
         }
     }
+    write_named(&mut body, named, upserts)?;
     Ok(body)
+}
+
+/// One named field of a batch: its name, its vectors' length and, per
+/// upsert in order, the vector the row has for it.
+struct NamedField<'a> {
+    name: &'a str,
+    dim: usize,
+    rows: Vec<Option<&'a [f32]>>,
+}
+
+/// The named columns of a batch, one per field some upsert carries, in name
+/// order; empty when no upsert has a named vector.
+fn named_fields(ops: &[WalOp]) -> Result<Vec<NamedField<'_>>> {
+    let upserts: Vec<&Document> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WalOp::Upsert(doc) => Some(doc),
+            WalOp::Delete(_) => None,
+        })
+        .collect();
+    let mut dims: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for doc in &upserts {
+        for (name, vector) in &doc.named {
+            let expected = *dims.entry(name.as_str()).or_insert(vector.len());
+            if vector.len() != expected {
+                return Err(ItzmaError::DimensionMismatch {
+                    expected,
+                    got: vector.len(),
+                });
+            }
+        }
+    }
+    if dims.len() > MAX_NAMED_FIELDS {
+        return Err(encoding_error(
+            "a batch has more named fields than a schema holds",
+        ));
+    }
+    Ok(dims
+        .into_iter()
+        .map(|(name, dim)| NamedField {
+            name,
+            dim,
+            rows: upserts
+                .iter()
+                .map(|doc| doc.named.get(name).map(Vec::as_slice))
+                .collect(),
+        })
+        .collect())
+}
+
+/// What the named column adds to a body: nothing for a batch without one,
+/// else a field count and per field its name, `dim`, present count, a
+/// bitmap over the upserts and the present vectors' four byte planes.
+fn named_size(named: &[NamedField<'_>], upserts: usize) -> u64 {
+    if named.is_empty() {
+        return 0;
+    }
+    let bitmap = upserts.div_ceil(8) as u64;
+    2 + named
+        .iter()
+        .map(|field| {
+            let present = field.rows.iter().flatten().count() as u64;
+            1 + field.name.len() as u64 + 4 + 4 + bitmap + present * field.dim as u64 * 4
+        })
+        .sum::<u64>()
+}
+
+fn write_named(body: &mut Vec<u8>, named: &[NamedField<'_>], upserts: usize) -> Result<()> {
+    if named.is_empty() {
+        return Ok(());
+    }
+    let count = u16::try_from(named.len())
+        .map_err(|_| encoding_error("a batch has more named fields than fit a u16"))?;
+    body.extend_from_slice(&count.to_le_bytes());
+    for field in named {
+        let name_len = u8::try_from(field.name.len())
+            .map_err(|_| encoding_error("a named field's name does not fit a u8 length"))?;
+        body.push(name_len);
+        body.extend_from_slice(field.name.as_bytes());
+        body.extend_from_slice(&len32(field.dim)?.to_le_bytes());
+        let present = field.rows.iter().flatten().count();
+        body.extend_from_slice(&len32(present)?.to_le_bytes());
+        let mut bitmap = vec![0u8; upserts.div_ceil(8)];
+        for (at, row) in field.rows.iter().enumerate() {
+            if row.is_some() {
+                bitmap[at / 8] |= 1 << (at % 8);
+            }
+        }
+        body.extend_from_slice(&bitmap);
+        let plane_len = present * field.dim;
+        let start = body.len();
+        body.resize(start + plane_len * 4, 0);
+        let mut i = 0;
+        for vector in field.rows.iter().flatten() {
+            for x in *vector {
+                for (k, byte) in x.to_le_bytes().into_iter().enumerate() {
+                    body[start + k * plane_len + i] = byte;
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
@@ -778,6 +957,7 @@ struct Header {
     key: Option<String>,
     sparse: bool,
     payload: bool,
+    named: bool,
 }
 
 /// Read the header and leave the reader at the start of the payload.
@@ -793,11 +973,11 @@ fn read_header(head: &mut Reader<'_>) -> Result<Header> {
     let body_len = head.u32()?;
     let flags = if version == V6 {
         let flags = head.u8()?;
-        if flags & !(FLAG_KEY | FLAG_SPARSE | FLAG_PAYLOAD) != 0 {
+        if flags & !(FLAG_KEY | FLAG_SPARSE | FLAG_PAYLOAD | FLAG_NAMED) != 0 {
             return Err(head.corrupt("unknown flag bits"));
         }
-        if flags & FLAG_PAYLOAD == 0 {
-            return Err(head.corrupt("a version 6 object without a payload column"));
+        if flags & (FLAG_PAYLOAD | FLAG_NAMED) == 0 {
+            return Err(head.corrupt("a version 6 object with no payload or named column"));
         }
         flags
     } else {
@@ -806,6 +986,7 @@ fn read_header(head: &mut Reader<'_>) -> Result<Header> {
     let keyed = matches!(version, V3 | V5) || flags & FLAG_KEY != 0;
     let sparse = matches!(version, V4 | V5) || flags & FLAG_SPARSE != 0;
     let payload = flags & FLAG_PAYLOAD != 0;
+    let named = flags & FLAG_NAMED != 0;
     let key = if keyed {
         let len = usize::from(head.u8()?);
         if len == 0 || len > MAX_KEY_LEN {
@@ -826,6 +1007,7 @@ fn read_header(head: &mut Reader<'_>) -> Result<Header> {
         key,
         sparse,
         payload,
+        named,
     })
 }
 
@@ -889,6 +1071,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<WalEntry> {
         key,
         sparse,
         payload: has_payload,
+        named: has_named,
     } = read_header(&mut head)?;
     let body_len = usize::try_from(body_len)
         .map_err(|_| corrupt(path, "body_len does not fit in memory on this target"))?;
@@ -904,7 +1087,12 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<WalEntry> {
         CODEC_ZSTD => Cow::Owned(inflate(path, payload, body_len)?),
         other => return Err(corrupt(path, format!("unknown codec {other}"))),
     };
-    parse_body(path, &body, version, key, sparse, has_payload)
+    let extras = Extras {
+        sparse,
+        payload: has_payload,
+        named: has_named,
+    };
+    parse_body(path, &body, version, key, extras)
 }
 
 /// The decompressed body of a binary object, without its header (key). Two
@@ -961,9 +1149,13 @@ fn parse_body(
     body: &[u8],
     version: u32,
     key: Option<String>,
-    has_sparse: bool,
-    has_payload: bool,
+    extras: Extras,
 ) -> Result<WalEntry> {
+    let Extras {
+        sparse: has_sparse,
+        payload: has_payload,
+        named: has_named,
+    } = extras;
     let mut r = Reader::new(path, body);
     let op_count = r.count()?;
     let upsert_count = r.count()?;
@@ -1070,6 +1262,12 @@ fn parse_body(
             });
         }
     }
+    // The named column follows the payload column. Every count is
+    // bounds-checked against the bytes that remain before it allocates.
+    let mut named: Vec<NamedRead> = Vec::new();
+    if has_named {
+        named = read_named(&mut r, upsert_count)?;
+    }
     r.finish()?;
 
     let mut attrs = attrs.into_iter();
@@ -1085,6 +1283,12 @@ fn parse_body(
                 attrs: attrs.next().flatten(),
                 sparse: sparse.next().flatten(),
                 payload: payloads.next().flatten(),
+                named: named
+                    .iter_mut()
+                    .filter_map(|(name, _, rows)| {
+                        rows[upsert].take().map(|vector| (name.clone(), vector))
+                    })
+                    .collect(),
             }));
             upsert += 1;
         } else {
@@ -1096,6 +1300,87 @@ fn parse_body(
         key,
         ops,
     })
+}
+
+/// One named field as read: its name, `dim` and its vector per upsert.
+type NamedRead = (String, usize, Vec<Option<Vec<f32>>>);
+
+/// Read the named column: a field count, then per field its name (1 to 64
+/// bytes, strictly ascending across fields), `dim`, present count, a bitmap
+/// over the upserts whose padding bits are zero and whose set bits are the
+/// present count, and the present vectors as four byte planes. Returns each
+/// field's name, `dim` and per-upsert vector.
+fn read_named(r: &mut Reader<'_>, upsert_count: usize) -> Result<Vec<NamedRead>> {
+    let fields = usize::from(r.u16()?);
+    if fields == 0 || fields > MAX_NAMED_FIELDS {
+        return Err(r.corrupt("a named column has no fields or too many"));
+    }
+    let mut out: Vec<NamedRead> = Vec::with_capacity(fields);
+    for _ in 0..fields {
+        let name_len = usize::from(r.u8()?);
+        if name_len == 0 || name_len > MAX_FIELD_NAME_LEN {
+            return Err(r.corrupt("a named field's name is not 1 to 64 bytes"));
+        }
+        let name = std::str::from_utf8(r.take(name_len)?)
+            .map_err(|_| r.corrupt("a named field's name is not valid UTF-8"))?
+            .to_owned();
+        if out.last().is_some_and(|(last, ..)| *last >= name) {
+            return Err(r.corrupt("named fields are not in ascending order"));
+        }
+        let dim = r.count()?;
+        let present = r.count()?;
+        if dim == 0 {
+            return Err(r.corrupt("a named field has no components"));
+        }
+        if present > upsert_count {
+            return Err(r.corrupt("a named field is present on more rows than there are"));
+        }
+        let bitmap = r.take(upsert_count.div_ceil(8))?;
+        let set: usize = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+        if set != present {
+            return Err(r.corrupt("a named field's bitmap disagrees with its present count"));
+        }
+        if !upsert_count.is_multiple_of(8)
+            && bitmap
+                .last()
+                .is_some_and(|last| last >> (upsert_count % 8) != 0)
+        {
+            return Err(r.corrupt("a named field's bitmap has bits past the last row"));
+        }
+        let values = (present as u64).saturating_mul(dim as u64);
+        if values.saturating_mul(4) > r.remaining() as u64 {
+            return Err(r.corrupt("a named field's vectors exceed the body size"));
+        }
+        // The check above bounds the product by the body length.
+        let plane_len = present * dim;
+        let planes = [
+            r.take(plane_len)?,
+            r.take(plane_len)?,
+            r.take(plane_len)?,
+            r.take(plane_len)?,
+        ];
+        let mut next = 0;
+        let rows = (0..upsert_count)
+            .map(|at| {
+                (bitmap[at / 8] >> (at % 8) & 1 == 1).then(|| {
+                    let vector = (next * dim..(next + 1) * dim)
+                        .map(|i| {
+                            f32::from_le_bytes([
+                                planes[0][i],
+                                planes[1][i],
+                                planes[2][i],
+                                planes[3][i],
+                            ])
+                        })
+                        .collect();
+                    next += 1;
+                    vector
+                })
+            })
+            .collect();
+        out.push((name, dim, rows));
+    }
+    Ok(out)
 }
 
 /// A cursor over an object's bytes. Every read is bounds-checked and failures
@@ -1200,6 +1485,7 @@ mod tests {
             attrs,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
     }
 
@@ -1214,6 +1500,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: payload.map(Bytes::copy_from_slice),
+            named: Default::default(),
         })
     }
 
@@ -1268,6 +1555,7 @@ mod tests {
                 attrs: Some(json!({"k": 1})),
                 sparse: Some(vec![(3, 0.5)]),
                 payload: Some(Bytes::from_static(b"text")),
+                named: Default::default(),
             }),
             up_payload("b", &[2.0], None),
         ];
@@ -1315,9 +1603,17 @@ mod tests {
         // Strip the column: the flag stays but the bytes are gone.
         let body = body_of("p", &bytes).unwrap().into_owned();
         let keep = body.len() - (4 * 3 + b"first chunk".len());
-        let framed = frame(body[..keep].to_vec(), None, false, true)
-            .unwrap()
-            .bytes;
+        let framed = frame(
+            body[..keep].to_vec(),
+            None,
+            Extras {
+                sparse: false,
+                payload: true,
+                named: false,
+            },
+        )
+        .unwrap()
+        .bytes;
         assert!(decode("wal/test", &framed).is_err());
     }
 
@@ -1329,7 +1625,17 @@ mod tests {
         // The length word is the 4 bytes before the 3 payload bytes.
         let at = forged.len() - 3 - 4;
         forged[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let bytes = frame(forged, None, false, true).unwrap().bytes;
+        let bytes = frame(
+            forged,
+            None,
+            Extras {
+                sparse: false,
+                payload: true,
+                named: false,
+            },
+        )
+        .unwrap()
+        .bytes;
         match decode("wal/test", &bytes).unwrap_err() {
             ItzmaError::CorruptWal { reason, .. } => assert!(reason.contains("payload lengths")),
             other => panic!("{other:?}"),
@@ -1367,6 +1673,7 @@ mod tests {
             &attribute_json(&ops).unwrap(),
             None,
             Some(&payload_rows(&ops)),
+            &[],
         );
         assert!(matches!(
             encode(&ops, size as usize - 1),
@@ -1444,6 +1751,7 @@ mod tests {
             attrs: None,
             sparse,
             payload: None,
+            named: Default::default(),
         })
     }
 
@@ -2468,6 +2776,7 @@ mod column_tests {
                         .as_ref()
                         .and_then(|rows| rows[row].clone())
                         .map(Bytes::from),
+                    named: Default::default(),
                 })
             })
             .collect();
@@ -2514,7 +2823,8 @@ mod column_tests {
                     dim,
                     &attrs,
                     sparse.as_deref(),
-                    payloads.as_deref()
+                    payloads.as_deref(),
+                    &[]
                 ),
                 "seed {seed}"
             );

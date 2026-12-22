@@ -262,7 +262,36 @@ impl SearchRequest {
     /// Whether the answer is fused: several sources, or reciprocal rank
     /// fusion asked for by name.
     pub(crate) fn fused(&self) -> bool {
-        self.sources.len() > 1 || matches!(self.fusion, Some(Fusion::Rrf { .. }))
+        self.sources.len() > 1 || matches!(self.fusion, Some(Fusion::Rrf { .. } | Fusion::BestRank))
+    }
+
+    /// Put each source's label on the matches the sources made. Done once, on
+    /// the finished response, so no engine or ranking stage handles labels.
+    pub(crate) fn stamp_labels(&self, response: &mut SearchResponse) {
+        let label_of = |at: usize| {
+            self.sources
+                .get(at)
+                .and_then(SourceSpec::label)
+                .map(str::to_owned)
+        };
+        let field_of = |at: usize| match self.sources.get(at) {
+            Some(SourceSpec::Named(named)) => Some(named.field.clone()),
+            _ => None,
+        };
+        if let Some(trace) = &mut response.trace {
+            for source in &mut trace.sources {
+                source.label = label_of(source.request_source);
+                source.field = field_of(source.request_source);
+            }
+        }
+        if self.sources.iter().all(|source| source.label().is_none()) {
+            return;
+        }
+        for hit in &mut response.hits {
+            for found in &mut hit.sources {
+                found.label = label_of(found.source);
+            }
+        }
     }
 
     /// How many records source `at` returns: its own `depth`, or the default
@@ -306,6 +335,7 @@ impl SearchRequest {
                 SourceSpec::Dense(source) => source.depth = depth,
                 SourceSpec::Sparse(source) => source.depth = depth,
                 SourceSpec::Lookup(source) => source.depth = depth,
+                SourceSpec::Named(source) => source.depth = depth,
             }
         }
         std::borrow::Cow::Owned(deeper)
@@ -435,9 +465,20 @@ impl SearchRequest {
             || self.assembly.is_some()
             || !self.pins.is_empty()
             || self.explain
+            || self
+                .sources
+                .iter()
+                .any(|source| source.max_bytes().is_some())
+            // A named source answers through the ranked path: its engine
+            // runs per request source, beside the default vector's.
+            || self
+                .sources
+                .iter()
+                .any(|source| matches!(source, SourceSpec::Named(_)))
             || self.sources.iter().any(|source| match source {
                 SourceSpec::Dense(dense) => dense.max_distance.is_some(),
                 SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
+                SourceSpec::Named(named) => named.max_distance.is_some(),
                 SourceSpec::Lookup(_) => false,
             })
     }
@@ -451,7 +492,14 @@ impl SearchRequest {
         if self.sources.len() > MAX_SOURCES {
             return Err(ItzmaError::InvalidQuery("search takes at most 8 sources"));
         }
+        check_labels(&self.sources)?;
         for source in &self.sources {
+            check_max_bytes(source.max_bytes())?;
+            if self.exhaustive && source.max_bytes().is_some() {
+                return Err(ItzmaError::InvalidQuery(
+                    "an exhaustive search is the reference and takes no max_bytes",
+                ));
+            }
             match source {
                 SourceSpec::Dense(dense) => {
                     schema.validate(&dense.vector)?;
@@ -463,6 +511,17 @@ impl SearchRequest {
                     sparse_query::validate(&sparse.vector, self.top_k)?;
                     check_depth(sparse.depth)?;
                     check_threshold(sparse.min_score)?;
+                }
+                SourceSpec::Named(named) => {
+                    schema.validate_field(&named.field, &named.vector)?;
+                    named.validate()?;
+                    check_depth(named.depth)?;
+                    check_threshold(named.max_distance)?;
+                    if self.exhaustive {
+                        return Err(ItzmaError::InvalidQuery(
+                            "an exhaustive search of a named vector source is not built yet",
+                        ));
+                    }
                 }
                 SourceSpec::Lookup(lookup) => {
                     let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
@@ -731,6 +790,10 @@ pub enum SourceSpec {
     /// Records holding one of these values in an indexed key field, in
     /// lookup order; their hits carry no distance.
     Lookup(LookupSource),
+    /// Nearest vectors of a named vector field, through each
+    /// segment's index over that field where it has one. A record without a
+    /// vector for the field is never a candidate of this source.
+    Named(NamedSource),
 }
 
 impl SourceSpec {
@@ -741,8 +804,30 @@ impl SourceSpec {
         let last = list.hits.last().and_then(|hit| hit.raw);
         match (self, last) {
             (Self::Dense(dense), Some(raw)) => dense.max_distance.is_some_and(|max| raw > max),
+            (Self::Named(named), Some(raw)) => named.max_distance.is_some_and(|max| raw > max),
             (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
             _ => false,
+        }
+    }
+
+    /// The source's label, if it has one.
+    pub(crate) fn label(&self) -> Option<&str> {
+        match self {
+            Self::Dense(dense) => dense.label.as_deref(),
+            Self::Sparse(sparse) => sparse.label.as_deref(),
+            Self::Lookup(lookup) => lookup.label.as_deref(),
+            Self::Named(named) => named.label.as_deref(),
+        }
+    }
+
+    /// The source's byte cap, if it has one (a lookup reads no vectors and
+    /// has none).
+    pub(crate) fn max_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Dense(dense) => dense.max_bytes,
+            Self::Sparse(sparse) => sparse.max_bytes,
+            Self::Named(named) => named.max_bytes,
+            Self::Lookup(_) => None,
         }
     }
 
@@ -752,6 +837,7 @@ impl SourceSpec {
             Self::Dense(dense) => dense.depth,
             Self::Sparse(sparse) => sparse.depth,
             Self::Lookup(lookup) => lookup.depth,
+            Self::Named(named) => named.depth,
         }
     }
 }
@@ -769,6 +855,9 @@ pub struct LookupSource {
     /// [`DenseSource::depth`].
     #[serde(default)]
     pub depth: Option<usize>,
+    /// A name for the source; see [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl LookupSource {
@@ -779,7 +868,15 @@ impl LookupSource {
             field: field.into(),
             values: values.iter().map(|v| (*v).to_owned()).collect(),
             depth: None,
+            label: None,
         }
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// Set [`depth`](Self::depth).
@@ -817,6 +914,17 @@ pub struct DenseSource {
     /// In the metric's own units; equal passes. Finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_distance: Option<f32>,
+    /// A name for the source, carried into every [`SourceMatch`] it makes, so
+    /// provenance reads "question" and "hyde" rather than 0 and 1. At most
+    /// 64 bytes, no control characters, unique in the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A cap on the bytes this source reads within the request's budget. A
+    /// source that reaches it stops where it is and answers with what it has,
+    /// and is named in [`SearchResponse::truncated_sources`]; unlike the
+    /// request's budget, which still fails. At least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 // Serde's `default = "..."` needs a function.
@@ -836,7 +944,134 @@ impl DenseSource {
             exact: false,
             depth: None,
             max_distance: None,
+            label: None,
+            max_bytes: None,
         }
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Set [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set [`max_distance`](Self::max_distance).
+    #[must_use]
+    pub fn max_distance(mut self, max_distance: Option<f32>) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Set [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn rerank(mut self, rerank: Option<usize>) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Set [`nprobe`](Self::nprobe).
+    #[must_use]
+    pub fn nprobe(mut self, nprobe: Option<usize>) -> Self {
+        self.nprobe = nprobe;
+        self
+    }
+
+    /// Set [`exact`](Self::exact).
+    #[must_use]
+    pub fn exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.rerank == Some(0) {
+            return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
+        }
+        if self.nprobe == Some(0) {
+            return Err(ItzmaError::InvalidQuery("nprobe must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
+/// A candidate source over a named vector field: the query vector
+/// and how hard the field's indexes work, with the meanings and defaults of
+/// [`DenseSource`]. The vector has the field's dimension, and the field's
+/// metric ranks it, whatever the default vector's are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct NamedSource {
+    /// The field the schema declared.
+    pub field: String,
+    /// The query vector, of the field's dimension.
+    pub vector: Vec<f32>,
+    /// As [`DenseSource::rerank`].
+    #[serde(default = "default_rerank")]
+    pub rerank: Option<usize>,
+    /// As [`DenseSource::nprobe`].
+    #[serde(default)]
+    pub nprobe: Option<usize>,
+    /// As [`DenseSource::exact`].
+    #[serde(default)]
+    pub exact: bool,
+    /// As [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// As [`DenseSource::max_distance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f32>,
+    /// As [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// As [`DenseSource::max_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+impl NamedSource {
+    /// A source for `vector` over `field` with the default options.
+    #[must_use]
+    pub fn new(field: impl Into<String>, vector: Vec<f32>) -> Self {
+        Self {
+            field: field.into(),
+            vector,
+            rerank: default_rerank(),
+            nprobe: None,
+            exact: false,
+            depth: None,
+            max_distance: None,
+            label: None,
+            max_bytes: None,
+        }
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Set [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// Set [`max_distance`](Self::max_distance).
@@ -899,6 +1134,12 @@ pub struct SparseSource {
     ///. Equal passes. Finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_score: Option<f32>,
+    /// A name for the source; see [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A cap on the bytes the source reads; see [`DenseSource::max_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 impl SparseSource {
@@ -909,7 +1150,23 @@ impl SparseSource {
             vector,
             depth: None,
             min_score: None,
+            label: None,
+            max_bytes: None,
         }
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Set [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// Set [`min_score`](Self::min_score).
@@ -925,6 +1182,35 @@ impl SparseSource {
         self.depth = depth;
         self
     }
+}
+
+/// The longest label, in bytes.
+pub const MAX_LABEL_BYTES: usize = 64;
+
+fn check_max_bytes(max_bytes: Option<u64>) -> Result<()> {
+    if max_bytes == Some(0) {
+        return Err(ItzmaError::InvalidQuery(
+            "a source's max_bytes must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+/// Labels are short, printable and unique, so provenance names one source.
+fn check_labels(sources: &[SourceSpec]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for label in sources.iter().filter_map(SourceSpec::label) {
+        if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control)
+        {
+            return Err(ItzmaError::InvalidQuery(
+                "a source label is 1 to 64 bytes with no control characters",
+            ));
+        }
+        if !seen.insert(label) {
+            return Err(ItzmaError::InvalidQuery("source labels must be unique"));
+        }
+    }
+    Ok(())
 }
 
 fn check_threshold(threshold: Option<f32>) -> Result<()> {
@@ -962,6 +1248,11 @@ pub enum Fusion {
         #[serde(default)]
         weights: Option<Vec<f64>>,
     },
+    /// A record's rank is its best rank in any source, and its score is the
+    /// reciprocal of that rank. Ties go to the record more sources returned,
+    /// then to the smaller id. Suits several phrasings of one question
+    /// better than summing, which rewards a record for being found twice.
+    BestRank,
 }
 
 fn default_k() -> u32 {
@@ -983,7 +1274,7 @@ impl Fusion {
             Self::Single if sources > 1 => Err(ItzmaError::InvalidQuery(
                 "single fusion takes one source; use Fusion::Rrf for several",
             )),
-            Self::Single => Ok(()),
+            Self::Single | Self::BestRank => Ok(()),
             Self::Rrf { k, weights } => {
                 if *k == 0 {
                     return Err(ItzmaError::InvalidQuery("rrf k must be at least 1"));
@@ -1047,6 +1338,12 @@ pub struct SearchResponse {
     /// namespace the parent records came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_snapshot: Option<Snapshot>,
+    /// The positions (ascending) of the sources that stopped at their
+    /// [`max_bytes`](DenseSource::max_bytes) and answered with what they had.
+    /// A short or different answer from such a source is not an error, so
+    /// callers must read this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_sources: Vec<usize>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1083,7 +1380,7 @@ pub struct SearchHit {
 }
 
 /// What one source said of one record.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceMatch {
     /// Which source, by position in [`SearchRequest::sources`].
     pub source: usize,
@@ -1093,6 +1390,9 @@ pub struct SourceMatch {
     pub raw: Option<f32>,
     /// The record's place in the source's list, counted from 1.
     pub rank: u32,
+    /// The source's [`label`](DenseSource::label), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl SearchHit {
@@ -1106,6 +1406,7 @@ impl SearchHit {
                 source: 0,
                 raw: Some(if sparse { -hit.distance } else { hit.distance }),
                 rank,
+                label: None,
             }],
             attrs: hit.attrs,
             geo_distance_m: None,
@@ -1216,6 +1517,143 @@ mod tests {
         );
     }
 
+    fn labelled(label: &str, vector: Vec<f32>) -> SourceSpec {
+        SourceSpec::Dense(DenseSource::new(vector).label(label))
+    }
+
+    #[test]
+    fn a_label_is_carried_to_the_source_match_and_omitted_from_json_when_none() {
+        let plain = SourceMatch {
+            source: 0,
+            raw: Some(1.0),
+            rank: 1,
+            label: None,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("label"));
+        let named = SourceMatch {
+            label: Some("hyde".to_owned()),
+            ..plain
+        };
+        let json = serde_json::to_string(&named).unwrap();
+        assert!(json.contains(r#""label":"hyde""#));
+        assert_eq!(serde_json::from_str::<SourceMatch>(&json).unwrap(), named);
+
+        let mut response = SearchResponse {
+            hits: vec![SearchHit::of_engine_hit(
+                crate::search::Hit {
+                    id: "a".to_owned(),
+                    distance: 0.5,
+                    attrs: None,
+                },
+                1,
+                false,
+            )],
+            snapshot: Snapshot::default(),
+            trace: None,
+            now: None,
+            group_counts: Vec::new(),
+            truncated: None,
+            rounds: 0,
+            context: Vec::new(),
+            parent_snapshot: None,
+            truncated_sources: Vec::new(),
+        };
+        let mut request = SearchRequest::dense(vec![1.0, 0.0], 1);
+        request.stamp_labels(&mut response);
+        assert_eq!(response.hits[0].sources[0].label, None);
+        request.sources[0] = labelled("question", vec![1.0, 0.0]);
+        request.stamp_labels(&mut response);
+        assert_eq!(
+            response.hits[0].sources[0].label.as_deref(),
+            Some("question")
+        );
+    }
+
+    #[test]
+    fn a_request_without_labels_or_caps_serializes_as_before() {
+        let json = serde_json::to_string(&SearchRequest::dense(vec![1.0, 0.0], 3)).unwrap();
+        assert!(!json.contains("label") && !json.contains("max_bytes"));
+        let back: SearchRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sources[0].label(), None);
+        assert_eq!(back.sources[0].max_bytes(), None);
+    }
+
+    #[test]
+    fn max_bytes_zero_is_refused_and_one_is_not() {
+        let mut request = SearchRequest::dense(vec![1.0, 0.0], 3);
+        request.sources[0] = SourceSpec::Dense(DenseSource::new(vec![1.0, 0.0]).max_bytes(Some(0)));
+        assert!(matches!(
+            request.check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+        request.sources[0] = SourceSpec::Dense(DenseSource::new(vec![1.0, 0.0]).max_bytes(Some(1)));
+        assert!(request.check(&schema()).is_ok());
+    }
+
+    #[test]
+    fn an_exhaustive_request_with_a_cap_is_refused() {
+        let mut request = SearchRequest::dense(vec![1.0, 0.0], 3).exhaustive(true);
+        request.sources[0] =
+            SourceSpec::Dense(DenseSource::new(vec![1.0, 0.0]).max_bytes(Some(10)));
+        assert!(matches!(
+            request.check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn a_capped_source_makes_the_request_ranked() {
+        let mut request = SearchRequest::dense(vec![1.0, 0.0], 3);
+        assert!(!request.ranked());
+        request.sources[0] =
+            SourceSpec::Dense(DenseSource::new(vec![1.0, 0.0]).max_bytes(Some(10)));
+        assert!(request.ranked());
+        assert!(
+            !request.scored(),
+            "a cap does not change the score or depth"
+        );
+    }
+
+    #[test]
+    fn a_bad_or_repeated_label_is_refused() {
+        let with = |first: &str, second: &str| {
+            let mut request = SearchRequest::dense(vec![1.0, 0.0], 3);
+            request.sources[0] = labelled(first, vec![1.0, 0.0]);
+            request.source(labelled(second, vec![0.0, 1.0]))
+        };
+        assert!(with("question", "hyde").check(&schema()).is_ok());
+        for bad in ["", "a\nb", &"x".repeat(MAX_LABEL_BYTES + 1)] {
+            assert!(
+                matches!(
+                    with(bad, "ok").check(&schema()),
+                    Err(ItzmaError::InvalidQuery(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            with("x".repeat(MAX_LABEL_BYTES).as_str(), "y")
+                .check(&schema())
+                .is_ok()
+        );
+        assert!(matches!(
+            with("same", "same").check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn best_rank_is_fused_and_checks_for_one_source_or_several() {
+        let one = SearchRequest::dense(vec![1.0, 0.0], 3).fusion(Some(Fusion::BestRank));
+        assert!(one.fused() && one.check(&schema()).is_ok());
+        let two = SearchRequest::dense(vec![1.0, 0.0], 3)
+            .source(labelled("b", vec![0.0, 1.0]))
+            .fusion(Some(Fusion::BestRank));
+        assert!(two.fused() && two.check(&schema()).is_ok());
+        let json = serde_json::to_string(&Fusion::BestRank).unwrap();
+        assert_eq!(json, r#""best_rank""#);
+    }
+
     #[test]
     fn a_dense_vector_of_the_wrong_dim_is_refused() {
         let request = SearchRequest::dense(vec![1.0, 0.0, 0.0], 3);
@@ -1306,6 +1744,7 @@ mod tests {
                     source: 0,
                     raw: Some(0.5),
                     rank: 1,
+                    label: None,
                 }],
                 attrs: None,
                 geo_distance_m: Some(12.5),
@@ -1321,6 +1760,7 @@ mod tests {
             group_counts: Vec::new(),
             truncated: None,
             rounds: 0,
+            truncated_sources: Vec::new(),
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();

@@ -34,6 +34,8 @@ pub(crate) struct ListedHit {
 pub(crate) struct SourceList {
     pub(crate) kind: SourceKind,
     pub(crate) hits: Vec<ListedHit>,
+    /// The source stopped on its `max_bytes` with more to look at.
+    pub(crate) truncated: bool,
 }
 
 /// A request's reciprocal rank fusion with its defaults filled in: one weight
@@ -42,6 +44,8 @@ pub(crate) struct SourceList {
 pub(crate) struct ResolvedFusion {
     pub(crate) k: u32,
     pub(crate) weights: Vec<f64>,
+    /// `Fusion::BestRank`: `k` and `weights` do not apply.
+    pub(crate) best_rank: bool,
 }
 
 /// The fusion of a fused request (several sources, or `Rrf` named; the request
@@ -52,10 +56,17 @@ pub(crate) fn resolve(fusion: Option<&Fusion>, sources: usize) -> ResolvedFusion
         Some(Fusion::Rrf { k, weights }) => ResolvedFusion {
             k: *k,
             weights: weights.clone().unwrap_or_else(|| vec![1.0; sources]),
+            best_rank: false,
+        },
+        Some(Fusion::BestRank) => ResolvedFusion {
+            k: super::request::DEFAULT_RRF_K,
+            weights: vec![1.0; sources],
+            best_rank: true,
         },
         _ => ResolvedFusion {
             k: super::request::DEFAULT_RRF_K,
             weights: vec![1.0; sources],
+            best_rank: false,
         },
     }
 }
@@ -80,7 +91,11 @@ pub(crate) fn fuse(lists: &[SourceList], fusion: &ResolvedFusion, top_k: usize) 
 /// Every candidate of `lists` under `fusion`, best first, none cut: what the
 /// ranking stages work on.
 pub(crate) fn fuse_all(lists: &[SourceList], fusion: &ResolvedFusion) -> Vec<Scored> {
-    rrf(lists, fusion.k, &fusion.weights)
+    if fusion.best_rank {
+        best_rank(lists)
+    } else {
+        rrf(lists, fusion.k, &fusion.weights)
+    }
 }
 
 /// One list's records in its own order and score, without fusion: `-raw`
@@ -102,6 +117,7 @@ pub(crate) fn single_all(list: &SourceList) -> Vec<Scored> {
                         source: 0,
                         raw: hit.raw,
                         rank: at as u32 + 1,
+                        label: None,
                     }],
                     attrs: hit.attrs.clone(),
                     geo_distance_m: None,
@@ -128,6 +144,61 @@ pub(crate) fn sum_terms(terms: &mut [f64]) -> f64 {
     terms.iter().sum()
 }
 
+/// Best-rank fusion: a record's rank is its best rank in any list and its
+/// score `1 / rank`, in (0, 1]. Ties go to the record more lists returned,
+/// then to the smaller id. No sum is taken, so list order cannot change a bit.
+fn best_rank(lists: &[SourceList]) -> Vec<Scored> {
+    let mut candidates: BTreeMap<&str, (u32, Candidate)> = BTreeMap::new();
+    for (source, list) in lists.iter().enumerate() {
+        for (at, hit) in list.hits.iter().enumerate() {
+            let rank = at as u32 + 1;
+            let (best, candidate) = candidates.entry(hit.id.as_str()).or_insert_with(|| {
+                (
+                    rank,
+                    Candidate {
+                        terms: Vec::new(),
+                        sources: Vec::new(),
+                        attrs: hit.attrs.clone(),
+                    },
+                )
+            });
+            *best = (*best).min(rank);
+            candidate.sources.push(SourceMatch {
+                source,
+                raw: hit.raw,
+                rank,
+                label: None,
+            });
+        }
+    }
+    let mut scored: Vec<Scored> = candidates
+        .into_iter()
+        .map(|(id, (best, candidate))| {
+            let score = 1.0 / f64::from(best);
+            Scored {
+                hit: SearchHit {
+                    id: id.to_owned(),
+                    score: Some(score as f32),
+                    sources: candidate.sources,
+                    attrs: candidate.attrs,
+                    geo_distance_m: None,
+                    explanation: None,
+                    group: None,
+                },
+                score: Some(score),
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        let (a_score, b_score) = (a.hit.score.unwrap_or(0.0), b.hit.score.unwrap_or(0.0));
+        b_score
+            .total_cmp(&a_score)
+            .then_with(|| b.hit.sources.len().cmp(&a.hit.sources.len()))
+            .then_with(|| a.hit.id.cmp(&b.hit.id))
+    });
+    scored
+}
+
 fn rrf(lists: &[SourceList], k: u32, weights: &[f64]) -> Vec<Scored> {
     let mut candidates: BTreeMap<&str, Candidate> = BTreeMap::new();
     for (source, list) in lists.iter().enumerate() {
@@ -148,6 +219,7 @@ fn rrf(lists: &[SourceList], k: u32, weights: &[f64]) -> Vec<Scored> {
                 source,
                 raw: hit.raw,
                 rank,
+                label: None,
             });
         }
     }
@@ -185,6 +257,7 @@ mod tests {
     fn list(kind: SourceKind, ids: &[(&str, Option<f32>)]) -> SourceList {
         SourceList {
             kind,
+            truncated: false,
             hits: ids
                 .iter()
                 .map(|(id, raw)| ListedHit {
@@ -200,6 +273,7 @@ mod tests {
         ResolvedFusion {
             k,
             weights: weights.to_vec(),
+            best_rank: false,
         }
     }
 
@@ -237,12 +311,14 @@ mod tests {
                 SourceMatch {
                     source: 0,
                     raw: Some(0.2),
-                    rank: 2
+                    rank: 2,
+                    label: None,
                 },
                 SourceMatch {
                     source: 1,
                     raw: Some(9.0),
-                    rank: 1
+                    rank: 1,
+                    label: None,
                 },
             ]
         );
@@ -401,6 +477,144 @@ mod tests {
                 2
             ),
             rrf_of(5, &[2.0, 0.5])
+        );
+    }
+
+    fn best(k: u32) -> ResolvedFusion {
+        ResolvedFusion {
+            k,
+            weights: vec![1.0, 1.0],
+            best_rank: true,
+        }
+    }
+
+    #[test]
+    fn a_record_in_two_lists_is_ranked_by_its_best_rank_and_keeps_both_matches() {
+        let one = list(
+            SourceKind::Dense,
+            &[("a", Some(0.1)), ("shared", Some(0.2))],
+        );
+        let two = list(
+            SourceKind::Dense,
+            &[("shared", Some(0.3)), ("c", Some(0.4))],
+        );
+        let hits = fuse(&[one, two], &best(60), 10);
+        // shared: best rank 1 (in list two) and two lists, so it beats a, which is
+        // also rank 1 but in one list.
+        assert_eq!(ids(&hits), ["shared", "a", "c"]);
+        assert_eq!(hits[0].score, Some(1.0));
+        assert_eq!(hits[1].score, Some(1.0));
+        assert_eq!(hits[2].score, Some(0.5));
+        let seen: Vec<(usize, u32)> = hits[0].sources.iter().map(|m| (m.source, m.rank)).collect();
+        assert_eq!(seen, [(0, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn best_rank_ties_go_to_more_lists_then_id() {
+        let one = list(SourceKind::Dense, &[("b", None), ("x", None)]);
+        let two = list(SourceKind::Dense, &[("a", None), ("x", None)]);
+        let hits = fuse(&[one, two], &best(60), 10);
+        // b and a tie at rank 1 with one list each: id order. x is rank 2 twice.
+        assert_eq!(ids(&hits), ["a", "b", "x"]);
+        let one = list(SourceKind::Dense, &[("z", None)]);
+        let two = list(SourceKind::Dense, &[("a", None), ("z", None)]);
+        let hits = fuse(&[one, two], &best(60), 10);
+        assert_eq!(ids(&hits), ["z", "a"], "z is in two lists, at best rank 1");
+    }
+
+    #[test]
+    fn best_rank_does_not_depend_on_the_order_of_the_lists() {
+        let lists = [
+            list(
+                SourceKind::Dense,
+                &[("a", Some(0.1)), ("b", Some(0.2)), ("c", Some(0.3))],
+            ),
+            list(
+                SourceKind::Sparse,
+                &[("c", Some(9.0)), ("a", Some(8.0)), ("d", Some(7.0))],
+            ),
+            list(SourceKind::Dense, &[("d", Some(0.1)), ("b", Some(0.5))]),
+        ];
+        let fusion = ResolvedFusion {
+            k: 60,
+            weights: vec![1.0; 3],
+            best_rank: true,
+        };
+        let forward: Vec<(String, u32)> = fuse(&lists, &fusion, 10)
+            .into_iter()
+            .map(|h| (h.id, h.score.unwrap().to_bits()))
+            .collect();
+        let mut reversed = lists.to_vec();
+        reversed.reverse();
+        let back: Vec<(String, u32)> = fuse(&reversed, &fusion, 10)
+            .into_iter()
+            .map(|h| (h.id, h.score.unwrap().to_bits()))
+            .collect();
+        assert_eq!(forward, back);
+    }
+
+    #[test]
+    fn best_rank_equals_a_naive_reference_on_random_lists() {
+        let mut state = 12345u64;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for _ in 0..50 {
+            let lists: Vec<SourceList> = (0..1 + next(4))
+                .map(|_| {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let ids: Vec<String> = (0..next(8))
+                        .map(|_| format!("id{}", next(10)))
+                        .filter(|id| seen.insert(id.clone()))
+                        .collect();
+                    let hits: Vec<(&str, Option<f32>)> =
+                        ids.iter().map(|id| (id.as_str(), None)).collect();
+                    list(SourceKind::Lookup, &hits)
+                })
+                .collect();
+            let fusion = ResolvedFusion {
+                k: 60,
+                weights: vec![1.0; lists.len()],
+                best_rank: true,
+            };
+            let mut naive: Vec<(String, usize, usize)> = Vec::new();
+            for list in &lists {
+                for (at, hit) in list.hits.iter().enumerate() {
+                    match naive.iter_mut().find(|(id, ..)| *id == hit.id) {
+                        Some(entry) => {
+                            entry.1 = entry.1.min(at + 1);
+                            entry.2 += 1;
+                        }
+                        None => naive.push((hit.id.clone(), at + 1, 1)),
+                    }
+                }
+            }
+            naive.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let got: Vec<String> = fuse(&lists, &fusion, usize::MAX)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+            let want: Vec<String> = naive.into_iter().map(|(id, ..)| id).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn best_rank_resolves_from_the_request_and_an_empty_list_changes_nothing() {
+        assert!(resolve(Some(&Fusion::BestRank), 2).best_rank);
+        assert!(!resolve(Some(&Fusion::rrf()), 2).best_rank);
+        let one = list(SourceKind::Dense, &[("a", Some(0.1))]);
+        let none = list(SourceKind::Sparse, &[]);
+        assert_eq!(
+            fuse(&[one.clone(), none], &best(60), 5),
+            fuse(&[one], &best(60), 5)
         );
     }
 

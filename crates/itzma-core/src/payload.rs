@@ -709,6 +709,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: payload.map(Bytes::from),
+            named: Default::default(),
         }
     }
 

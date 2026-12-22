@@ -121,6 +121,20 @@ pub struct Manifest {
     /// the segment; `recover` rebuilds the set from the store's listing.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub payload_segments: BTreeSet<String>,
+    /// The live segments that have a `vec-<field>.bin`, by named vector field,
+    /// on the same terms as [`payload_segments`](Self::payload_segments): a
+    /// segment not listed for a field has no vectors for it and a read does
+    /// not ask; a listed one whose object is gone is a stale read. A manifest
+    /// without the field lists none, which is right below WAL level 14.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_segments: BTreeMap<String, BTreeSet<String>>,
+    /// The index built for each live segment over a named vector field, by
+    /// field and then segment id. Its object is
+    /// `segments/<id>/vindex-<field>-<generation>.bin`. A segment or field not
+    /// listed has none and is searched flat. A manifest without the field has
+    /// none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_indexes: BTreeMap<String, BTreeMap<String, IndexEntry>>,
 }
 
 /// Which index object belongs to a segment: the object is
@@ -187,6 +201,8 @@ impl Manifest {
             sparse_indexes: BTreeMap::new(),
             attr_indexes: BTreeMap::new(),
             payload_segments: BTreeSet::new(),
+            named_segments: BTreeMap::new(),
+            named_indexes: BTreeMap::new(),
         }
     }
 }

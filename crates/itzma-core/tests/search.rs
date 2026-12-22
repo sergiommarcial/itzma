@@ -48,6 +48,7 @@ fn docs(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
             attrs: Some(serde_json::json!({ "tag": if i % 2 == 0 { "even" } else { "odd" } })),
             sparse: Some(vec![((i % 7) as u32, 1.0), (7 + (i % 5) as u32, 0.5)]),
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }

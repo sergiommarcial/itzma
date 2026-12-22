@@ -35,6 +35,7 @@ async fn indexed() -> Namespace {
         attrs: Some(serde_json::json!({ "tag": "x", "stock": true, "sku": "sku-w" })),
         sparse: None,
         payload: None,
+        named: Default::default(),
     }])
     .await
     .unwrap();
@@ -238,6 +239,7 @@ async fn a_lookup_value_that_found_nothing_does_not_hide_an_id_of_the_same_text(
         attrs: Some(serde_json::json!({ "tag": "x", "stock": true, "sku": "sku-other" })),
         sparse: None,
         payload: None,
+        named: Default::default(),
     }])
     .await
     .unwrap();

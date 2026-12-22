@@ -42,6 +42,8 @@ It is a library that runs in your process. Open a namespace, and S3 (or a local 
 - Typed attributes declared at create. Filter on them alone, or use them to narrow a vector query.
 - Record payloads: up to 1 MiB of opaque bytes beside a record, kept apart from its vector and attributes and read only when asked.
 - Context assembly: the neighbouring chunks of each hit, merged into windows per parent document and cut to a budget.
+- Batch search: many requests on one snapshot, sharing their reads, with a soft byte cap per source.
+- Named vector fields: up to eight more vectors per record, each with its own dimension and metric, searched and indexed on its own.
 - Upserts and deletes go in batches, and many writers can send them at once. Idempotency keys are optional.
 - S3 (and anything else `object_store` supports), local disk and in-memory stores.
 - Compaction, garbage collection and manifest recovery.
@@ -86,6 +88,7 @@ async fn main() -> itzma_core::Result<()> {
                 attrs: Some(serde_json::json!({ "title": "Introduction" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             },
             Document {
                 id: "faq".into(),
@@ -93,6 +96,7 @@ async fn main() -> itzma_core::Result<()> {
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             },
         ])
         .await?;
@@ -170,6 +174,7 @@ async fn main() -> itzma_core::Result<()> {
         attrs: None,
         sparse: None,
         payload: None,
+        named: Default::default(),
     };
 
     let seq = ns.upsert_keyed(&WriteKey::new("job-7/batch-1"), vec![doc("a")]).await?;
@@ -281,7 +286,7 @@ in column tag 5.
 A record can carry a payload: up to 1 MiB of opaque bytes, usually the text a
 vector was made from. It is not an attribute, so a filter never sees it and a
 ranking never reads it. A write with a payload needs WAL gate level 13, which
-new namespaces start at; older ones need `upgrade_wal_format(13)`.
+new namespaces include; older ones need `upgrade_wal_format(13)`.
 
 A fold or merge writes the payloads of a segment to their own object,
 `payload.bin`, in blocks of 256 rows compressed with ZSTD, and the manifest
@@ -321,6 +326,48 @@ window and are never named, in the response or in the trace, so the shape of a
 window never tells what was left out. Parents can come from the same namespace
 or from another one. Assembly never changes which hits are on the page, their
 order or their scores.
+
+## Batch search
+
+`Namespace::search_batch` (`search_batch` in Python, which takes `SearchQuery`
+objects) runs up to 256 requests on one snapshot: one manifest and one WAL tail,
+so every response carries the same `snapshot` and a write that lands while the
+batch runs is seen by none of them. Members run side by side and an identical
+fetch (the same object and byte range) goes to the store once. Each member is
+still charged for what it reads, so sharing saves requests, not budget, and a
+member that fails has its own error while the others finish. A stale read in any
+member moves the whole batch to a newer snapshot together.
+
+Two options on a source belong with it. `label` names a source, and every
+`SourceMatch` and trace entry from it carries the label. `max_bytes` is a soft
+cap on what one source may read: it is checked where the source is about to
+widen its search, so a round can pass it, and the response lists the capped
+sources in `truncated_sources`. A request with a cap is ranked and never
+exhaustive. `Fusion::BestRank` scores a record by `1 / best rank` over the
+sources that returned it.
+
+## Named vector fields
+
+A record has one vector. A schema can declare up to eight more, each with its
+own dimension and metric: `Schema::with_vector_field("title", VectorField::new(384,
+Metric::Cosine))`, or `Schema(vector_fields={"title": VectorField(...)})` in
+Python. A document sets them in `named`, and a record may leave any field out.
+Writing one needs WAL gate level 14, which new namespaces start at.
+
+Each field with a vector in a segment has its own object, `vec-<field>.bin`,
+that holds the present rows only and opens with one suffix read. The manifest
+lists, for every field, the segments that have one in `named_segments`, and a
+listed object that is gone is a stale read, never "no vectors". `index` takes a
+`field` and builds `vindex-<field>-<n>.bin` over that field's rows
+(`IndexOptions::field`, `index(field=...)`).
+
+A `Named` source searches one field with the field's own dimension and metric.
+A record without the field is never a candidate, but it still hides an older
+version of itself that had one. The source takes the same options as a dense
+source and fuses with the others like any. A named source is always ranked: an
+`exhaustive` request with one is refused. A batch written through Arrow takes a
+struct column `named` with one list of floats per field, null for a record
+without it.
 
 ## Filtering
 
@@ -386,7 +433,7 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **`recover`** writes a new manifest for a namespace that lost its own, from `schema.json`, the segment names and the WAL. It refuses if a manifest exists, and stops with `Unrecoverable` and the keys to restore if a range has no readable copy. It does not restore indexes; run `index` and `index_sparse` again.
 
-**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 13 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
+**Format levels.** The manifest records the newest WAL and segment formats the namespace may hold. A build that reads less refuses the namespace before touching it. `upgrade_wal_format(level)` and `upgrade_segment_format(level)` raise a level, one way. New namespaces start at WAL level 14 and segment level 2; `upgrade_segment_format(3)` turns on the typed attribute columns of segment format 3. On those segments a filter skips blocks whose zone maps rule it out, evaluates the rest on the columns it names, and reads a row's attributes only if the row matches; the answer is the same as on segment format 2.
 
 ## Caching and read budgets
 
@@ -452,6 +499,8 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
   segments/<lo>-<hi>/index-<n>.bin    its dense index (HNSW or SQ8), generation n
   segments/<lo>-<hi>/sparse.bin       its sparse vectors, only if a document has one
   segments/<lo>-<hi>/payload.bin      its record payloads, only if a document has one
+  segments/<lo>-<hi>/vec-<field>.bin  its vectors of a named field, only if a document has one
+  segments/<lo>-<hi>/vindex-<field>-<n>.bin its index over a named field, generation n
   segments/<lo>-<hi>/sparse-idx-<n>.bin its sparse inverted index, generation n
   segments/<lo>-<hi>/attr-idx-<n>.bin  its attribute index, generation n
   segments/<lo>-<hi>/generation       the highest index generation ever used
@@ -463,12 +512,13 @@ Not guaranteed: exactly-once for plain writes (see [Writing](#writing)), and key
 
 | Object | Magic | Versions |
 |---|---|---|
-| WAL batch | `ITZW` | 2, or 3 with an idempotency key; 4 and 5 add a sparse column; 6 adds a flags byte and a payload column; ZSTD-compressed when smaller |
+| WAL batch | `ITZW` | 2, or 3 with an idempotency key; 4 and 5 add a sparse column; 6 adds a flags byte, a payload column and a named vector column; ZSTD-compressed when smaller |
 | WAL fence | `ITZF` | 4 |
 | Segment | `ITZS`, ending in `ITZE` | 2 (block-addressable, Bloom filter); 3 adds typed attribute columns and zone maps |
 | Sparse vectors (`sparse.bin`) | `ITZS` | 1 |
 | Record payloads (`payload.bin`) | `ITZY` | 1 |
-| Index | `ITZI` | 1, kind 1 (SQ8) or 2 (HNSW) |
+| Named vectors (`vec-<field>.bin`) | `ITZV` | 1 |
+| Index (`index-<n>.bin`, `vindex-<field>-<n>.bin`) | `ITZI` | 1, kind 1 (SQ8) or 2 (HNSW) |
 | Sparse index | `ITZP` | 1 |
 | Attribute index | `ITZT` | 1 |
 
@@ -529,6 +579,8 @@ A store counts as supported when it passes the conformance suite in `crates/itzm
 - Vector queries do not paginate.
 - One batch is one object, at most 64 MiB.
 - A payload is at most 1 MiB.
+- A batch search holds at most 256 requests, and a schema at most 8 named vector fields.
+- An exhaustive search of a named vector source is not built yet.
 - A context window reaches at most 32 chunks on each side of a hit.
 - WAL objects are never deleted; fencing them is opt-in.
 - Attribute fields cannot be added after create.

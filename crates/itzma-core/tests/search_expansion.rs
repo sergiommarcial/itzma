@@ -38,6 +38,7 @@ fn doc(id: &str, x: f32, supplier: &str, lat: f64, stock: bool) -> Document {
         })),
         sparse: None,
         payload: None,
+        named: Default::default(),
     }
 }
 

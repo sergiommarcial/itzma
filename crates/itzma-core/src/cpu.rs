@@ -686,6 +686,7 @@ mod tests {
                 attrs: (i % 3 == 0).then(|| serde_json::json!({ "n": i, "tag": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             };
             ops.push(crate::document::WalOp::Upsert(doc.clone()));
             layer.apply(crate::document::WalOp::Upsert(doc));

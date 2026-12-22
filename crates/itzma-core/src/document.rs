@@ -1,5 +1,7 @@
 //! The data model: documents, WAL operations, and the per-namespace schema.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +51,14 @@ pub struct Document {
         with = "payload_serde"
     )]
     pub payload: Option<Bytes>,
+    /// Further dense vectors for this record, by the name each was declared
+    /// under with [`Schema::with_vector_field`]: a title embedding
+    /// beside the body's. Optional per record and per field: a record without
+    /// a field's vector is never a candidate of that field's source. Each is
+    /// checked against its field's dimension and metric on write. Empty on a
+    /// document that has none, and left out of its JSON then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named: BTreeMap<String, Vec<f32>>,
 }
 
 /// The most bytes one record's payload may hold. A larger body belongs in
@@ -255,7 +265,36 @@ pub struct Schema {
     /// behaves as every namespace did before and is stored without the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunks: Option<ChunkIds>,
+    /// The named vector fields, each with its own dimension and
+    /// metric, beside the default vector, which stays required. Empty is a
+    /// namespace with only the default vector, stored as it always was.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vector_fields: BTreeMap<String, VectorField>,
 }
+
+/// One named vector field of a [`Schema`]: its dimension and the
+/// metric its queries use. The default vector's `dim` and `metric` are not
+/// repeated here; a field may differ from them, since a title and a body
+/// often come from different models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VectorField {
+    /// Number of components in the field's vectors, at least 1.
+    pub dim: usize,
+    /// Distance metric the field's queries use.
+    pub metric: Metric,
+}
+
+impl VectorField {
+    /// A field of `dim` components compared with `metric`.
+    #[must_use]
+    pub const fn new(dim: usize, metric: Metric) -> Self {
+        Self { dim, metric }
+    }
+}
+
+/// The most named vector fields a schema may declare.
+pub const MAX_VECTOR_FIELDS: usize = 8;
 
 /// The id convention of a namespace whose records are chunks of parent
 /// documents: an id ending in the `separator` and exactly `width`
@@ -364,7 +403,63 @@ impl Schema {
             metric,
             attrs: AttrSchema::new(),
             chunks: None,
+            vector_fields: BTreeMap::new(),
         }
+    }
+
+    /// This schema with a named vector field `name`, declared
+    /// beside the default vector. [`Namespace::create`](crate::Namespace::create)
+    /// checks the declaration with [`check_vector_fields`](Self::check_vector_fields)
+    /// before any storage call. A later call with the same name replaces it.
+    #[must_use]
+    pub fn with_vector_field(mut self, name: impl Into<String>, field: VectorField) -> Self {
+        self.vector_fields.insert(name.into(), field);
+        self
+    }
+
+    /// Check the declared named vector fields: at most [`MAX_VECTOR_FIELDS`],
+    /// each name of 1 to 64 characters from `[A-Za-z0-9_]` (the rule attribute
+    /// names follow; a name may equal an attribute's, since the two are
+    /// separate), each dimension at least 1.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidSchema`] for any of those.
+    pub fn check_vector_fields(&self) -> Result<()> {
+        if self.vector_fields.len() > MAX_VECTOR_FIELDS {
+            return Err(ItzmaError::InvalidSchema("too many named vector fields"));
+        }
+        let well_formed = |name: &String| {
+            (1..=64).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if !self.vector_fields.keys().all(well_formed) {
+            return Err(ItzmaError::InvalidSchema(
+                "named vector field names must match [A-Za-z0-9_]{1,64}",
+            ));
+        }
+        if self.vector_fields.values().any(|field| field.dim == 0) {
+            return Err(ItzmaError::InvalidSchema(
+                "a named vector field has at least one component",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a vector for the named field `name` against its own dimension and
+    /// metric, as [`validate`](Self::validate) does for the default vector.
+    ///
+    /// # Errors
+    ///
+    /// - [`ItzmaError::InvalidVector`] if no field has that name, a component
+    ///   is not finite, or the field is cosine and the vector is all zero.
+    /// - [`ItzmaError::DimensionMismatch`] if the length is not the field's.
+    pub fn validate_field(&self, name: &str, vector: &[f32]) -> Result<()> {
+        let field = self
+            .vector_fields
+            .get(name)
+            .ok_or(ItzmaError::InvalidVector("unknown named vector field"))?;
+        check_vector(field.dim, field.metric, vector)
     }
 
     /// This schema with the chunk id convention `chunks`.
@@ -403,20 +498,26 @@ impl Schema {
     /// assert!(schema.validate(&[0.0, 0.0]).is_err());
     /// ```
     pub fn validate(&self, vector: &[f32]) -> Result<()> {
-        if vector.len() != self.dim {
-            return Err(ItzmaError::DimensionMismatch {
-                expected: self.dim,
-                got: vector.len(),
-            });
-        }
-        if vector.iter().any(|x| !x.is_finite()) {
-            return Err(ItzmaError::InvalidVector("non-finite component"));
-        }
-        if self.metric == Metric::Cosine && vector.iter().all(|x| *x == 0.0) {
-            return Err(ItzmaError::InvalidVector("zero vector under cosine"));
-        }
-        Ok(())
+        check_vector(self.dim, self.metric, vector)
     }
+}
+
+/// The checks of [`Schema::validate`] for a vector of `dim` components under
+/// `metric`, shared with the named fields.
+fn check_vector(dim: usize, metric: Metric, vector: &[f32]) -> Result<()> {
+    if vector.len() != dim {
+        return Err(ItzmaError::DimensionMismatch {
+            expected: dim,
+            got: vector.len(),
+        });
+    }
+    if vector.iter().any(|x| !x.is_finite()) {
+        return Err(ItzmaError::InvalidVector("non-finite component"));
+    }
+    if metric == Metric::Cosine && vector.iter().all(|x| *x == 0.0) {
+        return Err(ItzmaError::InvalidVector("zero vector under cosine"));
+    }
+    Ok(())
 }
 
 /// Check an id's shape without touching storage: not empty, not longer than
@@ -464,6 +565,19 @@ impl Document {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Check this document's named vectors, if it has any, against the
+    /// schema's declared fields without touching storage. Called on every
+    /// upsert, with the other checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Schema::validate_field`], for the first vector that fails.
+    pub fn validate_named(&self, schema: &Schema) -> Result<()> {
+        self.named
+            .iter()
+            .try_for_each(|(name, vector)| schema.validate_field(name, vector))
     }
 
     /// Check this document's sparse vector, if it has one, without touching
@@ -514,6 +628,122 @@ mod tests {
 
     fn schema(metric: Metric) -> Schema {
         Schema::new(3, metric)
+    }
+
+    fn planned() -> Schema {
+        Schema::new(3, Metric::L2)
+            .with_vector_field("title", VectorField::new(2, Metric::Cosine))
+            .with_vector_field("body", VectorField::new(4, Metric::L2))
+    }
+
+    #[test]
+    fn field_names_follow_the_attribute_name_rule_and_nine_fields_are_refused() {
+        assert!(planned().check_vector_fields().is_ok());
+        for bad in ["", "has space", "dash-ed", "slash/", &"x".repeat(65)] {
+            let schema =
+                Schema::new(3, Metric::L2).with_vector_field(bad, VectorField::new(2, Metric::L2));
+            assert!(
+                matches!(
+                    schema.check_vector_fields(),
+                    Err(ItzmaError::InvalidSchema(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let mut nine = Schema::new(3, Metric::L2);
+        for at in 0..9 {
+            nine = nine.with_vector_field(format!("f{at}"), VectorField::new(2, Metric::L2));
+        }
+        assert!(nine.check_vector_fields().is_err());
+        let mut eight = Schema::new(3, Metric::L2);
+        for at in 0..8 {
+            eight = eight.with_vector_field(format!("f{at}"), VectorField::new(2, Metric::L2));
+        }
+        assert!(eight.check_vector_fields().is_ok());
+    }
+
+    #[test]
+    fn a_field_with_no_components_is_refused() {
+        let schema =
+            Schema::new(3, Metric::L2).with_vector_field("t", VectorField::new(0, Metric::L2));
+        assert!(schema.check_vector_fields().is_err());
+    }
+
+    #[test]
+    fn a_field_name_may_equal_an_attribute_name() {
+        let schema = Schema::new(3, Metric::L2)
+            .with_attrs(crate::AttrSchema::new().field("title", crate::AttrType::Text))
+            .with_vector_field("title", VectorField::new(2, Metric::L2));
+        assert!(schema.check_vector_fields().is_ok());
+    }
+
+    #[test]
+    fn a_named_vector_is_checked_against_its_own_dim_and_metric() {
+        let schema = planned();
+        assert!(schema.validate_field("title", &[1.0, 0.0]).is_ok());
+        assert!(schema.validate_field("body", &[1.0, 0.0, 0.0, 0.5]).is_ok());
+        assert!(matches!(
+            schema.validate_field("title", &[1.0, 0.0, 0.0]),
+            Err(ItzmaError::DimensionMismatch {
+                expected: 2,
+                got: 3
+            })
+        ));
+        assert!(matches!(
+            schema.validate_field("body", &[1.0, f32::NAN, 0.0, 0.0]),
+            Err(ItzmaError::InvalidVector(_))
+        ));
+        assert!(matches!(
+            schema.validate_field("nope", &[1.0]),
+            Err(ItzmaError::InvalidVector(_))
+        ));
+    }
+
+    #[test]
+    fn a_zero_vector_is_refused_per_field_only_under_cosine() {
+        let schema = planned();
+        assert!(schema.validate_field("title", &[0.0, 0.0]).is_err());
+        assert!(schema.validate_field("body", &[0.0; 4]).is_ok());
+    }
+
+    #[test]
+    fn document_json_omits_named_when_empty_and_round_trips_it_when_not() {
+        let mut d = Document {
+            id: "a".into(),
+            vector: vec![1.0, 0.0, 0.0],
+            attrs: None,
+            sparse: None,
+            payload: None,
+            named: Default::default(),
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("named"), "{json}");
+        d.named.insert("title".into(), vec![0.5, 0.25]);
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""named":{"title":[0.5,0.25]}"#), "{json}");
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, d);
+        let old: Document = serde_json::from_str(r#"{"id":"a","vector":[1.0]}"#).unwrap();
+        assert!(old.named.is_empty());
+    }
+
+    #[test]
+    fn validate_named_checks_every_vector_of_the_document() {
+        let schema = planned();
+        let mut d = Document {
+            id: "a".into(),
+            vector: vec![1.0, 0.0, 0.0],
+            attrs: None,
+            sparse: None,
+            payload: None,
+            named: Default::default(),
+        };
+        assert!(d.validate_named(&schema).is_ok());
+        d.named.insert("title".into(), vec![1.0, 0.0]);
+        d.named.insert("body".into(), vec![1.0, 0.0, 0.0, 0.0]);
+        assert!(d.validate_named(&schema).is_ok());
+        d.named.insert("body".into(), vec![1.0]);
+        assert!(d.validate_named(&schema).is_err());
     }
 
     #[test]
@@ -581,6 +811,7 @@ mod tests {
                 attrs: Some(serde_json::json!({"k": "v"})),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }),
             WalOp::Delete("b".into()),
         ];
@@ -596,6 +827,7 @@ mod tests {
             attrs: None,
             sparse: Some(terms.to_vec()),
             payload: None,
+            named: Default::default(),
         }
     }
 
@@ -644,6 +876,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         }
     }
 
@@ -844,6 +1077,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         };
         let json = serde_json::to_value(&without).unwrap();
         assert!(

@@ -598,6 +598,7 @@ pub(super) fn decode(r: Reader<'_>, version: u32, dim: usize) -> Result<Layer> {
             attrs,
             sparse: None,
             payload: None,
+            named: Default::default(),
         });
     }
 
@@ -745,6 +746,7 @@ mod tests {
             attrs,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
     }
 

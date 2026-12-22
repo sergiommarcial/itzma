@@ -233,6 +233,7 @@ mod tests {
             attrs: Some(serde_json::json!({"a": 1})),
             sparse: Some(vec![(1, 1.0), (2, 2.0)]),
             payload: None,
+            named: Default::default(),
         };
         assert_eq!(doc_size(&doc), 3 + 16 + r#"{"a":1}"#.len() + 16 + 16);
     }

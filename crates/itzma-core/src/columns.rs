@@ -34,6 +34,20 @@ pub struct DocColumns {
     attrs: Vec<(String, AttrColumn)>,
     sparse: Option<SparseColumn>,
     payload: Option<PayloadColumn>,
+    /// Sorted by name, as the row path's `BTreeMap` writes them.
+    named: Vec<NamedColumn>,
+}
+
+/// One named vector field of a [`DocColumns`] batch: which rows
+/// carry a vector and the vectors of those rows, row-major. A row that is not
+/// `valid` has no vector for the field.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct NamedColumn {
+    name: String,
+    dim: usize,
+    valid: Vec<bool>,
+    values: Vec<f32>,
 }
 
 /// One attribute column of a [`DocColumns`] batch.
@@ -233,6 +247,7 @@ impl DocColumns {
             attrs: Vec::new(),
             sparse: None,
             payload: None,
+            named: Vec::new(),
         })
     }
 
@@ -282,6 +297,25 @@ impl DocColumns {
         }
         self.payload = Some(payload);
         Ok(self)
+    }
+
+    /// Add a named vector column.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidColumns`] if it does not mark every row or its
+    /// name is already used.
+    pub fn with_named(mut self, named: NamedColumn) -> Result<Self> {
+        if named.valid.len() != self.rows() {
+            return malformed("a named vector column must mark every row");
+        }
+        match self.named.binary_search_by(|c| c.name.cmp(&named.name)) {
+            Ok(_) => malformed("two named vector columns have the same name"),
+            Err(at) => {
+                self.named.insert(at, named);
+                Ok(self)
+            }
+        }
     }
 
     /// The number of rows.
@@ -338,6 +372,14 @@ impl DocColumns {
                 }
             }
         }
+        for column in &self.named {
+            for vector in column.values.chunks_exact(column.dim.max(1)) {
+                schema.validate_field(&column.name, vector)?;
+            }
+            if column.dim == 0 || !schema.vector_fields.contains_key(&column.name) {
+                return Err(ItzmaError::InvalidVector("unknown named vector field"));
+            }
+        }
         if let Some(payload) = &self.payload {
             for row in 0..rows {
                 if payload
@@ -386,6 +428,10 @@ impl DocColumns {
         self.payload.as_ref()
     }
 
+    pub(crate) fn named(&self) -> &[NamedColumn] {
+        &self.named
+    }
+
     /// Add `other`'s rows after these, for the stream's chunker. Both must
     /// have the same `dim` and the same attribute names; a column that is
     /// [`AttrColumn::Null`] on one side takes the other side's kind. A batch
@@ -401,6 +447,7 @@ impl DocColumns {
             && self.attrs.is_empty()
             && self.sparse.is_none()
             && self.payload.is_none()
+            && self.named.is_empty()
         {
             *self = other;
             return Ok(());
@@ -443,6 +490,23 @@ impl DocColumns {
                 *mine = Some(column);
             }
         }
+        // A field one side lacks is rows without a vector on that side.
+        let mut theirs = other.named;
+        for mine in &mut self.named {
+            match theirs.iter().position(|c| c.name == mine.name) {
+                Some(at) => mine.append(theirs.remove(at))?,
+                None => mine.append(NamedColumn::empty(&mine.name, mine.dim, other_rows))?,
+            }
+        }
+        for column in theirs {
+            let mut grown = NamedColumn::empty(&column.name, column.dim, rows);
+            grown.append(column)?;
+            let at = self
+                .named
+                .binary_search_by(|c| c.name.cmp(&grown.name))
+                .unwrap_or_else(|at| at);
+            self.named.insert(at, grown);
+        }
         Ok(())
     }
 
@@ -461,6 +525,7 @@ impl DocColumns {
                 .collect(),
             sparse: self.sparse.as_mut().map(|sparse| sparse.split_off(at)),
             payload: self.payload.as_mut().map(|payload| payload.split_off(at)),
+            named: self.named.iter_mut().map(|c| c.split_off(at)).collect(),
         }
     }
 
@@ -504,7 +569,14 @@ impl DocColumns {
         crate::wal_codec::Extras {
             sparse: self.has_sparse(),
             payload: self.has_payload(),
+            named: self.has_named(),
         }
+    }
+
+    /// Whether any row has a named vector, which makes the batch a version 6
+    /// object that needs WAL level 14.
+    pub(crate) fn has_named(&self) -> bool {
+        self.named.iter().any(NamedColumn::any)
     }
 
     /// Whether any row has a payload, which makes the batch a version 6
@@ -1122,6 +1194,91 @@ impl SparseColumn {
 
     /// Whether any row has a sparse vector, which is what makes a batch a
     /// version 4 or 5 object.
+    pub(crate) fn any(&self) -> bool {
+        self.valid.iter().any(|&v| v)
+    }
+}
+
+impl NamedColumn {
+    /// The vectors of field `name` for `valid.len()` rows: `values` holds the
+    /// valid rows' vectors one after another, `dim` values each.
+    ///
+    /// # Errors
+    ///
+    /// [`ItzmaError::InvalidColumns`] if `dim` is 0 or `values` is not the
+    /// valid rows times `dim` long.
+    pub fn new(
+        name: impl Into<String>,
+        dim: usize,
+        valid: Vec<bool>,
+        values: Vec<f32>,
+    ) -> Result<Self> {
+        let present = valid.iter().filter(|&&v| v).count();
+        if dim == 0 || Some(values.len()) != present.checked_mul(dim) {
+            return malformed("a named column must hold the valid rows times dim values");
+        }
+        Ok(Self {
+            name: name.into(),
+            dim,
+            valid,
+            values,
+        })
+    }
+
+    /// `rows` rows with no vector.
+    fn empty(name: &str, dim: usize, rows: usize) -> Self {
+        Self {
+            name: name.to_owned(),
+            dim,
+            valid: vec![false; rows],
+            values: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, other: NamedColumn) -> Result<()> {
+        if self.dim != other.dim {
+            return malformed("a named field has two lengths in one stream");
+        }
+        self.valid.extend(other.valid);
+        self.values.extend(other.values);
+        Ok(())
+    }
+
+    fn split_off(&mut self, at: usize) -> NamedColumn {
+        let kept = self.valid[..at].iter().filter(|&&v| v).count();
+        NamedColumn {
+            name: self.name.clone(),
+            dim: self.dim,
+            valid: self.valid.split_off(at),
+            values: self.values.split_off(kept * self.dim),
+        }
+    }
+
+    /// The field's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The length of each vector.
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Whether `row` has a vector.
+    pub(crate) fn has(&self, row: usize) -> bool {
+        self.valid[row]
+    }
+
+    /// Each row's vector, `None` for a row without one.
+    pub(crate) fn per_row(&self) -> Vec<Option<&[f32]>> {
+        let mut vectors = self.values.chunks_exact(self.dim);
+        self.valid
+            .iter()
+            .map(|&v| if v { vectors.next() } else { None })
+            .collect()
+    }
+
+    /// Whether any row has a vector.
     pub(crate) fn any(&self) -> bool {
         self.valid.iter().any(|&v| v)
     }

@@ -174,14 +174,28 @@ impl Registry for Builtin {
     }
 }
 
+/// The index entries the query searches: the default vector's, or those of
+/// its named field. `None` for a field with none anywhere.
+fn index_entries<'m>(
+    q: &Query<'_>,
+    manifest: &'m Manifest,
+) -> Option<&'m std::collections::BTreeMap<String, crate::manifest::IndexEntry>> {
+    match q.field {
+        None => Some(&manifest.indexes),
+        Some(field) => manifest.named_indexes.get(field),
+    }
+}
+
 /// Whether any live segment has an index this build can search. Without one
 /// every segment is one flat step.
-fn uses_indexes(manifest: &Manifest, registry: &dyn Registry) -> bool {
+fn uses_indexes(q: &Query<'_>, manifest: &Manifest) -> bool {
+    let Some(entries) = index_entries(q, manifest) else {
+        return false;
+    };
     manifest.live_segments.iter().any(|id| {
-        manifest
-            .indexes
+        entries
             .get(id)
-            .is_some_and(|entry| registry.algorithm(&entry.kind).is_some())
+            .is_some_and(|entry| q.registry.algorithm(&entry.kind).is_some())
     })
 }
 
@@ -189,8 +203,16 @@ fn uses_indexes(manifest: &Manifest, registry: &dyn Registry) -> bool {
 pub(crate) struct Query<'a> {
     pub(crate) store: &'a dyn ObjectStore,
     pub(crate) namespace: &'a str,
+    /// The length of the vectors compared: the default vector's, or the
+    /// named field's.
     pub(crate) dim: usize,
     pub(crate) metric: Metric,
+    /// The named vector field this query searches, or `None` for
+    /// the default vector.
+    pub(crate) field: Option<&'a str>,
+    /// The length of the default vectors `data.bin` is read with, whichever
+    /// field is searched.
+    pub(crate) seg_dim: usize,
     pub(crate) vector: &'a [f32],
     pub(crate) top_k: usize,
     pub(crate) options: &'a QueryOptions,
@@ -270,6 +292,38 @@ struct Indexed<'a> {
     /// Score `attr_candidates` directly and never read the vector index
     ///: set when they are few.
     filter_first: bool,
+    /// The field's sidecar when the query searches a named vector field
+    ///: its index numbers the rows that have a vector, and its
+    /// vectors replace `data.bin`'s for the rerank.
+    named: Option<crate::named::NamedRows<'a>>,
+}
+
+impl Indexed<'_> {
+    /// The vectors of segment rows `rows`, as the rerank needs them: from
+    /// `data.bin`, or from the field's sidecar.
+    async fn vectors_of(&self, rows: &[u32]) -> Result<crate::segment::Matrix> {
+        match &self.named {
+            None => self.segment.vectors_of(rows).await,
+            Some(named) => named.matrix_of(rows).await,
+        }
+    }
+
+    /// The row count of the space the index numbers: the segment's, or the
+    /// field's present rows.
+    fn index_rows(&self) -> u64 {
+        match &self.named {
+            None => self.segment.doc_count(),
+            Some(named) => named.present(),
+        }
+    }
+
+    /// The size of the object the index was built from.
+    fn index_data_size(&self) -> u64 {
+        match &self.named {
+            None => self.segment.data_size(),
+            Some(named) => named.size(),
+        }
+    }
 }
 
 /// The most resolved rows an indexed source scores directly instead of
@@ -319,11 +373,18 @@ struct Scored {
 /// the step's segments each source covers, in order (one flat step opens as a
 /// columnar run per stretch of version 2 or 3 segments and a layer per
 /// stretch of version 1 ones).
-fn labels_of(step: &Step<'_>, spans: &[usize], manifest: &Manifest) -> Vec<SourceLabel> {
+fn labels_of(
+    q: &Query<'_>,
+    step: &Step<'_>,
+    spans: &[usize],
+    manifest: &Manifest,
+) -> Vec<SourceLabel> {
     match step {
         Step::Indexed { id, generation, .. } => vec![SourceLabel::segment(
             id,
-            manifest.indexes.get(*id).map_or("", |e| e.kind.as_str()),
+            index_entries(q, manifest)
+                .and_then(|e| e.get(*id))
+                .map_or("", |e| e.kind.as_str()),
             *generation,
         )],
         Step::Flat(ids) => {
@@ -347,7 +408,7 @@ fn plan<'a>(q: &Query<'a>, manifest: &'a Manifest) -> Vec<Step<'a>> {
     let live = &manifest.live_segments;
     // The exact path, and a namespace with nothing this build can search:
     // every segment is read flat, through the same engine.
-    if q.options.exact || !uses_indexes(manifest, q.registry) {
+    if q.options.exact || !uses_indexes(q, manifest) {
         return if live.is_empty() {
             Vec::new()
         } else {
@@ -355,10 +416,11 @@ fn plan<'a>(q: &Query<'a>, manifest: &'a Manifest) -> Vec<Step<'a>> {
         };
     }
     let registry: &'a dyn Registry = q.registry;
+    let entries = index_entries(q, manifest);
     let mut steps = Vec::new();
     let mut run_start = 0;
     for (at, id) in live.iter().enumerate() {
-        let known = manifest.indexes.get(id).and_then(|entry| {
+        let known = entries.and_then(|e| e.get(id)).and_then(|entry| {
             registry
                 .algorithm(&entry.kind)
                 .map(|algorithm| (entry.generation, algorithm))
@@ -420,12 +482,23 @@ pub(crate) async fn run<'a>(
     }
 
     let sources = &sources;
-    let mut live: Vec<Scored> =
-        try_join_all((0..sources.len()).map(|at| search_source(q, sources, at, &bound)))
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+    // A capped source's parts each read under a scope of the cap,
+    // so one part's round does not depend on another's progress.
+    let parts = q.budget.parts(sources.len());
+    let parts = &parts;
+    let bound = &bound;
+    let found = try_join_all((0..sources.len()).map(|at| async move {
+        let part = Query {
+            budget: parts.get(at).unwrap_or(q.budget),
+            ..*q
+        };
+        search_source(&part, sources, at, bound).await
+    }))
+    .await?;
+    if parts.iter().any(ReadBudget::truncated) {
+        q.budget.mark_truncated();
+    }
+    let mut live: Vec<Scored> = found.into_iter().flatten().collect();
     live.sort_by(|a, b| {
         a.distance
             .total_cmp(&b.distance)
@@ -448,7 +521,7 @@ async fn open_sources<'a>(
     // though every call in fact shares the same `'a` (see `segment::read_all`
     // for the same shape of fix with an owned id instead of a borrowed one).
     let opened: Vec<Vec<(Source<'a>, usize)>> = stream::iter(0..steps.len())
-        .map(|at| open_source(q, &steps[at]))
+        .map(|at| open_source(q, &steps[at], manifest))
         .buffered(FETCH_CONCURRENCY)
         .try_collect()
         .await?;
@@ -458,7 +531,7 @@ async fn open_sources<'a>(
             .zip(&opened)
             .flat_map(|(step, sources)| {
                 let spans: Vec<usize> = sources.iter().map(|(_, span)| *span).collect();
-                labels_of(step, &spans, manifest)
+                labels_of(q, step, &spans, manifest)
             })
             .collect()
     });
@@ -470,8 +543,14 @@ async fn open_sources<'a>(
     Ok((sources, labels))
 }
 
-/// Open an indexed segment or a columnar run, with its segment count.
-async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'a>, usize)>> {
+/// The sources one step opens to: one for an indexed segment, one columnar run
+/// for a run of unindexed segments. Each with how many of the step's segments
+/// it covers.
+async fn open_source<'a>(
+    q: &Query<'a>,
+    step: &Step<'a>,
+    manifest: &Manifest,
+) -> Result<Vec<(Source<'a>, usize)>> {
     match *step {
         Step::Indexed {
             id,
@@ -483,12 +562,27 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'
                 q.store,
                 q.namespace,
                 id,
-                q.dim,
+                q.seg_dim,
                 q.budget,
                 q.policy,
                 q.decoded,
             )
             .await?;
+            let named = match q.field {
+                None => None,
+                Some(field) => {
+                    let path = crate::named::named_path(q.namespace, id, field);
+                    let rows = crate::named::NamedRows::open(
+                        q.store,
+                        path.clone(),
+                        segment.doc_count(),
+                        q.dim,
+                        q.budget,
+                    )
+                    .await?;
+                    Some(rows.ok_or_else(|| crate::named::missing(&path))?)
+                }
+            };
             let attr_candidates = match (attr_generation, q.resolvable_filter()) {
                 (Some(attr_gen), Some(predicate)) => {
                     let path = attr_index::attr_index_path(q.namespace, id, attr_gen);
@@ -502,19 +596,41 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'
                 Some(rerank) => rerank.saturating_mul(q.top_k),
                 None => usize::MAX,
             };
+            // A named field's rows are only those with a vector: a record
+            // without one is never a candidate of this source.
+            let attr_candidates = match (&named, attr_candidates) {
+                (Some(named), Some(rows)) => Some(
+                    rows.into_iter()
+                        .filter(|&row| named.presence().has(row))
+                        .collect::<Vec<u32>>(),
+                ),
+                (_, rows) => rows,
+            };
             let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
                 goes_filter_first(rows.len(), segment.doc_count(), first_batch)
             });
+            let index_path = match q.field {
+                None => index::index_path(q.namespace, id, generation),
+                Some(field) => index::named_index_path(q.namespace, id, field, generation),
+            };
             Ok(vec![(
                 Source::Indexed(Box::new(Indexed {
                     segment,
                     algorithm,
-                    index_path: index::index_path(q.namespace, id, generation),
+                    index_path,
                     attr_candidates,
                     filter_first,
+                    named,
                 })),
                 1,
             )])
+        }
+        Step::Flat(ids) if q.field.is_some() => {
+            // A named field is read from its sidecar beside `data.bin`, so a
+            // run is one layer carrying the field's vectors, not a columnar
+            // view of the default ones.
+            let layer = read_named_run(q, ids, manifest).await?;
+            Ok(vec![(Source::Flat(Arc::new(layer)), ids.len())])
         }
         Step::Flat(ids) => {
             let views = segment::read_flat(
@@ -535,6 +651,57 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Vec<(Source<'
             Ok(vec![(Source::Columnar(Run { views }), span)])
         }
     }
+}
+
+/// A run of unindexed segments as one layer whose documents carry the query's
+/// named field: each segment read whole with its sidecar, a sidecar
+/// the manifest's digests name but the store lost being damage, and the
+/// segments overlaid oldest to newest.
+async fn read_named_run(q: &Query<'_>, ids: &[String], manifest: &Manifest) -> Result<Layer> {
+    let Some(field) = q.field else {
+        return Ok(Layer::new());
+    };
+    let fields: std::collections::BTreeMap<String, crate::document::VectorField> = [(
+        field.to_owned(),
+        crate::document::VectorField::new(q.dim, q.metric),
+    )]
+    .into();
+    let layers = try_join_all((0..ids.len()).map(|at| {
+        let fields = &fields;
+        async move {
+            let id = &ids[at];
+            // The sidecar is listed for this segment, so a missing one is a
+            // stale read, not "no vectors here".
+            let required: std::collections::BTreeSet<String> = manifest
+                .named_segments
+                .get(field)
+                .filter(|segments| segments.contains(id))
+                .map(|_| field.to_owned())
+                .into_iter()
+                .collect();
+            let required = &required;
+            crate::sparse::fetch_with_sidecars(
+                q.store,
+                q.namespace,
+                id,
+                q.seg_dim,
+                q.budget,
+                q.policy,
+                Lane::Query,
+                crate::sparse::Wanted {
+                    named: Some(crate::sparse::NamedWanted { fields, required }),
+                    ..crate::sparse::Wanted::default()
+                },
+            )
+            .await
+        }
+    }))
+    .await?;
+    let mut run = Layer::new();
+    for layer in layers {
+        run.overlay(layer);
+    }
+    Ok(run)
 }
 
 /// The live candidates of source `at`.
@@ -580,7 +747,7 @@ async fn search_indexed(
     if source.filter_first {
         return search_eligible(q, sources, at, source, bound).await;
     }
-    let rows = source.segment.doc_count();
+    let rows = source.index_rows();
     let probe = Probe {
         store: q.store,
         budget: q.budget,
@@ -588,7 +755,7 @@ async fn search_indexed(
         path: &source.index_path,
         dim: q.dim,
         rows,
-        data_size: source.segment.data_size(),
+        data_size: source.index_data_size(),
         metric: q.metric,
         query: q.vector,
         want: match q.options.rerank {
@@ -619,8 +786,20 @@ async fn search_indexed(
             }
         }
         let proposed = batch.candidates.len();
-        let candidates: Vec<Candidate> = batch
-            .candidates
+        // A named field's index numbers the rows that have a vector; the rest
+        // of the pipeline speaks in segment rows.
+        let mut proposals = batch.candidates;
+        if let Some(named) = &source.named {
+            for c in &mut proposals {
+                c.row = named.presence().select(c.row).ok_or_else(|| {
+                    index::corrupt(
+                        source.index_path.as_ref(),
+                        format!("the index proposed row {} of {rows}", c.row),
+                    )
+                })?;
+            }
+        }
+        let candidates: Vec<Candidate> = proposals
             .into_iter()
             .filter(|c| {
                 source
@@ -661,6 +840,9 @@ async fn search_indexed(
                 return Ok(live);
             }
         }
+        if cap_reached(q, at) {
+            return Ok(live);
+        }
         n = n.saturating_mul(WIDEN);
     }
 }
@@ -687,10 +869,8 @@ async fn search_eligible(
     bound: &crate::bound::Bound,
 ) -> Result<Vec<Scored>> {
     let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
-    let (ids, vectors) = futures::try_join!(
-        source.segment.ids_of(&rows),
-        source.segment.vectors_of(&rows)
-    )?;
+    let (ids, vectors) =
+        futures::try_join!(source.segment.ids_of(&rows), source.vectors_of(&rows))?;
     let ranked = eligible::rank(
         rows.into_iter()
             .zip(ids)
@@ -815,7 +995,7 @@ async fn evaluate_candidates(
         }
     };
     let kept_rows: Vec<u32> = kept.iter().map(|(row, _)| *row).collect();
-    let vectors = source.segment.vectors_of(&kept_rows).await?;
+    let vectors = source.vectors_of(&kept_rows).await?;
     let scored: Vec<Scored> = kept
         .into_iter()
         .enumerate()
@@ -863,18 +1043,19 @@ async fn search_flat(
     // front. A full sort here was a real, measured regression (up to +280%
     // at 20k rows on an unindexed/flat query), since the common case needs
     // only `top_k` rows, not every row in order.
-    let (owned, query, filter, metric) = (
+    let (owned, query, filter, metric, field) = (
         layer.clone(),
         q.vector.to_vec(),
         q.filter().cloned(),
         q.metric,
+        q.field.map(str::to_owned),
     );
     let cost = Cost::Distances {
         rows: layer.doc_count(),
         dim: q.vector.len(),
     };
     let distances = cpu::run(Lane::Query, cost, move || {
-        flat_distances(&owned, metric, &query, filter.as_ref())
+        flat_distances(&owned, metric, &query, filter.as_ref(), field.as_deref())
     })
     .await;
     // `Layer::docs` keeps its order while the layer is unchanged (its
@@ -935,6 +1116,9 @@ async fn search_flat(
         let rest_lower_bound = scored[returned - 1].0;
         if bound.beats(rest_lower_bound) {
             stop(q, at, SourceStop::Bound);
+            return Ok(live);
+        }
+        if cap_reached(q, at) {
             return Ok(live);
         }
         n = n.saturating_mul(WIDEN);
@@ -1090,6 +1274,9 @@ async fn search_columnar(
             stop(q, at, SourceStop::Bound);
             return Ok(live);
         }
+        if cap_reached(q, at) {
+            return Ok(live);
+        }
         n = n.saturating_mul(WIDEN);
     }
 }
@@ -1099,6 +1286,18 @@ fn stop(q: &Query<'_>, at: usize, why: SourceStop) {
     if let Some(recorder) = q.trace {
         recorder.stop(at, why);
     }
+}
+
+/// Whether the source's `max_bytes` is spent. Asked only where a source is
+/// about to widen, so a round is never cut in the middle and the answer does
+/// not depend on the order its fetches finish in.
+fn cap_reached(q: &Query<'_>, at: usize) -> bool {
+    if !q.budget.cap_reached() {
+        return false;
+    }
+    q.budget.mark_truncated();
+    stop(q, at, SourceStop::Cap);
+    true
 }
 
 /// [`stop`] for a source that stopped on its own rules: `top_k` kept rows,
@@ -1199,9 +1398,10 @@ pub(crate) fn flat_distances(
     metric: Metric,
     query: &[f32],
     filter: Option<&Predicate>,
+    field: Option<&str>,
 ) -> Vec<Option<f32>> {
     let docs: Vec<&crate::document::Document> = layer.docs().collect();
-    distances_of(&docs, metric, query, filter)
+    distances_of(&docs, metric, query, filter, field)
 }
 
 /// [`flat_distances`] over a list of documents, in its order.
@@ -1210,14 +1410,21 @@ fn distances_of(
     metric: Metric,
     query: &[f32],
     filter: Option<&Predicate>,
+    field: Option<&str>,
 ) -> Vec<Option<f32>> {
     let chunks = cpu::chunked(docs, cpu::FLAT_CHUNK, |chunk| {
         chunk
             .iter()
             .map(|doc| {
+                // A record without the field's vector is never a candidate
+                // of a named source, though it still shadows.
+                let vector = match field {
+                    None => Some(doc.vector.as_slice()),
+                    Some(field) => doc.named.get(field).map(Vec::as_slice),
+                }?;
                 filter
                     .is_none_or(|p| p.matches(doc.attrs.as_ref()))
-                    .then(|| search::distance(metric, query, &doc.vector))
+                    .then(|| search::distance(metric, query, vector))
             })
             .collect::<Vec<_>>()
     });
@@ -1334,6 +1541,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         }
     }
 
@@ -1348,6 +1556,7 @@ mod tests {
                 attrs: Some(serde_json::json!({ "active": i % 2 == 0 })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         layer
@@ -1399,6 +1608,7 @@ mod tests {
                                 attrs: Some(serde_json::json!({ "active": next(2) == 0 })),
                                 sparse: None,
                                 payload: None,
+                                named: Default::default(),
                             }));
                         }
                     }
@@ -1459,7 +1669,7 @@ mod tests {
         let query = vec![0.5f32; dim];
         let filter = Predicate::is_true("active");
         for filter in [None, Some(filter)] {
-            let inline = flat_distances(&layer, Metric::L2, &query, filter.as_ref());
+            let inline = flat_distances(&layer, Metric::L2, &query, filter.as_ref(), None);
             assert_eq!(inline.len(), layer.doc_count());
             let (l, q, f) = (layer.clone(), query.clone(), filter.clone());
             let cost = crate::cpu::Cost::Distances {
@@ -1467,7 +1677,7 @@ mod tests {
                 dim,
             };
             let pooled = crate::cpu::run(crate::cpu::Lane::Query, cost, move || {
-                flat_distances(&l, Metric::L2, &q, f.as_ref())
+                flat_distances(&l, Metric::L2, &q, f.as_ref(), None)
             })
             .await;
             assert_eq!(pooled, inline);
@@ -1526,6 +1736,8 @@ mod tests {
             namespace: "docs",
             dim: DIM,
             metric: Metric::L2,
+            field: None,
+            seg_dim: DIM,
             vector,
             top_k: 1,
             options,
@@ -1614,6 +1826,7 @@ mod tests {
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
             filter_first: false,
+            named: None,
         }))];
         let options = QueryOptions::default();
         let recorder = Recorder::new(crate::retrieval::TraceLevel::Counts);
@@ -1645,6 +1858,7 @@ mod tests {
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
             filter_first: false,
+            named: None,
         }))];
 
         // The documents have no attributes, so no one of them is `x = true`.
@@ -1762,6 +1976,7 @@ mod tests {
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
             filter_first: false,
+            named: None,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 5;
@@ -1911,6 +2126,7 @@ mod tests {
             index_path: index::index_path("docs", &id, 1),
             attr_candidates: None,
             filter_first: false,
+            named: None,
         }))];
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 3; // more than the dishonest cursor will ever truly deliver

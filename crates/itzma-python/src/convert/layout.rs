@@ -614,6 +614,7 @@ mod tests {
                     attrs: Some(json!({"year": 2020 + i})),
                     sparse: None,
                     payload: None,
+                    named: Default::default(),
                 })
                 .collect();
             ns.upsert(docs).await.expect("upsert");

@@ -64,6 +64,15 @@ class ChunkIds:
 
 
 @dataclass(frozen=True)
+class VectorField:
+    """A named vector field: a second dense vector a record can carry,
+    with its own dimension and metric (a title embedding beside the body's)."""
+
+    dim: int
+    metric: Metric
+
+
+@dataclass(frozen=True)
 class Schema:
     """Declared once at ``create`` and never changed.
 
@@ -74,6 +83,8 @@ class Schema:
     ``attrs``. It is chosen here and cannot change, and a namespace created
     with one cannot be opened by a release before 0.4. ``chunks`` declares that
     records are chunks of parent documents; ``None`` is no such convention.
+    ``vector_fields`` declares named vector fields, each a ``VectorField`` with
+    its own dimension and metric; a record may carry a vector for any of them.
     """
 
     dim: int
@@ -81,6 +92,17 @@ class Schema:
     attrs: Mapping[str, AttrType] | None = None
     indexed: frozenset[str] = frozenset()
     chunks: ChunkIds | None = None
+    vector_fields: Mapping[str, VectorField] | None = None
+
+    def _vector_fields_json(self) -> str | None:
+        if not self.vector_fields:
+            return None
+        return json.dumps(
+            {
+                name: {"dim": field.dim, "metric": Metric(field.metric).value}
+                for name, field in self.vector_fields.items()
+            }
+        )
 
     def _chunks_json(self) -> str | None:
         if self.chunks is None:
@@ -106,4 +128,12 @@ class Schema:
             chunks=None
             if raw.get("chunks") is None
             else ChunkIds(raw["chunks"]["separator"], raw["chunks"]["width"]),
+            vector_fields=(
+                {
+                    name: VectorField(field["dim"], Metric(field["metric"]))
+                    for name, field in raw["vector_fields"].items()
+                }
+                if raw.get("vector_fields")
+                else None
+            ),
         )

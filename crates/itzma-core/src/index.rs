@@ -374,6 +374,31 @@ pub(crate) fn generation_of(file_name: &str) -> Option<u32> {
     (generation >= 1 && generation.to_string() == digits).then_some(generation)
 }
 
+/// Object key of an index over a named vector field:
+/// `<namespace>/segments/<id>/vindex-<field>-<generation>.bin`. Its rows number
+/// the field's sidecar's present rows, not the segment's.
+pub(crate) fn named_index_path(namespace: &str, id: &str, field: &str, generation: u32) -> Path {
+    Path::from(format!(
+        "{namespace}/segments/{id}/vindex-{field}-{generation}{OBJECT_SUFFIX}"
+    ))
+}
+
+/// The field and generation in a named index's object name, or `None` for
+/// any other name. A field name has no `-`, so the last one splits the
+/// generation off.
+pub(crate) fn named_generation_of(file_name: &str) -> Option<(&str, u32)> {
+    let body = file_name
+        .strip_prefix("vindex-")?
+        .strip_suffix(OBJECT_SUFFIX)?;
+    let (field, digits) = body.rsplit_once('-')?;
+    let generation: u32 = digits.parse().ok()?;
+    let valid = !field.is_empty()
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (valid && generation >= 1 && generation.to_string() == digits).then_some((field, generation))
+}
+
 pub(crate) fn corrupt(path: &str, reason: impl Into<String>) -> ItzmaError {
     ItzmaError::CorruptIndex {
         path: path.to_string(),

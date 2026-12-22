@@ -350,6 +350,7 @@ async fn queries_are_unchanged_by_compaction() {
                         attrs: None,
                         sparse: None,
                         payload: None,
+                        named: Default::default(),
                     })
                     .collect();
                 for d in &docs {
@@ -939,6 +940,7 @@ async fn a_fold_writes_sparse_bin_only_when_a_document_has_one() {
         attrs: None,
         sparse: Some(vec![(3, 0.5)]),
         payload: None,
+        named: Default::default(),
     }])
     .await
     .expect("upsert");
@@ -1140,6 +1142,7 @@ async fn a_merge_keeps_the_sparse_vectors_of_the_segments_it_retires() {
         attrs: None,
         sparse: Some(vec![(term, 1.0)]),
         payload: None,
+        named: Default::default(),
     };
     for b in cas_backends() {
         eprintln!("backend: {}", b.name);
@@ -1192,6 +1195,7 @@ async fn every_merge_group_fits_a_budget_validate_accepts() {
         attrs: None,
         sparse: Some((0..500).map(|t| (t, 1.0)).collect()),
         payload: None,
+        named: Default::default(),
     };
     const BUDGET: u64 = 100 * 1024;
     let opts = CompactionOptions {

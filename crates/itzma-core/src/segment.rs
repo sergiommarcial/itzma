@@ -272,7 +272,13 @@ pub fn encode(layer: &Layer, dim: usize) -> Result<Bytes> {
 /// - [`ItzmaError::Serde`] / [`ItzmaError::CorruptSegment`] if an attribute
 ///   cannot be serialized or a field is longer than 4 GiB.
 pub fn encode_as(layer: &Layer, dim: usize, version: u32) -> Result<Bytes> {
-    let (data, _) = encode_parts(layer, dim, version, &AttrSchema::free_form())?;
+    let (data, _) = encode_parts(
+        layer,
+        dim,
+        version,
+        &AttrSchema::free_form(),
+        &std::collections::BTreeMap::new(),
+    )?;
     Ok(data.into())
 }
 
@@ -287,7 +293,13 @@ pub fn encode_as(layer: &Layer, dim: usize, version: u32) -> Result<Bytes> {
 /// document whose attributes the schema does not allow, which a strict write
 /// never stores.
 pub fn encode_with_schema(layer: &Layer, schema: &Schema, version: u32) -> Result<Bytes> {
-    let (data, _) = encode_parts(layer, schema.dim, version, &schema.attrs)?;
+    let (data, _) = encode_parts(
+        layer,
+        schema.dim,
+        version,
+        &schema.attrs,
+        &schema.vector_fields,
+    )?;
     Ok(data.into())
 }
 
@@ -299,8 +311,9 @@ pub(crate) fn encode_parts(
     dim: usize,
     version: u32,
     attrs: &AttrSchema,
+    fields: &std::collections::BTreeMap<String, crate::document::VectorField>,
 ) -> Result<(PutPayload, Sidecars<PutPayload>)> {
-    let mut writer = SegmentWriter::new(dim, version, attrs)?;
+    let mut writer = SegmentWriter::new(dim, version, attrs)?.with_named_fields(fields);
     let docs = layer.sorted_docs();
     let columnar = version >= 3 && !attrs.is_free_form();
     if columnar {
@@ -346,6 +359,7 @@ pub(crate) fn encode_parts(
             attrs,
             doc.sparse.as_ref(),
             doc.payload.as_ref(),
+            &doc.named,
         )?;
     }
     for id in dead {
@@ -599,10 +613,11 @@ pub(crate) async fn encode_parts_on(
     dim: usize,
     version: u32,
     attrs: AttrSchema,
+    fields: std::collections::BTreeMap<String, crate::document::VectorField>,
 ) -> Result<(Layer, PutPayload, Sidecars<PutPayload>)> {
     let cost = Cost::Bytes(layer.doc_count().saturating_mul(dim * 4 + 64));
     cpu::run(lane, cost, move || {
-        let (data, sidecars) = encode_parts(&layer, dim, version, &attrs)?;
+        let (data, sidecars) = encode_parts(&layer, dim, version, &attrs, &fields)?;
         Ok((layer, data, sidecars))
     })
     .await
@@ -758,6 +773,7 @@ mod tests {
                 attrs: None,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         let ids = [segment_id(1, 1)];
@@ -815,6 +831,7 @@ mod tests {
                 attrs: (i % 3 == 0).then(|| serde_json::json!({ "n": i, "tag": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         for i in 0..10 {
@@ -847,6 +864,7 @@ mod tests {
                 32,
                 version,
                 AttrSchema::free_form(),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -875,6 +893,7 @@ mod tests {
             attrs,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
     }
 

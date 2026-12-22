@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use itzma_core::{AttrSchema, AttrType, ChunkIds, Metric, Schema};
+use itzma_core::{AttrSchema, AttrType, ChunkIds, Metric, Schema, VectorField};
 use serde_json::Value;
 
 /// A typed schema. `attrs` maps field names to the type names `schema.json`
@@ -44,6 +44,19 @@ pub(crate) fn from_args(
     }
 }
 
+/// `schema` with the named vector fields `json` declares: an object
+/// of field name to `{"dim": n, "metric": "l2"}`, which `create` validates.
+pub(crate) fn with_vector_fields(schema: Schema, json: Option<&str>) -> Result<Schema, String> {
+    let Some(json) = json else {
+        return Ok(schema);
+    };
+    let fields: BTreeMap<String, VectorField> =
+        serde_json::from_str(json).map_err(|e| format!("vector fields: {e}"))?;
+    Ok(fields.into_iter().fold(schema, |schema, (name, field)| {
+        schema.with_vector_field(name, field)
+    }))
+}
+
 /// The schema as `schema.json` writes it. A free-form namespace (from before
 /// typed attributes) has no `attrs` key.
 pub(crate) fn to_json(schema: &Schema) -> String {
@@ -69,6 +82,22 @@ mod tests {
         assert_eq!(schema.metric, Metric::Cosine);
         assert_eq!(schema.attrs.get("tag"), Some(AttrType::Text));
         assert_eq!(schema.attrs.get("labels"), Some(AttrType::TextSet));
+    }
+
+    #[test]
+    fn named_vector_fields_are_read_from_json_and_checked_by_create() {
+        let base = from_args(2, "l2", &BTreeMap::new(), &[], None).expect("schema");
+        let json = r#"{"title":{"dim":3,"metric":"cosine"},"body":{"dim":4,"metric":"l2"}}"#;
+        let schema = with_vector_fields(base.clone(), Some(json)).expect("fields");
+        assert_eq!(schema.vector_fields.len(), 2);
+        assert_eq!(schema.vector_fields["title"].dim, 3);
+        assert!(
+            with_vector_fields(base.clone(), None)
+                .expect("none")
+                .vector_fields
+                .is_empty()
+        );
+        assert!(with_vector_fields(base, Some(r#"{"t":{"dim":3}}"#)).is_err());
     }
 
     #[test]

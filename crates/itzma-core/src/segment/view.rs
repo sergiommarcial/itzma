@@ -232,6 +232,7 @@ mod tests {
                 attrs: (i % 3 != 0).then(|| json!({"n": i, "tag": format!("t{}", i % 7)})),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         for i in 0..tombstones {
@@ -393,6 +394,7 @@ mod tests {
                 attrs: Some(attrs),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         let mut bytes = bytes_of(&layer).to_vec();
@@ -447,6 +449,7 @@ mod tests {
                 attrs,
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             }));
         }
         layer.apply(WalOp::Delete("e".into()));

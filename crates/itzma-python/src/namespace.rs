@@ -375,7 +375,7 @@ impl PyNamespace {
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
-                        staleness_secs=None, chunks=None))]
+                        staleness_secs=None, chunks=None, vector_fields=None))]
     #[allow(clippy::too_many_arguments)]
     fn create(
         py: Python<'_>,
@@ -397,8 +397,10 @@ impl PyNamespace {
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
         chunks: Option<String>,
+        vector_fields: Option<String>,
     ) -> PyResult<Self> {
         let schema = schema::from_args(dim, metric, &attrs, &indexed, chunks.as_deref())
+            .and_then(|schema| schema::with_vector_fields(schema, vector_fields.as_deref()))
             .map_err(error::input)?;
         let settings = Settings {
             read_budget,
@@ -422,7 +424,7 @@ impl PyNamespace {
                         cache_ram_bytes=None, cache_nvme_dir=None, cache_nvme_bytes=None,
                         fetch_min_gap=None, fetch_max_gap=None, fetch_gap_divisor=None,
                         fetch_split_above=None, fetch_part_size=None, fetch_align=None,
-                        staleness_secs=None, chunks=None))]
+                        staleness_secs=None, chunks=None, vector_fields=None))]
     #[allow(clippy::too_many_arguments)]
     fn create_async<'py>(
         py: Python<'py>,
@@ -444,8 +446,10 @@ impl PyNamespace {
         fetch_align: Option<u64>,
         staleness_secs: Option<f64>,
         chunks: Option<String>,
+        vector_fields: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let schema = schema::from_args(dim, metric, &attrs, &indexed, chunks.as_deref())
+            .and_then(|schema| schema::with_vector_fields(schema, vector_fields.as_deref()))
             .map_err(error::input)?;
         let settings = Settings {
             read_budget,
@@ -726,6 +730,20 @@ impl PyNamespace {
         runtime::spawn(py, search_call(ns, request))
     }
 
+    fn search_batch(&self, py: Python<'_>, requests: Vec<String>) -> PyResult<String> {
+        let parsed = parse_batch(py, &requests);
+        self.report(py, |ns| batch_call(ns, parsed))
+    }
+
+    fn search_batch_async<'py>(
+        &self,
+        py: Python<'py>,
+        requests: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let parsed = parse_batch(py, &requests);
+        self.report_async(py, |ns| batch_call(ns, parsed))
+    }
+
     fn filter(&self, py: Python<'_>, predicate: &str, options: &str) -> PyResult<PyRows> {
         let ns = self.handle()?;
         let predicate = predicate::parse(predicate).map_err(error::input)?;
@@ -922,6 +940,53 @@ fn parse_search_with(
         );
     }
     Ok(request)
+}
+
+/// One request of a batch, parsed, or the exception class and message of the
+/// member that did not parse.
+type Parsed = Result<SearchRequest, (String, String)>;
+
+/// The requests of a batch, each in the core's serde form. A member that does
+/// not parse is that slot's error, not the batch's.
+fn parse_batch(py: Python<'_>, requests: &[String]) -> Vec<Parsed> {
+    requests
+        .iter()
+        .map(|request| {
+            parse_search(request).map_err(|e| ("InvalidInput".to_string(), e.value(py).to_string()))
+        })
+        .collect()
+}
+
+/// A batch's answers as JSON, one entry per request: `{"ok": response}`, or
+/// `{"error": {"kind", "message"}}` naming the `itzma.exceptions` class, so
+/// one failed member does not hide the others.
+async fn batch_call(ns: Arc<Namespace>, parsed: Vec<Parsed>) -> PyResult<String> {
+    let failed = |kind: &str, message: String| serde_json::json!({ "error": { "kind": kind, "message": message } });
+    let mut answers: Vec<serde_json::Value> = parsed
+        .iter()
+        .map(|p| match p {
+            Err((kind, message)) => failed(kind, message.clone()),
+            Ok(_) => serde_json::Value::Null,
+        })
+        .collect();
+    let (at, valid): (Vec<usize>, Vec<SearchRequest>) = parsed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, p)| p.ok().map(|request| (at, request)))
+        .unzip();
+    if !valid.is_empty() {
+        let results = ns.search_batch(&valid).await.map_err(error::to_py)?;
+        for (at, answer) in at.into_iter().zip(results) {
+            answers[at] = match answer {
+                Ok(response) => serde_json::json!({ "ok": response }),
+                Err(e) => {
+                    let (kind, _) = error::classify(&e);
+                    failed(kind.name(), e.to_string())
+                }
+            };
+        }
+    }
+    serde_json::to_string(&answers).map_err(|e| error::input(e.to_string()))
 }
 
 async fn search_call(ns: Arc<Namespace>, request: SearchRequest) -> PyResult<String> {

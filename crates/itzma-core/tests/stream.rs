@@ -87,6 +87,7 @@ fn model(n: usize) -> Vec<Document> {
             })),
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }

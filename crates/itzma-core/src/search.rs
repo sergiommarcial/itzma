@@ -171,6 +171,7 @@ impl<D: Borrow<Document>> Ord for Candidate<D> {
 ///     attrs: None,
 ///     sparse: None,
 ///     payload: None,
+///     named: Default::default(),
 /// };
 /// let docs = vec![doc("far", 9.0), doc("near", 1.0), doc("mid", 4.0)];
 ///
@@ -231,6 +232,7 @@ mod tests {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         }
     }
 

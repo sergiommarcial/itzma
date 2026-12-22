@@ -38,6 +38,7 @@ fn by_hand(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<(String, u32, Vec<Sour
                 source,
                 raw: hit.sources[0].raw,
                 rank,
+                label: None,
             });
         }
     }
@@ -157,6 +158,7 @@ async fn an_sq8_rank_inversion_does_not_reach_fusion() {
         attrs: None,
         sparse: None,
         payload: None,
+        named: Default::default(),
     };
     // 0 and 255 make the codec's step exactly 1.
     let rows = [("a", 10.45), ("b", 10.8), ("lo", 0.0), ("hi", 255.0)];
@@ -206,6 +208,7 @@ async fn a_sparse_only_match_is_eligible_inside_the_radius_and_not_outside() {
         attrs: Some(serde_json::json!({ "loc": { "lat": lat, "lon": -3.0 } })),
         sparse: weight.map(|w| vec![(7, w)]),
         payload: None,
+        named: Default::default(),
     };
     let here = GeoPoint::new(40.0, -3.0).unwrap();
     let mut docs = vec![at("near", 40.0, 9.0, None)];
@@ -302,6 +305,7 @@ fn version(tag: &str, x: f32) -> Document {
         attrs: Some(serde_json::json!({ "tag": tag })),
         sparse: Some(vec![(1, if tag == "a" { 2.0 } else { 3.0 })]),
         payload: None,
+        named: Default::default(),
     }
 }
 
@@ -318,6 +322,7 @@ async fn staged(store: Arc<dyn ObjectStore>) -> (Namespace, Arc<FaultyStore>) {
             attrs: Some(serde_json::json!({ "tag": "f" })),
             sparse: Some(vec![(2, 1.0), (1, 0.01)]),
             payload: None,
+            named: Default::default(),
         })
         .collect();
     all.push(version("a", 0.01));
@@ -577,6 +582,7 @@ async fn the_read_budget_is_shared_by_the_sources() {
                     attrs: None,
                     sparse: None,
                     payload: None,
+                    named: Default::default(),
                 })
                 .collect(),
         )
@@ -763,5 +769,87 @@ async fn the_sources_do_not_wait_for_the_tail() {
     assert!(
         !segment_waited.load(Ordering::SeqCst),
         "the segments were not read until the tail was"
+    );
+}
+
+/// Two phrasings of one question: labels name the sources on every match, and
+/// best rank scores a record by the better of its two ranks.
+#[tokio::test]
+async fn labelled_sources_and_best_rank_name_where_a_hit_came_from() {
+    let ns = world(common::memory()).await;
+    let query = Lcg(5).vector(DIM);
+    let other = Lcg(6).vector(DIM);
+    let mut request = SearchRequest::dense(query.clone(), 5)
+        .source(SourceSpec::Dense(
+            itzma_core::DenseSource::new(other.clone()).label("hyde"),
+        ))
+        .fusion(Some(itzma_core::Fusion::BestRank));
+    request.sources[0] = SourceSpec::Dense(itzma_core::DenseSource::new(query).label("question"));
+    let response = ns.search(&request).await.unwrap();
+    assert!(!response.hits.is_empty());
+    for hit in &response.hits {
+        for found in &hit.sources {
+            let want = ["question", "hyde"][found.source];
+            assert_eq!(found.label.as_deref(), Some(want));
+        }
+        let best = hit.sources.iter().map(|m| m.rank).min().unwrap();
+        assert_eq!(hit.score, Some((1.0 / f64::from(best)) as f32));
+    }
+    assert!(response.truncated_sources.is_empty());
+    // The same request without labels answers the same ids in the same order.
+    let mut bare = request.clone();
+    for source in &mut bare.sources {
+        if let SourceSpec::Dense(dense) = source {
+            dense.label = None;
+        }
+    }
+    let plain = ns.search(&bare).await.unwrap();
+    let ids = |r: &itzma_core::SearchResponse| -> Vec<String> {
+        r.hits.iter().map(|h| h.id.clone()).collect()
+    };
+    assert_eq!(ids(&plain), ids(&response));
+    assert!(
+        plain
+            .hits
+            .iter()
+            .all(|h| h.sources.iter().all(|m| m.label.is_none()))
+    );
+}
+
+/// Best rank breaks a tie by the number of sources that returned a record,
+/// and a request that is scored (a floor, here) keeps that rule.
+#[tokio::test]
+async fn best_rank_keeps_its_source_count_tie_rule_when_the_request_is_scored() {
+    use itzma_core::{DenseSource, Fusion, Metric, SearchRequest, SourceSpec};
+    let ns = Namespace::create(common::memory(), "docs", Schema::new(1, Metric::L2))
+        .await
+        .unwrap();
+    let doc = |id: &str, x: f32| Document {
+        id: id.into(),
+        vector: vec![x],
+        attrs: None,
+        sparse: None,
+        payload: None,
+        named: Default::default(),
+    };
+    ns.upsert(vec![doc("p", 0.0), doc("q", 1.0)]).await.unwrap();
+    // p is first in the first source; q is first in the second (depth 1) and
+    // second in the first: both best rank 1, q in two sources, p in one.
+    let request = |floor: Option<f32>| {
+        let mut request = SearchRequest::dense(vec![0.0], 2)
+            .fusion(Some(Fusion::BestRank))
+            .min_base(floor);
+        request.sources[0] = SourceSpec::Dense(DenseSource::new(vec![0.0]).depth(Some(2)));
+        request.source(SourceSpec::Dense(
+            DenseSource::new(vec![1.0]).depth(Some(1)),
+        ))
+    };
+    let ids = |response: itzma_core::SearchResponse| -> Vec<String> {
+        response.hits.into_iter().map(|h| h.id).collect()
+    };
+    assert_eq!(ids(ns.search(&request(None)).await.unwrap()), ["q", "p"]);
+    assert_eq!(
+        ids(ns.search(&request(Some(0.0))).await.unwrap()),
+        ["q", "p"]
     );
 }

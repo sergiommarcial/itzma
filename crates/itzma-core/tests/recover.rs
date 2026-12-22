@@ -480,6 +480,7 @@ async fn a_recovered_namespace_keeps_its_sparse_vectors_and_names_no_sparse_inde
             attrs: None,
             sparse: Some(vec![(3, 2.0)]),
             payload: None,
+            named: Default::default(),
         }])
         .await
         .unwrap();

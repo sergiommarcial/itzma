@@ -48,6 +48,13 @@ pub struct SourceTrace {
     /// exhaustive scan have one per request source.
     #[serde(default)]
     pub request_source: usize,
+    /// The label the request gave that source, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The named vector field this part of the search read; `None`
+    /// for the default vector and for the other kinds of source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
     /// Which source.
     pub source: SourceLabel,
     /// Rows the source considered: those it ranked, plus those it dropped
@@ -191,6 +198,8 @@ pub enum SourceStop {
     Exhausted,
     /// Nothing it had left could be closer than the answer's `top_k`-th hit.
     Bound,
+    /// It had read its `max_bytes` and stopped with more to look at.
+    Cap,
 }
 
 /// A stage of the pipeline after the sources.
@@ -775,6 +784,8 @@ fn source_trace(
     }
     SourceTrace {
         request_source: 0,
+        label: None,
+        field: None,
         source: record.label,
         proposed,
         dropped,

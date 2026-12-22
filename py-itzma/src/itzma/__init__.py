@@ -32,9 +32,10 @@ from itzma.reports import (
 )
 from itzma.results import FilterPage, GetResult, Hit, Hits, Record, Row
 from itzma.scan import AsyncScanReader, ScanReader
-from itzma.schema import AttrType, ChunkIds, Metric, Schema
+from itzma.schema import AttrType, ChunkIds, Metric, Schema, VectorField
 from itzma.search import (
     Base,
+    BestRank,
     Boost,
     Budget,
     ContextAssembly,
@@ -57,6 +58,7 @@ from itzma.search import (
     Lookup,
     Match,
     Mmr,
+    Named,
     ParentContext,
     ParentNamespace,
     Pin,
@@ -65,6 +67,7 @@ from itzma.search import (
     Proximity,
     Rrf,
     SearchHit,
+    SearchQuery,
     SearchResponse,
     SearchTrace,
     Snapshot,
@@ -96,6 +99,10 @@ __all__ = [
     "Contribution",
     "Boost",
     "Base",
+    "BestRank",
+    "Named",
+    "SearchQuery",
+    "VectorField",
     "Budget",
     "ContextAssembly",
     "ContextChunk",

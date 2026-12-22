@@ -80,6 +80,7 @@ fn documents(rows: &Value) -> Vec<Document> {
             attrs: None,
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }

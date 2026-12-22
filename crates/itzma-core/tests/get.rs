@@ -31,6 +31,7 @@ fn doc(id: &str, version: &str, x: f32) -> Document {
         attrs: Some(serde_json::json!({ "v": version })),
         sparse: Some(vec![(1, x)]),
         payload: Some(format!("text {version}").into_bytes().into()),
+        named: Default::default(),
     }
 }
 
@@ -42,6 +43,7 @@ fn fillers(rng: &mut Lcg, prefix: &str, n: usize) -> Vec<Document> {
             attrs: Some(serde_json::json!({ "v": "filler" })),
             sparse: None,
             payload: None,
+            named: Default::default(),
         })
         .collect()
 }

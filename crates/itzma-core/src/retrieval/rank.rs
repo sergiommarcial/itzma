@@ -63,6 +63,7 @@ pub(crate) fn thresholds(sources: &[SourceSpec]) -> Vec<Option<f32>> {
         .iter()
         .map(|source| match source {
             SourceSpec::Dense(dense) => dense.max_distance,
+            SourceSpec::Named(named) => named.max_distance,
             SourceSpec::Sparse(sparse) => sparse.min_score,
             SourceSpec::Lookup(_) => None,
         })
@@ -100,6 +101,7 @@ pub(crate) fn apply_source_thresholds(
                             source,
                             raw: hit.raw,
                             rank,
+                            label: None,
                         });
                 }
             }
@@ -123,7 +125,9 @@ pub(crate) fn resolve_base(request: &SearchRequest, metric: Metric) -> Option<Ba
             .unwrap_or_else(|| match request.sources.as_slice() {
                 _ if request.fused() => BaseScore::Rrf,
                 [SourceSpec::Dense(_)] if metric == Metric::Cosine => BaseScore::Similarity,
-                [SourceSpec::Dense(_) | SourceSpec::Sparse(_)] => BaseScore::MinMax,
+                [SourceSpec::Dense(_) | SourceSpec::Sparse(_) | SourceSpec::Named(_)] => {
+                    BaseScore::MinMax
+                }
                 _ => BaseScore::Rrf,
             }),
     )
@@ -213,7 +217,20 @@ pub(crate) fn rank(
             ranked.held.push(hit);
         }
     }
-    kept.sort_by(|(a, hit_a), (b, hit_b)| b.total_cmp(a).then_with(|| hit_a.id.cmp(&hit_b.id)));
+    // Best rank breaks a tie by the sources that returned the record, as the
+    // unscored order does; every other fusion goes by id.
+    let by_sources = fusion.is_some_and(|fusion| fusion.best_rank);
+    kept.sort_by(|(a, hit_a), (b, hit_b)| {
+        b.total_cmp(a)
+            .then_with(|| {
+                if by_sources {
+                    hit_b.sources.len().cmp(&hit_a.sources.len())
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| hit_a.id.cmp(&hit_b.id))
+    });
     ranked.hits = kept.into_iter().map(|(_, hit)| hit).collect();
     ranked
 }
@@ -374,6 +391,10 @@ fn bases(
                 })
                 .collect()
         }
+        // A best-rank score is `1 / rank`, already in (0, 1].
+        BaseScore::Rrf if fusion.is_some_and(|f| f.best_rank) => {
+            candidates.iter().map(|c| c.score).collect()
+        }
         BaseScore::Rrf => {
             let (k, mut weights) =
                 fusion.map_or((DEFAULT_RRF_K, vec![1.0]), |f| (f.k, f.weights.clone()));
@@ -494,6 +515,7 @@ mod tests {
         SourceList {
             kind: SourceKind::Dense,
             hits,
+            truncated: false,
         }
     }
 
@@ -501,6 +523,7 @@ mod tests {
         SourceList {
             kind: SourceKind::Sparse,
             hits,
+            truncated: false,
         }
     }
 
@@ -551,6 +574,7 @@ mod tests {
         ResolvedFusion {
             k: 60,
             weights: vec![1.0, 1.0],
+            best_rank: false,
         }
     }
 
@@ -588,7 +612,8 @@ mod tests {
             vec![SourceMatch {
                 source: 0,
                 raw: Some(0.9),
-                rank: 3
+                rank: 3,
+                label: None,
             }]
         );
         assert!(!out.pinned.contains_key("e"));
@@ -694,6 +719,7 @@ mod tests {
         let fusion = ResolvedFusion {
             k: 60,
             weights: vec![1.0, 2.0],
+            best_rank: false,
         };
         let lists = vec![
             dense(vec![

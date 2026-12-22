@@ -36,6 +36,7 @@ fn at(id: &str, loc: Value) -> Document {
         attrs: Some(json!({ "loc": loc, "name": id })),
         sparse: None,
         payload: None,
+        named: Default::default(),
     }
 }
 
@@ -222,6 +223,7 @@ fn spread(rng: &mut common::Lcg, prefix: &str, n: usize) -> Vec<Document> {
                 attrs: Some(json!({ "loc": loc, "cat": format!("c{}", i % 10) })),
                 sparse: Some(vec![((i % 5) as u32, 1.0)]),
                 payload: None,
+                named: Default::default(),
             }
         })
         .collect()
@@ -392,6 +394,7 @@ async fn the_five_inside_the_radius_come_back_on_every_path() {
                 attrs: Some(json!({ "loc": { "lat": 48.85, "lon": 2.35 }, "cat": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             });
         }
         for i in 0..5 {
@@ -403,6 +406,7 @@ async fn the_five_inside_the_radius_come_back_on_every_path() {
                 ),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             });
         }
         for i in 0..900 {
@@ -412,6 +416,7 @@ async fn the_five_inside_the_radius_come_back_on_every_path() {
                 attrs: Some(json!({ "loc": null, "cat": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             });
         }
         ns.upsert(docs).await.unwrap();
@@ -450,6 +455,7 @@ async fn hits_carry_their_distance_from_an_origin() {
             attrs: Some(json!({ "loc": { "lat": 40.0, "lon": -3.0 }, "cat": "x" })),
             sparse: None,
             payload: None,
+            named: Default::default(),
         },
         Document {
             id: "b".into(),
@@ -457,6 +463,7 @@ async fn hits_carry_their_distance_from_an_origin() {
             attrs: Some(json!({ "loc": null, "cat": "x" })),
             sparse: None,
             payload: None,
+            named: Default::default(),
         },
     ])
     .await
@@ -522,6 +529,7 @@ async fn stored_edges_are_inclusive_and_unlocated_records_never_match() {
                 attrs: Some(json!({ "loc": { "lat": edge.lat, "lon": edge.lon }, "cat": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             },
             Document {
                 id: format!("{prefix}-null"),
@@ -529,6 +537,7 @@ async fn stored_edges_are_inclusive_and_unlocated_records_never_match() {
                 attrs: Some(json!({ "loc": null, "cat": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             },
             Document {
                 id: format!("{prefix}-absent"),
@@ -536,6 +545,7 @@ async fn stored_edges_are_inclusive_and_unlocated_records_never_match() {
                 attrs: Some(json!({ "cat": "x" })),
                 sparse: None,
                 payload: None,
+                named: Default::default(),
             },
         ]
     };
