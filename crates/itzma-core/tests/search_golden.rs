@@ -65,7 +65,10 @@ async fn search_answers_have_stable_ids_scores_and_source_ranks() {
     for request in [dense, hybrid, diverse] {
         let response = ns.search(&request).await.unwrap();
         let reference = ns.search(&request.exhaustive(true)).await.unwrap();
-        assert_eq!(response, reference);
+        // A page's cursor names its own request, and the exhaustive one is a
+        // different request, so the rows are what must agree.
+        assert_eq!(response.hits, reference.hits);
+        assert_eq!(response.snapshot, reference.snapshot);
         answers.push(
             response
                 .hits

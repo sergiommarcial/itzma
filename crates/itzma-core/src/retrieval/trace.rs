@@ -106,6 +106,12 @@ pub enum SourceLabel {
         /// The field.
         field: String,
     },
+    /// The seed record of a similar source, when it gave nothing to search
+    /// by.
+    Seed {
+        /// The seed's id.
+        id: String,
+    },
 }
 
 impl SourceLabel {
@@ -200,6 +206,9 @@ pub enum SourceStop {
     Bound,
     /// It had read its `max_bytes` and stopped with more to look at.
     Cap,
+    /// A similar source's seed was missing, restricted by the filter or had
+    /// no vector for the field, so nothing was searched.
+    SeedMissing,
 }
 
 /// A stage of the pipeline after the sources.

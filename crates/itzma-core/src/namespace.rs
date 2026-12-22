@@ -3240,8 +3240,130 @@ impl Namespace {
                         .collect(),
                 })
             }
+            SourceSpec::Similar(similar) => {
+                self.similar_once(request, at, similar, &read, tail).await
+            }
             SourceSpec::Lookup(lookup) => self.lookup_once(request, at, lookup, &read, tail).await,
         }
+    }
+
+    /// A similar source's seed vector as of `read`'s manifest and `tail`: the
+    /// default vector, or the named `field`'s. `None` when the seed is
+    /// missing, fails the request's filter or has no such vector.
+    async fn seed_vector(
+        &self,
+        request: &SearchRequest,
+        similar: &crate::retrieval::SimilarSource,
+        field: Option<(&str, crate::document::VectorField)>,
+        read: &SearchRead<'_>,
+        tail: &Arc<Layer>,
+    ) -> Result<Option<Vec<f32>>> {
+        let options = GetOptions {
+            vectors: field.is_none(),
+            named: field.map(|(name, f)| (name.to_owned(), f.dim)),
+            ..GetOptions::default()
+        };
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let ids = BTreeSet::from([similar.id.clone()]);
+        let mut found = get::run_wanted(
+            &open,
+            read.manifest,
+            std::future::ready(Ok(tail.clone())),
+            &get::Wanted::Ids(&ids),
+        )
+        .await?;
+        Ok(match found.remove(&similar.id) {
+            Some(get::Found::Doc(seed))
+                if request
+                    .filter
+                    .as_ref()
+                    .is_none_or(|p| p.matches(seed.attrs.as_ref())) =>
+            {
+                if field.is_some() {
+                    seed.named
+                } else {
+                    seed.vector
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// A similar source's records against `manifest` and `tail`: the seed's
+    /// vector read there, then its nearest eligible neighbours with the seed
+    /// left out. The engine is asked for one more than `depth`, so dropping
+    /// the seed still leaves `depth` others.
+    async fn similar_once(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        similar: &crate::retrieval::SimilarSource,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<SourceList> {
+        let depth = request.depth_of(at);
+        let field = match &similar.field {
+            Some(name) => Some((name.as_str(), self.vector_field(name)?)),
+            None => None,
+        };
+        let tail = tail.await?;
+        let Some(vector) = self
+            .seed_vector(request, similar, field, read, &tail)
+            .await?
+        else {
+            if let Some(recorder) = read.recorder {
+                recorder.begin(
+                    vec![crate::retrieval::SourceLabel::Seed {
+                        id: similar.id.clone(),
+                    }],
+                    false,
+                );
+                recorder.stop(0, crate::retrieval::SourceStop::SeedMissing);
+            }
+            return Ok(SourceList {
+                kind: SourceKind::Dense,
+                truncated: read.budget.truncated(),
+                hits: Vec::new(),
+            });
+        };
+        let options = QueryOptions::default()
+            .rerank(similar.rerank)
+            .nprobe(similar.nprobe)
+            .exact(similar.exact)
+            .filter(request.filter.clone());
+        let hits = self
+            .query_once(
+                field,
+                &vector,
+                depth.saturating_add(1),
+                &options,
+                read,
+                std::future::ready(Ok(tail)),
+            )
+            .await?;
+        Ok(SourceList {
+            kind: SourceKind::Dense,
+            truncated: read.budget.truncated(),
+            hits: hits
+                .into_iter()
+                .filter(|hit| hit.id != similar.id)
+                .take(depth)
+                .map(|hit| ListedHit {
+                    id: hit.id,
+                    raw: Some(hit.distance),
+                    attrs: hit.attrs,
+                })
+                .collect(),
+        })
     }
 
     /// A lookup source's records against `manifest` and `tail`: the request's
@@ -3346,7 +3468,7 @@ impl Namespace {
                 SourceSpec::Dense(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Sparse(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Lookup(_) => (None, 0),
-                SourceSpec::Named(_) => (Some(self.scorer_of(source)?), 0),
+                SourceSpec::Named(_) | SourceSpec::Similar(_) => (Some(self.scorer_of(source)?), 0),
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -3481,6 +3603,11 @@ impl Namespace {
                     "an exhaustive search of a named vector source is not built yet",
                 ));
             }
+            SourceSpec::Similar(_) => {
+                return Err(ItzmaError::InvalidQuery(
+                    "an exhaustive search of a similar source is not built yet",
+                ));
+            }
         }))
     }
 
@@ -3506,6 +3633,11 @@ impl Namespace {
                 SourceSpec::Named(_) => {
                     return Err(ItzmaError::InvalidQuery(
                         "an exhaustive search of a named vector source is not built yet",
+                    ));
+                }
+                SourceSpec::Similar(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "an exhaustive search of a similar source is not built yet",
                     ));
                 }
             });
@@ -3556,9 +3688,9 @@ impl Namespace {
                 self.sparse_once(&source.vector, request.top_k, &options, read, tail)
                     .await
             }
-            SourceSpec::Lookup(_) | SourceSpec::Named(_) => Err(ItzmaError::InvalidQuery(
-                "this source runs through a hybrid search",
-            )),
+            SourceSpec::Lookup(_) | SourceSpec::Named(_) | SourceSpec::Similar(_) => Err(
+                ItzmaError::InvalidQuery("this source runs through a hybrid search"),
+            ),
         }
     }
 

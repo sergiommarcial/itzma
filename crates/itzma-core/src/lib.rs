@@ -217,9 +217,9 @@ pub use retrieval::{
     GetResult, GroupBy, GroupCount, IndexLabel, LookupOptions, LookupSource, MAX_BATCH, MAX_BOOSTS,
     MAX_CONTEXT_WINDOW, MAX_CURSOR_POSITIONS, MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES,
     MissingGroup, Mmr, NamedSource, ParentContext, ParentHandle, ParentSource, Pin, Record,
-    SearchHit, SearchRequest, SearchResponse, Snapshot, SourceLabel, SourceMatch, SourcePlan,
-    SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace, TraceLevel,
-    TracedId, TracedIds, UnitBudget, Window, source_depth,
+    SearchHit, SearchRequest, SearchResponse, SimilarSource, Snapshot, SourceLabel, SourceMatch,
+    SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace,
+    TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
 };
 pub use search::Hit;
 pub use segment::Matrix;

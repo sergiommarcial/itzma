@@ -6,7 +6,7 @@ use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
 use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentSource};
 use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
-use crate::document::{Schema, SparseVector};
+use crate::document::{Schema, SparseVector, validate_id};
 use crate::error::{ItzmaError, Result};
 use crate::predicate::{self, Predicate};
 use crate::query::DEFAULT_RERANK;
@@ -289,6 +289,7 @@ impl SearchRequest {
         };
         let field_of = |at: usize| match self.sources.get(at) {
             Some(SourceSpec::Named(named)) => Some(named.field.clone()),
+            Some(SourceSpec::Similar(similar)) => similar.field.clone(),
             _ => None,
         };
         if let Some(trace) = &mut response.trace {
@@ -349,6 +350,7 @@ impl SearchRequest {
                 SourceSpec::Sparse(source) => source.depth = depth,
                 SourceSpec::Lookup(source) => source.depth = depth,
                 SourceSpec::Named(source) => source.depth = depth,
+                SourceSpec::Similar(source) => source.depth = depth,
             }
         }
         std::borrow::Cow::Owned(deeper)
@@ -494,11 +496,12 @@ impl SearchRequest {
             || self
                 .sources
                 .iter()
-                .any(|source| matches!(source, SourceSpec::Named(_)))
+                .any(|source| matches!(source, SourceSpec::Named(_) | SourceSpec::Similar(_)))
             || self.sources.iter().any(|source| match source {
                 SourceSpec::Dense(dense) => dense.max_distance.is_some(),
                 SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
                 SourceSpec::Named(named) => named.max_distance.is_some(),
+                SourceSpec::Similar(similar) => similar.max_distance.is_some(),
                 SourceSpec::Lookup(_) => false,
             })
     }
@@ -540,6 +543,16 @@ impl SearchRequest {
                     if self.exhaustive {
                         return Err(ItzmaError::InvalidQuery(
                             "an exhaustive search of a named vector source is not built yet",
+                        ));
+                    }
+                }
+                SourceSpec::Similar(similar) => {
+                    similar.check(schema)?;
+                    check_depth(similar.depth)?;
+                    check_threshold(similar.max_distance)?;
+                    if self.exhaustive {
+                        return Err(ItzmaError::InvalidQuery(
+                            "an exhaustive search of a similar source is not built yet",
                         ));
                     }
                 }
@@ -819,6 +832,10 @@ pub enum SourceSpec {
     /// segment's index over that field where it has one. A record without a
     /// vector for the field is never a candidate of this source.
     Named(NamedSource),
+    /// Records like one already stored: the seed's own vector, read at the
+    /// request's snapshot, searched as a dense or named source with the seed
+    /// left out.
+    Similar(SimilarSource),
 }
 
 impl SourceSpec {
@@ -830,6 +847,9 @@ impl SourceSpec {
         match (self, last) {
             (Self::Dense(dense), Some(raw)) => dense.max_distance.is_some_and(|max| raw > max),
             (Self::Named(named), Some(raw)) => named.max_distance.is_some_and(|max| raw > max),
+            (Self::Similar(similar), Some(raw)) => {
+                similar.max_distance.is_some_and(|max| raw > max)
+            }
             (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
             _ => false,
         }
@@ -842,6 +862,7 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.label.as_deref(),
             Self::Lookup(lookup) => lookup.label.as_deref(),
             Self::Named(named) => named.label.as_deref(),
+            Self::Similar(similar) => similar.label.as_deref(),
         }
     }
 
@@ -852,6 +873,7 @@ impl SourceSpec {
             Self::Dense(dense) => dense.max_bytes,
             Self::Sparse(sparse) => sparse.max_bytes,
             Self::Named(named) => named.max_bytes,
+            Self::Similar(similar) => similar.max_bytes,
             Self::Lookup(_) => None,
         }
     }
@@ -863,6 +885,7 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.depth,
             Self::Lookup(lookup) => lookup.depth,
             Self::Named(named) => named.depth,
+            Self::Similar(similar) => similar.depth,
         }
     }
 }
@@ -1135,6 +1158,133 @@ impl NamedSource {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.rerank == Some(0) {
+            return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
+        }
+        if self.nprobe == Some(0) {
+            return Err(ItzmaError::InvalidQuery("nprobe must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
+/// A similar-items source: the records nearest to one already stored, found
+/// by reading the seed's vector at the request's snapshot and ranking it like
+/// a [`DenseSource`] (or a [`NamedSource`] when `field` is set). The seed
+/// itself is never returned. A seed that is missing, fails the request's
+/// filter or has no vector for the field gives an empty source, and the trace
+/// says so.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SimilarSource {
+    /// The seed record's id.
+    pub id: String,
+    /// The named vector field to compare by; `None` is the default vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// As [`DenseSource::rerank`].
+    #[serde(default = "default_rerank")]
+    pub rerank: Option<usize>,
+    /// As [`DenseSource::nprobe`].
+    #[serde(default)]
+    pub nprobe: Option<usize>,
+    /// As [`DenseSource::exact`].
+    #[serde(default)]
+    pub exact: bool,
+    /// As [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// As [`DenseSource::max_distance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f32>,
+    /// As [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// As [`DenseSource::max_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+impl SimilarSource {
+    /// A source of the records like `id`, by the default vector.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            field: None,
+            rerank: default_rerank(),
+            nprobe: None,
+            exact: false,
+            depth: None,
+            max_distance: None,
+            label: None,
+            max_bytes: None,
+        }
+    }
+
+    /// Compare by the named vector field `field`.
+    #[must_use]
+    pub fn field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Set [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set [`max_distance`](Self::max_distance).
+    #[must_use]
+    pub fn max_distance(mut self, max_distance: Option<f32>) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Set [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn rerank(mut self, rerank: Option<usize>) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Set [`nprobe`](Self::nprobe).
+    #[must_use]
+    pub fn nprobe(mut self, nprobe: Option<usize>) -> Self {
+        self.nprobe = nprobe;
+        self
+    }
+
+    /// Set [`exact`](Self::exact).
+    #[must_use]
+    pub fn exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    fn check(&self, schema: &Schema) -> Result<()> {
+        validate_id(&self.id)?;
+        if let Some(field) = &self.field {
+            if !schema.vector_fields.contains_key(field) {
+                return Err(ItzmaError::InvalidVector("unknown named vector field"));
+            }
+        }
         if self.rerank == Some(0) {
             return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
         }

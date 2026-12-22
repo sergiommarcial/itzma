@@ -33,8 +33,8 @@ pub use get::{GetOptions, GetResult, LookupOptions, MAX_GET_IDS, MAX_LOOKUP_VALU
 pub use request::{
     DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS,
     DenseSource, DepthPolicy, Fusion, GeoDistance, LookupSource, MAX_SOURCES, NamedSource,
-    SearchHit, SearchRequest, SearchResponse, Snapshot, SourceMatch, SourceSpec, SparseSource,
-    TraceLevel, source_depth,
+    SearchHit, SearchRequest, SearchResponse, SimilarSource, Snapshot, SourceMatch, SourceSpec,
+    SparseSource, TraceLevel, source_depth,
 };
 pub use trace::{
     DropReason, IndexLabel, SourceLabel, SourcePlan, SourceStop, SourceTrace, Stage, StageTrace,
