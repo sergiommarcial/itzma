@@ -2173,6 +2173,7 @@ impl Namespace {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         })
     }
 
@@ -2417,6 +2418,7 @@ impl Namespace {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         })
     }
 
@@ -2561,6 +2563,7 @@ impl Namespace {
             truncated_sources,
             next: None,
             facets,
+            rerank: None,
         })
     }
 

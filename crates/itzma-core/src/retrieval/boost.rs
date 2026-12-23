@@ -83,6 +83,16 @@ pub enum Boost {
 }
 
 impl Boost {
+    /// The label the request gave, if any. A reranker's `boost:<label>`
+    /// feature names a boost by it.
+    pub(crate) fn label(&self) -> Option<&str> {
+        match self {
+            Self::Match { label, .. }
+            | Self::Freshness { label, .. }
+            | Self::Proximity { label, .. } => label.as_deref(),
+        }
+    }
+
     /// Whether the boost measures from the request's `now`.
     pub(crate) fn uses_now(&self) -> bool {
         matches!(self, Self::Freshness { origin: None, .. })
@@ -131,6 +141,11 @@ pub struct Explanation {
     pub contributions: Vec<Contribution>,
     /// The hit's final score: the base plus every contribution.
     pub final_score: Option<f32>,
+    /// With a [`rerank`](crate::SearchRequest::rerank) stage, the model's
+    /// score for the hit; `None` for a hit outside the window. `final_score`
+    /// keeps the boosted value the model started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranked: Option<f32>,
     /// Whether a pin put the hit where it is.
     pub pinned: bool,
 }

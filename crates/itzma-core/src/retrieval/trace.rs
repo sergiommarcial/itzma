@@ -32,6 +32,26 @@ pub struct Trace {
     pub sources: Vec<SourceTrace>,
     /// One per pipeline stage that ran after the sources, in order.
     pub stages: Vec<StageTrace>,
+    /// Why the model failed, when a [`Fallback`](super::OnError::Fallback)
+    /// kept the boosted order. Never in the response itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_failure: Option<String>,
+    /// What the model was handed, when the request is traced. A feature can be
+    /// personal data, so it is in the trace and never in the response itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_matrix: Option<RerankMatrix>,
+}
+
+/// The feature matrix a model scored, as the trace keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RerankMatrix {
+    /// The feature names, in column order (`attr:price`).
+    pub features: Vec<String>,
+    /// The candidates, best boosted first.
+    pub ids: Vec<String>,
+    /// One row per id; a value the record does not have is `None`.
+    pub values: Vec<Vec<Option<f32>>>,
 }
 
 /// What one candidate source proposed and what became of it.
@@ -252,6 +272,10 @@ pub enum Stage {
     /// the live records it read, `output` those the filter let through.
     /// Nothing is dropped by name.
     Facet,
+    /// The model scored the top of the boosted order: `input` is
+    /// the candidates the floors left, `output` the ones the model scored
+    /// (none after a fallback).
+    Rerank,
 }
 
 /// What one stage took in and gave out.
@@ -487,6 +511,8 @@ impl Recorder {
             attempts,
             sources,
             stages: vec![page, hydrate],
+            rerank_failure: None,
+            rerank_matrix: None,
         }
     }
 }
@@ -523,6 +549,16 @@ pub(crate) struct RankTrace {
     /// Live records an `Eligible` facet pass read and how many of them the
     /// filter let through.
     pub(crate) eligible: Option<(u64, u64)>,
+    /// What the rerank stage did, when the request has one.
+    pub(crate) rerank: Option<RerankRecord>,
+}
+
+/// What the model call did, for the trace.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RerankRecord {
+    pub(crate) scored: u64,
+    pub(crate) failure: Option<String>,
+    pub(crate) matrix: Option<RerankMatrix>,
 }
 
 /// What a request's context placed and what it left out, for the trace.
@@ -635,6 +671,15 @@ pub(crate) fn hybrid_trace(
         .into_iter()
         .filter(|id| !below.contains(id))
         .collect();
+    if let Some(rerank) = &ranking.rerank {
+        stages.push(stage(
+            Stage::Rerank,
+            left,
+            rerank.scored,
+            BTreeMap::new(),
+            Vec::new(),
+        ));
+    }
     if ranking.pinned {
         let (found, ineligible, missing) = (
             ranking.pin_found.len() as u64,
@@ -747,6 +792,8 @@ pub(crate) fn hybrid_trace(
         attempts,
         sources,
         stages,
+        rerank_failure: ranking.rerank.as_ref().and_then(|r| r.failure.clone()),
+        rerank_matrix: ranking.rerank.as_ref().and_then(|r| r.matrix.clone()),
     }
 }
 

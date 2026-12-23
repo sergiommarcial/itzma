@@ -14,6 +14,7 @@ pub(crate) mod get;
 pub(crate) mod nearest;
 pub(crate) mod rank;
 mod request;
+pub(crate) mod rerank;
 pub(crate) mod tally_store;
 pub(crate) mod trace;
 
@@ -39,7 +40,11 @@ pub use request::{
     NamedSource, SearchHit, SearchRequest, SearchResponse, SimilarSource, Snapshot, SourceMatch,
     SourceSpec, SparseSource, TraceLevel, source_depth,
 };
+pub use rerank::{
+    DEFAULT_RERANK_WINDOW, Feature, FeatureMatrix, MAX_RERANK_WINDOW, ModelHandle, OnError,
+    QueryVector, RerankBatch, RerankQuery, RerankReport, RerankSpec, Reranker,
+};
 pub use trace::{
-    DropReason, IndexLabel, SourceLabel, SourcePlan, SourceStop, SourceTrace, Stage, StageTrace,
-    Trace, TracedId, TracedIds,
+    DropReason, IndexLabel, RerankMatrix, SourceLabel, SourcePlan, SourceStop, SourceTrace, Stage,
+    StageTrace, Trace, TracedId, TracedIds,
 };

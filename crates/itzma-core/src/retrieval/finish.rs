@@ -78,6 +78,7 @@ pub(crate) fn finish(
         now,
         pinned: &pinned,
         explain: request.explain,
+        keep_parts: false,
     };
     let fusion = rank::resolve_request(request);
     let ranked = rank::rank(&cut_lists, fusion.as_ref(), &spec);
@@ -103,6 +104,7 @@ pub(crate) fn finish(
         expansions: Vec::new(),
         context: None,
         eligible: None,
+        rerank: None,
     };
     let (hits, group_counts, dropped) = match &request.diversity {
         None => {
