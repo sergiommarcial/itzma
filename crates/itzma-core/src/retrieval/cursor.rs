@@ -79,8 +79,12 @@ pub(crate) fn request_digest(request: &SearchRequest) -> Result<String> {
     let mut plain = request.clone();
     plain.cursor = None;
     plain.trace = TraceLevel::Off;
-    let bytes = serde_json::to_vec(&plain)
+    let mut bytes = serde_json::to_vec(&plain)
         .map_err(|_| ItzmaError::InvalidQuery("the request cannot be digested"))?;
+    // The model is not in the JSON; a walk must not change it.
+    if let Some(model) = plain.rerank.as_ref().and_then(|spec| spec.handle()) {
+        bytes.extend_from_slice(model.name().as_bytes());
+    }
     Ok(hex(&Sha256::digest(bytes)))
 }
 

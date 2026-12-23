@@ -17,6 +17,7 @@ from itzma.exceptions import (
     NamespaceExists,
     NamespaceNotFound,
     ReadBudgetExceeded,
+    RerankFailed,
     StoreError,
 )
 from itzma.geo import GeoPoint
@@ -31,6 +32,7 @@ from itzma.reports import (
     IndexSparseReport,
     MaintenanceReport,
 )
+from itzma.rerank import Rerank, RerankBatch, Reranker, RerankQuery
 from itzma.results import FilterPage, GetResult, Hit, Hits, Record, Row
 from itzma.scan import AsyncScanReader, ScanReader
 from itzma.schema import AttrType, ChunkIds, Metric, Schema, VectorField
@@ -70,6 +72,7 @@ from itzma.search import (
     PinIds,
     PinLookup,
     Proximity,
+    RerankReport,
     Rrf,
     SearchHit,
     SearchQuery,
@@ -165,6 +168,12 @@ __all__ = [
     "NamespaceExists",
     "NamespaceNotFound",
     "ReadBudgetExceeded",
+    "Rerank",
+    "RerankBatch",
+    "RerankFailed",
+    "RerankQuery",
+    "RerankReport",
+    "Reranker",
     "StoreError",
     "Dense",
     "SearchHit",

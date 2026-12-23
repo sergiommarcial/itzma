@@ -43,13 +43,14 @@ pub(crate) enum Kind {
     Corrupt,
     StoreError,
     CursorExpired,
+    RerankFailed,
     /// A core variant this build does not know (`ItzmaError` is
     /// non-exhaustive). Raised as the base class.
     Other,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Kind; 16] = [
+    pub(crate) const ALL: [Kind; 17] = [
         Kind::InvalidInput,
         Kind::InvalidVector,
         Kind::InvalidAttrs,
@@ -65,6 +66,7 @@ impl Kind {
         Kind::Corrupt,
         Kind::StoreError,
         Kind::CursorExpired,
+        Kind::RerankFailed,
         Kind::Other,
     ];
 
@@ -85,6 +87,7 @@ impl Kind {
             Kind::Corrupt => "Corrupt",
             Kind::StoreError => "StoreError",
             Kind::CursorExpired => "CursorExpired",
+            Kind::RerankFailed => "RerankFailed",
             Kind::Other => "ItzmaError",
         }
     }
@@ -193,6 +196,7 @@ pub(crate) fn classify(e: &Core) -> (Kind, Fields) {
             Kind::CursorExpired,
             vec![("generation", Number(*generation))],
         ),
+        Core::RerankFailed(reason) => (Kind::RerankFailed, vec![("reason", Text(reason.clone()))]),
         Core::BatchTooLarge { bytes, max } => (
             Kind::BatchTooLarge,
             vec![("bytes", Number(*bytes)), ("max", Number(*max))],
@@ -370,6 +374,7 @@ mod tests {
             Core::InvalidKey("k"),
             Core::KeyConflict { key: "k".into() },
             Core::CursorExpired { generation: 3 },
+            Core::RerankFailed("r".into()),
             Core::BatchTooLarge { bytes: 10, max: 5 },
             Core::ReadBudgetExceeded {
                 path: "p".into(),

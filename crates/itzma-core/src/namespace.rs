@@ -49,6 +49,7 @@ use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
 use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
 use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions, Record};
 use crate::retrieval::rank;
+use crate::retrieval::rerank::{self, RerankBatch};
 use crate::retrieval::tally_store::{PathTally, TallyStore};
 use crate::retrieval::trace::Recorder;
 use crate::retrieval::{Boost, Pin};
@@ -2173,6 +2174,7 @@ impl Namespace {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         })
     }
 
@@ -2417,6 +2419,7 @@ impl Namespace {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         })
     }
 
@@ -2470,6 +2473,7 @@ impl Namespace {
             group_counts,
             cut_lists,
             mut rank_trace,
+            rerank,
         } = finished;
         rank_trace.eligible = gathered.eligible.as_ref().map(|e| (e.live, e.in_scope));
         let facets = facet::counted(&request.facets, gathered.eligible.take(), &cut_lists);
@@ -2561,6 +2565,7 @@ impl Namespace {
             truncated_sources,
             next: None,
             facets,
+            rerank,
         })
     }
 
@@ -2740,7 +2745,9 @@ impl Namespace {
             if request.top_k == 0 {
                 return Ok(gathered);
             }
-            let finished = finish::finish(request, self.schema.metric, now, &gathered);
+            let finished = self
+                .finish_attempt(request, now, &gathered, manifest, tail, budget, tracings)
+                .await?;
             // `None` goes on to another round, `Some` stops with that bound.
             let stop = if finished.hits.len() >= request.top_k {
                 Some(None)
@@ -2861,30 +2868,144 @@ impl Namespace {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Arc<Layer>>>,
     {
-        let Some(assembly) = &request.assembly else {
-            return Ok(gathered);
-        };
-        if request.top_k == 0 {
+        let assembly = request.assembly.as_ref();
+        if (assembly.is_none() && request.rerank.is_none()) || request.top_k == 0 {
             return Ok(gathered);
         }
         let finished = match gathered.finished.take() {
             Some(finished) => finished,
-            None => finish::finish(request, self.schema.metric, now, &gathered),
+            None => {
+                self.finish_attempt(request, now, &gathered, manifest, tail, budget, tracings)
+                    .await?
+            }
         };
-        let built = self
-            .context_once(
-                request,
-                assembly,
-                finished.hits.get(request.skip..).unwrap_or_default(),
-                manifest,
-                tail,
-                budget,
-                tracings.and_then(<[Tracing<'_>]>::first),
-            )
-            .await?;
+        if let Some(assembly) = assembly {
+            let built = self
+                .context_once(
+                    request,
+                    assembly,
+                    finished.hits.get(request.skip..).unwrap_or_default(),
+                    manifest,
+                    tail,
+                    budget,
+                    tracings.and_then(<[Tracing<'_>]>::first),
+                )
+                .await?;
+            gathered.context = Some(built);
+        }
         gathered.finished = Some(finished);
-        gathered.context = Some(built);
         Ok(gathered)
+    }
+
+    /// [`finish::finish`] with the request's model in the middle: rank, hand
+    /// the top of the boosted order to the model, apply what it returned, then
+    /// place pins and the page. It runs on the attempt's own manifest and tail
+    /// so a projected attribute or payload is read from the same snapshot, and
+    /// its payload bytes are charged to the attempt's one budget. A request
+    /// with no model is [`finish::finish`] unchanged.
+    #[allow(clippy::too_many_arguments)] // the attempt's manifest, tail, budget and tracing
+    async fn finish_attempt<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        gathered: &Gathered,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Finished>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let metric = self.schema.metric;
+        let Some((spec, model)) = request
+            .rerank
+            .as_ref()
+            .and_then(|spec| spec.handle().map(|model| (spec, model)))
+            .filter(|_| request.top_k > 0)
+        else {
+            return Ok(finish::finish(request, metric, now, gathered));
+        };
+        let mut staged = finish::rank_stage(request, metric, now, gathered, true);
+        let window = spec.window.min(staged.ranked.hits.len());
+        if let Some(geo) = &request.geo_distance {
+            staged
+                .ranked
+                .hits
+                .iter_mut()
+                .take(window)
+                .for_each(|hit| hit.measure(geo));
+        }
+        let planned = rerank::plan_batch(&staged.ranked, model.features(), &request.boosts, window);
+        let hits = &staged.ranked.hits[..planned.window];
+        let attrs = (!spec.attrs.is_empty()).then(|| rerank::project_attrs(hits, &spec.attrs));
+        let payloads = if spec.payloads {
+            let options = GetOptions {
+                attrs: AttrColumns::None,
+                vectors: false,
+                payload: true,
+                ..GetOptions::default()
+            };
+            let decoded = self.decoded();
+            let open = get::GetOpen {
+                store: tracings
+                    .and_then(<[Tracing<'_>]>::first)
+                    .map_or(&*self.query_store, |t| t.store),
+                namespace: &self.id,
+                dim: self.schema.dim,
+                budget,
+                policy: &self.read_policy,
+                decoded: decoded.as_ref(),
+                options: &options,
+            };
+            let ids: BTreeSet<String> = planned.ids.iter().cloned().collect();
+            let mut found =
+                get::run_wanted(&open, manifest, tail.get(), &get::Wanted::Ids(&ids)).await?;
+            Some(
+                planned
+                    .ids
+                    .iter()
+                    .map(|id| match found.remove(id) {
+                        Some(get::Found::Doc(record)) => record.payload,
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let batch = RerankBatch {
+            query: rerank::query_of(request, now, spec.query_text.as_deref()),
+            ids: planned.ids,
+            features: planned.features,
+            attrs,
+            payloads,
+        };
+        let matrix = tracings.is_some().then(|| trace::RerankMatrix {
+            features: model.features().iter().map(ToString::to_string).collect(),
+            ids: batch.ids.clone(),
+            values: (0..batch.features.rows())
+                .map(|row| batch.features.row(row).unwrap_or_default().to_vec())
+                .collect(),
+        });
+        let answer = model.rerank(&batch).await;
+        let (report, failure) = rerank::settle(
+            &mut staged.ranked,
+            model.name(),
+            planned.window,
+            spec.window,
+            answer,
+            spec.on_error,
+        )?;
+        staged.rank_trace.rerank = Some(trace::RerankRecord {
+            scored: report.scored as u64,
+            failure,
+            matrix,
+        });
+        let mut finished = finish::place_stage(request, metric, now, gathered, staged);
+        finished.rerank = Some(report);
+        Ok(finished)
     }
 
     /// The context around `hits`: group by parent, expand, fetch what the

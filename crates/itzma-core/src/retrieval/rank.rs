@@ -32,6 +32,22 @@ pub(crate) struct RankSpec<'a> {
     /// when a floor fails it.
     pub(crate) pinned: &'a BTreeSet<String>,
     pub(crate) explain: bool,
+    /// Keep each kept hit's [`Parts`] in [`Ranked::parts`], for a reranker's
+    /// feature matrix. Off, nothing extra is allocated.
+    pub(crate) keep_parts: bool,
+}
+
+/// What the ranking computed for one candidate, as a feature needs it: not
+/// the explanation, which is only built on request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Parts {
+    /// The fused (or the source's own) score, before the base is taken.
+    pub(crate) fused: Option<f32>,
+    /// The base relevance, `None` when the request is not scored.
+    pub(crate) base: Option<f32>,
+    /// One entry per boost, in request order: its term, or `None` for a
+    /// record that has no value in the boost's field (not zero).
+    pub(crate) contributions: Vec<Option<f32>>,
 }
 
 /// The candidates the stages kept and the ones they dropped.
@@ -39,6 +55,9 @@ pub(crate) struct RankSpec<'a> {
 pub(crate) struct Ranked {
     /// Best first.
     pub(crate) hits: Vec<SearchHit>,
+    /// With [`RankSpec::keep_parts`], one per entry of `hits`, in the same
+    /// order; empty otherwise.
+    pub(crate) parts: Vec<Parts>,
     /// Pinned candidates a floor failed, with everything computed for them.
     pub(crate) held: Vec<SearchHit>,
     /// Ids `min_base` dropped, pinned or not.
@@ -179,8 +198,9 @@ pub(crate) fn rank(
     };
     let bases = bases(&candidates, kind, fusion);
     let mut ranked = Ranked::default();
-    let mut kept: Vec<(f32, SearchHit)> = Vec::with_capacity(candidates.len());
+    let mut kept: Vec<(f32, SearchHit, Option<Parts>)> = Vec::with_capacity(candidates.len());
     for (candidate, base) in candidates.into_iter().zip(bases) {
+        let fused = candidate.score;
         let mut hit = candidate.hit;
         let mut total = base;
         let mut contributions = Vec::with_capacity(spec.boosts.len());
@@ -191,6 +211,14 @@ pub(crate) fn rank(
         }
         let final_score = total.map(|sum| sum as f32);
         hit.score = final_score;
+        let parts = spec.keep_parts.then(|| Parts {
+            fused: fused.map(|score| score as f32),
+            base: base.map(|b| b as f32),
+            contributions: contributions
+                .iter()
+                .map(|line| (line.input != ContributionInput::Missing).then_some(line.value))
+                .collect(),
+        });
         if spec.explain {
             hit.explanation = Some(Explanation {
                 base: BaseExplain {
@@ -199,6 +227,7 @@ pub(crate) fn rank(
                 },
                 contributions,
                 final_score,
+                reranked: None,
                 pinned: false,
             });
         }
@@ -217,7 +246,7 @@ pub(crate) fn rank(
             ranked.below_final.push(hit.id.clone());
         }
         if !(failed_base || failed_final) {
-            kept.push((final_score.unwrap_or(f32::NEG_INFINITY), hit));
+            kept.push((final_score.unwrap_or(f32::NEG_INFINITY), hit, parts));
         } else if spec.pinned.contains(&hit.id) {
             ranked.held.push(hit);
         }
@@ -225,7 +254,7 @@ pub(crate) fn rank(
     // Best rank breaks a tie by the sources that returned the record, as the
     // unscored order does; every other fusion goes by id.
     let by_sources = fusion.is_some_and(|fusion| fusion.best_rank);
-    kept.sort_by(|(a, hit_a), (b, hit_b)| {
+    kept.sort_by(|(a, hit_a, _), (b, hit_b, _)| {
         b.total_cmp(a)
             .then_with(|| {
                 if by_sources {
@@ -236,7 +265,10 @@ pub(crate) fn rank(
             })
             .then_with(|| hit_a.id.cmp(&hit_b.id))
     });
-    ranked.hits = kept.into_iter().map(|(_, hit)| hit).collect();
+    for (_, hit, parts) in kept {
+        ranked.hits.push(hit);
+        ranked.parts.extend(parts);
+    }
     ranked
 }
 
@@ -286,6 +318,7 @@ pub(crate) fn split_pins(
                     },
                     contributions: Vec::new(),
                     final_score: None,
+                    reranked: None,
                     pinned: false,
                 }),
             }
@@ -325,6 +358,18 @@ pub(crate) fn place_pins(
 /// A request with no base: the candidates in the order and with the scores
 /// fusion gave them, explained as such.
 fn unscored(candidates: Vec<Scored>, spec: &RankSpec<'_>) -> Ranked {
+    let parts = if spec.keep_parts {
+        candidates
+            .iter()
+            .map(|candidate| Parts {
+                fused: candidate.hit.score,
+                base: None,
+                contributions: Vec::new(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let hits = candidates
         .into_iter()
         .map(|candidate| {
@@ -337,6 +382,7 @@ fn unscored(candidates: Vec<Scored>, spec: &RankSpec<'_>) -> Ranked {
                     },
                     contributions: Vec::new(),
                     final_score: hit.score,
+                    reranked: None,
                     pinned: false,
                 });
             }
@@ -345,6 +391,7 @@ fn unscored(candidates: Vec<Scored>, spec: &RankSpec<'_>) -> Ranked {
         .collect();
     Ranked {
         hits,
+        parts,
         ..Ranked::default()
     }
 }
@@ -564,6 +611,7 @@ mod tests {
             now: 1_000_000,
             pinned,
             explain: true,
+            keep_parts: false,
         }
     }
 

@@ -131,6 +131,15 @@ class CursorExpired(ItzmaError):
     generation: int | None = None
 
 
+class RerankFailed(ItzmaError):
+    """The reranker failed or returned anything other than one finite score per candidate.
+
+    The request returned nothing. ``on_error="fallback"`` keeps the boosted order instead.
+    """
+
+    reason: str | None = None
+
+
 __all__ = [
     "BatchTooLarge",
     "ItzmaError",
@@ -147,5 +156,6 @@ __all__ = [
     "NamespaceExists",
     "NamespaceNotFound",
     "ReadBudgetExceeded",
+    "RerankFailed",
     "StoreError",
 ]

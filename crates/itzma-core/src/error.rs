@@ -139,6 +139,13 @@ pub enum ItzmaError {
         generation: u64,
     },
 
+    /// A reranker failed, or returned something other than exactly one finite
+    /// score per candidate it was given. Nothing is returned for the request,
+    /// unless it asked to fall back to the boosted order
+    /// ([`OnError::Fallback`](crate::OnError::Fallback)).
+    #[error("the reranker failed: {0}")]
+    RerankFailed(String),
+
     /// A process-wide setting was refused: for instance sizing the compute
     /// pools with [`configure_cpu`](crate::configure_cpu) after they started,
     /// or with zero threads.

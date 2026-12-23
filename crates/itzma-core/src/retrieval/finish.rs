@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::diversity::{self, Bound, Dropped, Window};
 use super::fuse::{ListedHit, SourceList};
-use super::rank::{self, RankSpec};
+use super::rank::{self, RankSpec, Ranked, Thresholded};
 use super::request::{SearchHit, SearchRequest};
 use super::trace::{DropReason, RankTrace};
 use crate::document::Metric;
@@ -51,15 +51,47 @@ pub(crate) struct Finished {
     /// The sources' lists after their thresholds.
     pub(crate) cut_lists: Vec<SourceList>,
     pub(crate) rank_trace: RankTrace,
+    /// What the rerank stage did, when the request had one.
+    pub(crate) rerank: Option<super::rerank::RerankReport>,
 }
 
-/// Rank `gathered` and cut the page.
-pub(crate) fn finish(
+/// What the ranking stages kept, before pins, diversity and the page.
+pub(crate) struct Staged {
+    pub(crate) ranked: Ranked,
+    pub(crate) rank_trace: RankTrace,
+    thresholded: Thresholded,
+    pinned: BTreeSet<String>,
+    cut_lists: Vec<SourceList>,
+}
+
+fn rank_spec<'a>(
+    request: &'a SearchRequest,
+    metric: Metric,
+    now: i64,
+    pinned: &'a BTreeSet<String>,
+    keep_parts: bool,
+) -> RankSpec<'a> {
+    RankSpec {
+        boosts: &request.boosts,
+        base: rank::resolve_base(request, metric),
+        min_base: request.min_base,
+        min_final: request.min_final,
+        now,
+        pinned,
+        explain: request.explain,
+        keep_parts,
+    }
+}
+
+/// Thresholds, fusion, base, boosts and floors: the candidates in order, with
+/// what a reranker's features need when `keep_parts` is set.
+pub(crate) fn rank_stage(
     request: &SearchRequest,
     metric: Metric,
     now: i64,
     gathered: &Gathered,
-) -> Finished {
+    keep_parts: bool,
+) -> Staged {
     let pins = &gathered.pins;
     let pinned: BTreeSet<String> = pins
         .found
@@ -70,15 +102,7 @@ pub(crate) fn finish(
     let mut cut_lists = gathered.lists.clone();
     let thresholded =
         rank::apply_source_thresholds(&mut cut_lists, &rank::thresholds(&request.sources), &pinned);
-    let spec = RankSpec {
-        boosts: &request.boosts,
-        base: rank::resolve_base(request, metric),
-        min_base: request.min_base,
-        min_final: request.min_final,
-        now,
-        pinned: &pinned,
-        explain: request.explain,
-    };
+    let spec = rank_spec(request, metric, now, &pinned, keep_parts);
     let fusion = rank::resolve_request(request);
     let ranked = rank::rank(&cut_lists, fusion.as_ref(), &spec);
     let rank_trace = RankTrace {
@@ -103,7 +127,35 @@ pub(crate) fn finish(
         expansions: Vec::new(),
         context: None,
         eligible: None,
+        rerank: None,
     };
+    Staged {
+        ranked,
+        thresholded,
+        pinned,
+        cut_lists,
+        rank_trace,
+    }
+}
+
+/// Pins, diversity and the page, on what [`rank_stage`] kept (and a model
+/// may have reordered).
+pub(crate) fn place_stage(
+    request: &SearchRequest,
+    metric: Metric,
+    now: i64,
+    gathered: &Gathered,
+    staged: Staged,
+) -> Finished {
+    let Staged {
+        ranked,
+        thresholded,
+        pinned,
+        cut_lists,
+        mut rank_trace,
+    } = staged;
+    let pins = &gathered.pins;
+    let spec = rank_spec(request, metric, now, &pinned, false);
     let (hits, group_counts, dropped) = match &request.diversity {
         None => {
             let page = rank::place_pins(
@@ -136,7 +188,6 @@ pub(crate) fn finish(
             (selection.hits, selection.group_counts, selection.dropped)
         }
     };
-    let mut rank_trace = rank_trace;
     rank_trace.diversity_dropped = dropped
         .into_iter()
         .map(|(id, why)| {
@@ -152,5 +203,17 @@ pub(crate) fn finish(
         group_counts,
         cut_lists,
         rank_trace,
+        rerank: None,
     }
+}
+
+/// Rank `gathered` and cut the page, without a model.
+pub(crate) fn finish(
+    request: &SearchRequest,
+    metric: Metric,
+    now: i64,
+    gathered: &Gathered,
+) -> Finished {
+    let staged = rank_stage(request, metric, now, gathered, false);
+    place_stage(request, metric, now, gathered, staged)
 }

@@ -11,9 +11,11 @@ pub(crate) mod facet;
 pub(crate) mod finish;
 pub(crate) mod fuse;
 pub(crate) mod get;
+pub(crate) mod linear;
 pub(crate) mod nearest;
 pub(crate) mod rank;
 mod request;
+pub(crate) mod rerank;
 pub(crate) mod tally_store;
 pub(crate) mod trace;
 
@@ -33,13 +35,18 @@ pub use diversity::{
 };
 pub use facet::{FacetCount, FacetResult, FacetScope, FacetSpec, MAX_FACET_LIMIT, MAX_FACETS};
 pub use get::{GetOptions, GetResult, LookupOptions, MAX_GET_IDS, MAX_LOOKUP_VALUES, Record};
+pub use linear::{LinearReranker, MissingRule};
 pub use request::{
     DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS,
     DenseSource, DepthPolicy, Fusion, GeoDistance, GeoNearestSource, LookupSource, MAX_SOURCES,
     NamedSource, SearchHit, SearchRequest, SearchResponse, SimilarSource, Snapshot, SourceMatch,
     SourceSpec, SparseSource, TraceLevel, source_depth,
 };
+pub use rerank::{
+    DEFAULT_RERANK_WINDOW, Feature, FeatureMatrix, MAX_RERANK_WINDOW, ModelHandle, OnError,
+    QueryVector, RerankBatch, RerankQuery, RerankReport, RerankSpec, Reranker,
+};
 pub use trace::{
-    DropReason, IndexLabel, SourceLabel, SourcePlan, SourceStop, SourceTrace, Stage, StageTrace,
-    Trace, TracedId, TracedIds,
+    DropReason, IndexLabel, RerankMatrix, SourceLabel, SourcePlan, SourceStop, SourceTrace, Stage,
+    StageTrace, Trace, TracedId, TracedIds,
 };

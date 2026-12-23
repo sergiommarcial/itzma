@@ -10,6 +10,66 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Added
+
+- Cursors. A search response carries `next` when a full page came back, and
+  `SearchRequest::cursor` (`cursor=` in Python) takes it with the same request
+  to get the following page. itzma keeps no history, so a cursor works only
+  while the namespace is unchanged: any write, delete, compaction or index
+  build ends it with `ItzmaError::CursorExpired` (`itzma.CursorExpired`,
+  carrying the generation). A cursor holds a SHA-256 digest of its request, so a
+  different request is `InvalidQuery`, and it names at most 10,000 positions.
+- Facets. `SearchRequest::facets` (`facets=[Facet(...)]` in Python) takes up to
+  eight facets and returns one `FacetResult` for each: the `limit` most frequent
+  values of an attribute, with `null`, `missing` and `other` counted apart. Each
+  result states its scope, `Eligible` (every live record that passes the
+  filter, by one scan of attributes), `Candidates` (the window the sources
+  returned) or `Page` (the returned hits). A number field takes bucket edges.
+  On segment format 3 an `Eligible` facet loads only its own column and the
+  filter's.
+- Similar items. `SourceSpec::Similar` (`Similar` in Python) returns the
+  records nearest to one already stored, by its default vector or a named
+  vector field, with the seed left out. An exhaustive request with it is
+  refused for now.
+- Nearest-first geographic search. `SourceSpec::GeoNearest`
+  (`SearchRequest::geo_nearest`, `GeoNearest` in Python) returns the eligible
+  records closest to a point, exactly, by distance in metres and then id. On
+  segment format 3 it reads blocks nearest first by the bounding box each
+  block already stores and stops when the next block cannot hold anything
+  closer. It fuses with other sources, pages by cursor and matches the
+  exhaustive search.
+- Reranking. `SearchRequest::rerank` hands the top `window` candidates (100 by
+  default, at most 1,000) of the boosted order to a model of yours, a
+  `Reranker`, as a matrix of named features: source scores and ranks, the fused
+  score, the base relevance, labelled boosts (`boost:<label>`), the distance to
+  a point and chosen attributes. The model returns one finite score per row and
+  nothing else, so it cannot add, drop or swap a record: the engine orders by
+  score then id, and pins and diversity run after it. A missing value reaches
+  the model as missing, never as zero. `OnError::Fallback` keeps the boosted
+  order and says so in `SearchResponse::rerank`; otherwise a failing model is
+  `ItzmaError::RerankFailed`. `LinearReranker` is a weighted sum with a rule
+  for each feature's missing values, fitted by you. A request without `rerank`
+  runs exactly as before. Expansion rounds and cursor pages each call the
+  model, and a cursor refuses another model or window. In Python,
+  `rerank=Rerank(model, window=..., on_error=...)` takes an object with
+  `features` and a `rerank` method, sync or `async`, on `search` and on each
+  `SearchQuery` of `search_batch`; a failure is `itzma.RerankFailed`.
+- Three examples that chart bytes and requests: `facet_cost` (an eligible facet
+  on segment format 3 against format 2), `geo_sweep` (nearest-first search
+  under five id schemes) and `rerank_cost` (a rerank window over distances,
+  ratings and texts). `rerank_eval` compares tuned boosts with a fitted linear
+  model on graded queries.
+
+### Compatibility
+
+- No format changes. WAL gate level 14 and the segment formats are the same, so
+  a namespace written by 0.7.0 opens in 0.6.x. The new request fields and
+  sources need 0.7.0 to be asked.
+- `SourceSpec`, `Stage` and `ItzmaError` are `#[non_exhaustive]`, so the new
+  variants (`Similar`, `GeoNearest`, a facet stage, `CursorExpired`,
+  `RerankFailed`, a rerank stage) do not break a `match` that has a wildcard
+  arm.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

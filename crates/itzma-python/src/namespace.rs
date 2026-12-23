@@ -25,6 +25,7 @@ use crate::convert::arrow::PyArrowStream;
 use crate::convert::docs::PyBatch;
 use crate::convert::layout::ArrowLayout;
 use crate::convert::vectors;
+use crate::rerank::PyReranker;
 use crate::results::{PyHits, PyRows};
 use crate::scan::{PyScanReader, ScanDriver};
 use crate::store::PyStore;
@@ -54,6 +55,58 @@ impl PyNamespace {
             Some(message) => Err(error::itzma_error(message)),
             None => Ok(self.inner.clone()),
         }
+    }
+
+    /// Give the request's rerank spec its model : a handle has no
+    /// JSON form, so the request carries the data and this attaches the
+    /// Python function. A spec with no model is refused by the core.
+    fn with_reranker(
+        &self,
+        mut request: SearchRequest,
+        reranker: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<SearchRequest> {
+        let Some(handle) = reranker else {
+            return Ok(request);
+        };
+        let spec = request.rerank.take().ok_or_else(|| {
+            error::input("search: a reranker was given with no rerank spec".into())
+        })?;
+        let model = PyReranker::of(handle, spec.attrs.clone(), self.layout.clone())?;
+        request.rerank = Some(spec.model(Arc::new(model)));
+        Ok(request)
+    }
+
+    /// The requests of a batch, each in the core's serde form, with the model
+    /// handle of each member that reranks (`rerankers` runs beside `requests`).
+    /// A member that does not parse, or whose model the core refuses, is that
+    /// slot's error, not the batch's.
+    fn parse_batch(
+        &self,
+        py: Python<'_>,
+        requests: &[String],
+        rerankers: Option<Vec<Option<Bound<'_, PyAny>>>>,
+    ) -> PyResult<Vec<Parsed>> {
+        let rerankers = rerankers.unwrap_or_else(|| requests.iter().map(|_| None).collect());
+        if rerankers.len() != requests.len() {
+            return Err(error::input(
+                "search_batch: one reranker slot per request".into(),
+            ));
+        }
+        Ok(requests
+            .iter()
+            .zip(&rerankers)
+            .map(|(request, reranker)| {
+                let request = parse_search(request)
+                    .map_err(|e| ("InvalidInput".to_string(), e.value(py).to_string()))?;
+                self.with_reranker(request, reranker.as_ref()).map_err(|e| {
+                    let kind = e
+                        .get_type(py)
+                        .name()
+                        .map_or_else(|_| "ItzmaError".to_string(), |name| name.to_string());
+                    (kind, e.value(py).to_string())
+                })
+            })
+            .collect())
     }
 
     /// What `scan` needs, gathered while the GIL is held.
@@ -706,41 +759,53 @@ impl PyNamespace {
         self.report_async(py, |ns| lookup_call(ns, field, values, o))
     }
 
-    #[pyo3(signature = (request, parents=None))]
+    #[pyo3(signature = (request, parents=None, reranker=None))]
     fn search(
         &self,
         py: Python<'_>,
         request: &str,
         parents: Option<&Bound<'_, PyNamespace>>,
+        reranker: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
         let ns = self.handle()?;
         let request = parse_search_with(request, parents)?;
+        let request = self.with_reranker(request, reranker)?;
         runtime::block_on(py, search_call(ns, request))
     }
 
-    #[pyo3(signature = (request, parents=None))]
+    #[pyo3(signature = (request, parents=None, reranker=None))]
     fn search_async<'py>(
         &self,
         py: Python<'py>,
         request: &str,
         parents: Option<&Bound<'py, PyNamespace>>,
+        reranker: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ns = self.handle()?;
         let request = parse_search_with(request, parents)?;
+        let request = self.with_reranker(request, reranker)?;
         runtime::spawn(py, search_call(ns, request))
     }
 
-    fn search_batch(&self, py: Python<'_>, requests: Vec<String>) -> PyResult<String> {
-        let parsed = parse_batch(py, &requests);
+    #[pyo3(signature = (requests, rerankers=None))]
+    fn search_batch(
+        &self,
+        py: Python<'_>,
+        requests: Vec<String>,
+        rerankers: Option<Vec<Option<Bound<'_, PyAny>>>>,
+    ) -> PyResult<String> {
+        let parsed = self.parse_batch(py, &requests, rerankers)?;
         self.report(py, |ns| batch_call(ns, parsed))
     }
 
+    #[pyo3(signature = (requests, rerankers=None))]
     fn search_batch_async<'py>(
         &self,
         py: Python<'py>,
         requests: Vec<String>,
+        rerankers: Option<Vec<Option<Bound<'py, PyAny>>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let parsed = parse_batch(py, &requests);
+        let parsed = self.parse_batch(py, &requests, rerankers)?;
         self.report_async(py, |ns| batch_call(ns, parsed))
     }
 
@@ -945,17 +1010,6 @@ fn parse_search_with(
 /// One request of a batch, parsed, or the exception class and message of the
 /// member that did not parse.
 type Parsed = Result<SearchRequest, (String, String)>;
-
-/// The requests of a batch, each in the core's serde form. A member that does
-/// not parse is that slot's error, not the batch's.
-fn parse_batch(py: Python<'_>, requests: &[String]) -> Vec<Parsed> {
-    requests
-        .iter()
-        .map(|request| {
-            parse_search(request).map_err(|e| ("InvalidInput".to_string(), e.value(py).to_string()))
-        })
-        .collect()
-}
 
 /// A batch's answers as JSON, one entry per request: `{"ok": response}`, or
 /// `{"error": {"kind", "message"}}` naming the `itzma.exceptions` class, so

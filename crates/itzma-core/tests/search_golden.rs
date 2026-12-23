@@ -5,9 +5,9 @@ use std::sync::Arc;
 use itzma_core::geo::GeoPoint;
 use itzma_core::{
     AttrSchema, AttrType, Budget, ChunkIds, ContextAssembly, DenseSource, Diversity, Document,
-    FacetScope, FacetSpec, Fusion, GroupBy, Metric, NamedSource, Namespace, ParentSource,
-    Predicate, Schema, SearchRequest, SimilarSource, SourceSpec, SparseSource, TextCompare,
-    VectorField,
+    FacetScope, FacetSpec, Feature, Fusion, GroupBy, LinearReranker, Metric, NamedSource,
+    Namespace, ParentSource, Predicate, RerankSpec, Schema, SearchRequest, SimilarSource,
+    SourceSpec, SparseSource, TextCompare, VectorField,
 };
 use object_store::memory::InMemory;
 
@@ -22,6 +22,9 @@ const EXPECTED_BATCH_NAMED: u64 = 0x940a7fdf885272ed;
 /// The digest of the navigation answers below (cursor pages, facets, nearest
 /// and similar records), over a catalogue of their own.
 const EXPECTED_NAVIGATION: u64 = 0x19e2370fea6758d2;
+
+/// The digest of the rerank answers below, over a catalogue of their own.
+const EXPECTED_RERANK: u64 = 0x9b67c06c82b0ee7c;
 
 fn digest_of(value: &impl serde::Serialize) -> u64 {
     serde_json::to_vec(value)
@@ -389,6 +392,104 @@ async fn navigation_answers_have_stable_pages_facets_nearest_and_similar() {
     let digest = digest_of(&answers);
     assert_eq!(
         digest, EXPECTED_NAVIGATION,
+        "digest {digest:#018x}, answers {answers:?}"
+    );
+}
+
+/// Twelve records on a line, `n / 4` from the origin, with a rating each. A
+/// model that scores `rating - distance / 2` moves the highly rated ones up.
+#[tokio::test]
+async fn rerank_answers_have_stable_order_scores_and_reports() {
+    let schema =
+        Schema::new(2, Metric::L2).with_attrs(AttrSchema::new().field("rating", AttrType::Number));
+    let ns = Namespace::create(Arc::new(InMemory::new()), "rerank-golden", schema)
+        .await
+        .unwrap();
+    let ratings = [1, 5, 1, 4, 2, 5, 3, 1, 5, 2, 4, 1];
+    let docs: Vec<Document> = ratings
+        .iter()
+        .enumerate()
+        .map(|(n, rating)| Document {
+            id: format!("n{n:02}"),
+            vector: vec![n as f32 / 4.0, 0.0],
+            attrs: Some(serde_json::json!({ "rating": rating })),
+            sparse: None,
+            payload: None,
+            named: Default::default(),
+        })
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&Default::default()).await.unwrap();
+
+    let model = Arc::new(
+        LinearReranker::new(
+            "golden",
+            0.0,
+            vec![
+                "source_raw:0".parse::<Feature>().unwrap(),
+                "attr:rating".parse::<Feature>().unwrap(),
+            ],
+            [
+                ("source_raw:0".parse().unwrap(), -0.5),
+                ("attr:rating".parse().unwrap(), 1.0),
+            ]
+            .into(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let ask = |top_k: usize, window: usize| {
+        SearchRequest::dense(vec![0.0, 0.0], top_k).rerank_with(
+            RerankSpec::with_model(model.clone())
+                .window(window)
+                .attrs(vec!["rating".into()]),
+        )
+    };
+    let ids = |response: &itzma_core::SearchResponse| -> Vec<String> {
+        response.hits.iter().map(|hit| hit.id.clone()).collect()
+    };
+
+    // The best eight by distance, reordered by `rating - distance / 2`:
+    // n01 4.97, n05 4.22, n03 3.72, n06 1.88, n04 1.5, n00 1, n02 0.88, n07 -0.53.
+    let wide = ns.search(&ask(8, 8)).await.unwrap();
+    assert_eq!(
+        ids(&wide),
+        ["n01", "n05", "n03", "n06", "n04", "n00", "n02", "n07"],
+    );
+    // A window of four sees only n00 to n03, so n05 never gets in.
+    let narrow = ns.search(&ask(4, 4)).await.unwrap();
+    assert_eq!(ids(&narrow), ["n01", "n03", "n00", "n02"]);
+    let plain = ns
+        .search(&SearchRequest::dense(vec![0.0, 0.0], 5))
+        .await
+        .unwrap();
+    assert_eq!(ids(&plain), ["n00", "n01", "n02", "n03", "n04"]);
+
+    let report = |response: &itzma_core::SearchResponse| {
+        response
+            .rerank
+            .as_ref()
+            .map(|r| (r.name.clone(), r.window, r.scored, r.fell_back))
+    };
+    assert_eq!(report(&wide), Some(("golden".into(), 8, 8, false)));
+    assert_eq!(report(&narrow), Some(("golden".into(), 4, 4, false)));
+
+    let summarize = |response: &itzma_core::SearchResponse| {
+        response
+            .hits
+            .iter()
+            .map(|hit| (hit.id.clone(), hit.score.map(f32::to_bits)))
+            .collect::<Vec<_>>()
+    };
+    let answers = (
+        summarize(&wide),
+        report(&wide),
+        summarize(&narrow),
+        report(&narrow),
+    );
+    let digest = digest_of(&answers);
+    assert_eq!(
+        digest, EXPECTED_RERANK,
         "digest {digest:#018x}, answers {answers:?}"
     );
 }

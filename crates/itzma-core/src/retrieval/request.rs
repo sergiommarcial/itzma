@@ -7,6 +7,7 @@ use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentS
 use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
 use super::facet::{FacetResult, FacetSpec};
+use super::rerank::{Feature, MAX_RERANK_WINDOW, RerankSpec};
 use crate::document::{Schema, SparseVector, validate_id};
 use crate::error::{ItzmaError, Result};
 use crate::predicate::{self, Predicate};
@@ -187,6 +188,11 @@ pub struct SearchRequest {
     /// that response; otherwise the search fails with `CursorExpired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
+    /// Hand the best candidates to a model that reorders them, after boosts
+    /// and floors and before pins and diversity. `None` is the order boosts
+    /// give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<RerankSpec>,
     /// Counts of attribute values to return beside the hits, each stating
     /// what it counts. At most [`MAX_FACETS`](super::MAX_FACETS).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -273,6 +279,7 @@ impl SearchRequest {
             diversity: None,
             assembly: None,
             cursor: None,
+            rerank: None,
             facets: Vec::new(),
             skip: 0,
         }
@@ -461,6 +468,19 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn rerank(mut self, rerank: Option<RerankSpec>) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Rerank with `spec`: [`rerank`](Self::rerank) set to `Some(spec)`.
+    #[must_use]
+    pub fn rerank_with(self, spec: RerankSpec) -> Self {
+        self.rerank(Some(spec))
+    }
+
     /// Set [`assembly`](Self::assembly).
     #[must_use]
     pub fn assembly(mut self, assembly: Option<ContextAssembly>) -> Self {
@@ -497,6 +517,9 @@ impl SearchRequest {
             || self.base.is_some()
             || self.min_base.is_some()
             || self.min_final.is_some()
+            // A model needs the base relevance and the boosts' terms, and
+            // its score replaces the final one.
+            || self.rerank.is_some()
     }
 
     /// Whether the page is kept diverse, and so needs candidates
@@ -513,6 +536,7 @@ impl SearchRequest {
         self.scored()
             || self.is_diverse()
             || self.assembly.is_some()
+            || self.rerank.is_some()
             || !self.facets.is_empty()
             || !self.pins.is_empty()
             || self.explain
@@ -613,6 +637,7 @@ impl SearchRequest {
         self.check_diversity(schema)?;
         self.check_assembly(schema)?;
         self.check_navigation(schema)?;
+        self.check_rerank(schema)?;
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -737,6 +762,111 @@ impl SearchRequest {
 }
 
 impl SearchRequest {
+    /// The reranker, its window and the features it asks for,
+    /// before any read: a model is never fed a column the request cannot fill.
+    fn check_rerank(&self, schema: &Schema) -> Result<()> {
+        let Some(spec) = &self.rerank else {
+            return Ok(());
+        };
+        let Some(model) = spec.handle() else {
+            return Err(ItzmaError::InvalidQuery(
+                "a reranker needs a model (RerankSpec::with_model)",
+            ));
+        };
+        if spec.window == 0 || spec.window > MAX_RERANK_WINDOW {
+            return Err(ItzmaError::InvalidQuery(
+                "a rerank window is 1 to 1,000 candidates",
+            ));
+        }
+        if spec.window < self.top_k {
+            return Err(ItzmaError::InvalidQuery(
+                "a rerank window must hold at least the page (top_k)",
+            ));
+        }
+        if !spec.attrs.is_empty() {
+            if schema.attrs.is_free_form() {
+                return Err(ItzmaError::InvalidQuery(
+                    "this namespace has no attribute schema, so there are no fields to hand a reranker",
+                ));
+            }
+            for field in &spec.attrs {
+                if schema.attrs.get(field).is_none() {
+                    return Err(ItzmaError::UnknownAttr {
+                        field: field.clone(),
+                    });
+                }
+            }
+        }
+        let features = model.features();
+        for (at, feature) in features.iter().enumerate() {
+            if features[..at].contains(feature) {
+                return Err(ItzmaError::InvalidQuery(
+                    "a reranker declares each feature once",
+                ));
+            }
+            self.check_feature(feature, schema)?;
+        }
+        Ok(())
+    }
+
+    fn check_feature(&self, feature: &Feature, schema: &Schema) -> Result<()> {
+        match feature {
+            Feature::SourceRaw(at) | Feature::SourceRank(at) => {
+                if *at >= self.sources.len() {
+                    return Err(ItzmaError::InvalidQuery(
+                        "a source feature names a source the request does not have",
+                    ));
+                }
+            }
+            Feature::FusedScore => {
+                if !self.fused() {
+                    return Err(ItzmaError::InvalidQuery(
+                        "fused_score needs a fused request (several sources or a fusion)",
+                    ));
+                }
+            }
+            Feature::BaseRelevance => {}
+            Feature::BoostContribution(label) => {
+                let named = self
+                    .boosts
+                    .iter()
+                    .filter(|boost| boost.label() == Some(label.as_str()))
+                    .count();
+                if named != 1 {
+                    return Err(ItzmaError::InvalidQuery(
+                        "a boost feature must name exactly one labelled boost of the request",
+                    ));
+                }
+            }
+            Feature::GeoDistance => {
+                if self.geo_distance.is_none() {
+                    return Err(ItzmaError::InvalidQuery(
+                        "geo_distance needs the request's geo_distance origin",
+                    ));
+                }
+            }
+            Feature::Attr(field) => {
+                let ty = schema
+                    .attrs
+                    .get(field)
+                    .ok_or_else(|| ItzmaError::UnknownAttr {
+                        field: field.clone(),
+                    })?;
+                if !matches!(
+                    ty,
+                    crate::attrs::AttrType::Number | crate::attrs::AttrType::Bool
+                ) {
+                    return Err(ItzmaError::AttrTypeMismatch {
+                        field: field.clone(),
+                        expected: "number or bool",
+                        found: ty.name(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The context assembly's fields, before any read.
     fn check_assembly(&self, schema: &Schema) -> Result<()> {
         let Some(assembly) = &self.assembly else {
@@ -1672,6 +1802,9 @@ pub struct SearchResponse {
     /// counted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facets: Vec<FacetResult>,
+    /// What the rerank stage did, when the request has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<super::rerank::RerankReport>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1887,6 +2020,7 @@ mod tests {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         };
         let mut request = SearchRequest::dense(vec![1.0, 0.0], 1);
         request.stamp_labels(&mut response);
@@ -1897,6 +2031,209 @@ mod tests {
             response.hits[0].sources[0].label.as_deref(),
             Some("question")
         );
+    }
+
+    fn model(features: Vec<Feature>) -> std::sync::Arc<dyn super::super::rerank::Reranker> {
+        use super::super::rerank::{RerankBatch, Reranker};
+        struct Fixed(Vec<Feature>);
+        impl Reranker for Fixed {
+            fn rerank<'a>(
+                &'a self,
+                batch: &'a RerankBatch,
+            ) -> futures::future::BoxFuture<'a, Result<Vec<f32>>> {
+                Box::pin(async move { Ok(vec![0.0; batch.ids.len()]) })
+            }
+            fn features(&self) -> &[Feature] {
+                &self.0
+            }
+            fn name(&self) -> &str {
+                "fixed"
+            }
+        }
+        std::sync::Arc::new(Fixed(features))
+    }
+
+    fn reranked(features: Vec<Feature>) -> SearchRequest {
+        SearchRequest::dense(vec![1.0, 0.0], 3).rerank_with(RerankSpec::with_model(model(features)))
+    }
+
+    fn rerank_schema() -> Schema {
+        use crate::attrs::{AttrSchema, AttrType};
+        Schema::new(2, Metric::L2).with_attrs(
+            AttrSchema::new()
+                .field("price", AttrType::Number)
+                .field("open", AttrType::Bool)
+                .field("name", AttrType::Text)
+                .field("loc", AttrType::GeoPoint),
+        )
+    }
+
+    #[test]
+    fn a_request_without_rerank_serializes_as_before_and_a_reranked_one_is_ranked() {
+        let plain = SearchRequest::dense(vec![1.0, 0.0], 3);
+        assert!(
+            !serde_json::to_value(&plain)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("rerank")
+        );
+        assert!(!plain.ranked());
+        assert!(reranked(vec![]).ranked());
+    }
+
+    #[test]
+    fn a_rerank_with_no_model_is_refused_before_any_read() {
+        let from_json: SearchRequest = serde_json::from_value(serde_json::json!({
+            "top_k": 3,
+            "sources": [{"dense": {"vector": [1.0, 0.0]}}],
+            "rerank": {"window": 10},
+        }))
+        .unwrap();
+        assert!(from_json.rerank.is_some());
+        assert!(matches!(
+            from_json.check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+        assert!(reranked(vec![]).check(&schema()).is_ok());
+    }
+
+    #[test]
+    fn the_window_is_one_to_a_thousand_and_holds_the_page() {
+        let with = |window: usize, top_k: usize| {
+            let mut request = reranked(vec![]);
+            request.top_k = top_k;
+            request.rerank = request.rerank.map(|spec| spec.window(window));
+            request.check(&schema())
+        };
+        assert!(with(3, 3).is_ok());
+        assert!(with(1_000, 3).is_ok());
+        assert!(with(1_000, 1_000).is_ok());
+        for (window, top_k) in [(0, 0), (2, 3), (1_001, 3), (usize::MAX, 3)] {
+            assert!(
+                matches!(with(window, top_k), Err(ItzmaError::InvalidQuery(_))),
+                "window {window} top_k {top_k}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_feature_names_a_source_the_request_has() {
+        for feature in [Feature::SourceRaw(0), Feature::SourceRank(0)] {
+            assert!(reranked(vec![feature]).check(&schema()).is_ok());
+        }
+        for feature in [Feature::SourceRaw(1), Feature::SourceRank(7)] {
+            assert!(matches!(
+                reranked(vec![feature]).check(&schema()),
+                Err(ItzmaError::InvalidQuery(_))
+            ));
+        }
+        let two = reranked(vec![Feature::SourceRaw(1)])
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0, 1.0])));
+        assert!(two.check(&schema()).is_ok());
+    }
+
+    #[test]
+    fn fused_score_needs_a_fused_request() {
+        assert!(matches!(
+            reranked(vec![Feature::FusedScore]).check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+        let fused = reranked(vec![Feature::FusedScore])
+            .source(SourceSpec::Dense(DenseSource::new(vec![0.0, 1.0])));
+        assert!(fused.check(&schema()).is_ok());
+        let rrf = reranked(vec![Feature::FusedScore]).fusion(Some(Fusion::rrf()));
+        assert!(rrf.check(&schema()).is_ok());
+        assert!(
+            reranked(vec![Feature::BaseRelevance])
+                .check(&schema())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_boost_feature_names_exactly_one_labelled_boost() {
+        let boost = |label: Option<&str>| Boost::Match {
+            predicate: Predicate::is_true("open"),
+            weight: 0.1,
+            label: label.map(str::to_owned),
+        };
+        let with = |boosts: Vec<Boost>, wanted: &str| {
+            let mut request = reranked(vec![Feature::BoostContribution(wanted.into())]);
+            request.boosts = boosts;
+            request.check(&rerank_schema())
+        };
+        assert!(with(vec![boost(Some("open"))], "open").is_ok());
+        assert!(with(vec![boost(Some("a")), boost(Some("open"))], "open").is_ok());
+        for (boosts, wanted) in [
+            (vec![], "open"),
+            (vec![boost(None)], "match"),
+            (vec![boost(Some("a"))], "open"),
+            (vec![boost(Some("open")), boost(Some("open"))], "open"),
+        ] {
+            assert!(
+                matches!(with(boosts, wanted), Err(ItzmaError::InvalidQuery(_))),
+                "{wanted}"
+            );
+        }
+    }
+
+    #[test]
+    fn geo_distance_needs_the_requests_origin() {
+        let origin = crate::geo::GeoPoint::new(10.0, 20.0).unwrap();
+        assert!(matches!(
+            reranked(vec![Feature::GeoDistance]).check(&rerank_schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+        let with_origin = reranked(vec![Feature::GeoDistance])
+            .geo_distance(Some(GeoDistance::new("loc", origin)));
+        assert!(with_origin.check(&rerank_schema()).is_ok());
+    }
+
+    #[test]
+    fn an_attribute_feature_is_a_declared_number_or_bool() {
+        let on = |field: &str| reranked(vec![Feature::Attr(field.into())]).check(&rerank_schema());
+        assert!(on("price").is_ok());
+        assert!(on("open").is_ok());
+        assert!(matches!(on("nope"), Err(ItzmaError::UnknownAttr { .. })));
+        for field in ["name", "loc"] {
+            assert!(
+                matches!(on(field), Err(ItzmaError::AttrTypeMismatch { .. })),
+                "{field}"
+            );
+        }
+        assert!(matches!(
+            reranked(vec![Feature::Attr("price".into())]).check(&schema()),
+            Err(ItzmaError::UnknownAttr { .. })
+        ));
+    }
+
+    #[test]
+    fn a_model_declares_each_feature_once() {
+        assert!(matches!(
+            reranked(vec![Feature::BaseRelevance, Feature::BaseRelevance]).check(&schema()),
+            Err(ItzmaError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn projected_attributes_are_declared_fields() {
+        let with = |attrs: Vec<&str>, schema: &Schema| {
+            let mut request = reranked(vec![]);
+            request.rerank = request
+                .rerank
+                .map(|spec| spec.attrs(attrs.into_iter().map(str::to_owned).collect()));
+            request.check(schema)
+        };
+        assert!(with(vec!["price", "name"], &rerank_schema()).is_ok());
+        assert!(matches!(
+            with(vec!["nope"], &rerank_schema()),
+            Err(ItzmaError::UnknownAttr { .. })
+        ));
+        assert!(matches!(
+            with(vec!["price"], &schema()),
+            Err(ItzmaError::InvalidQuery(_) | ItzmaError::UnknownAttr { .. })
+        ));
     }
 
     #[test]
@@ -2093,6 +2430,7 @@ mod tests {
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
+            rerank: None,
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
