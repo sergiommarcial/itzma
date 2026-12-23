@@ -447,6 +447,7 @@ async fn pass(
         predicate: o.options.filter.as_ref(),
         after: after.as_deref(),
         until: o.options.until.as_deref(),
+        project: None,
         mode: Mode::Forward {
             window_bytes: window_bytes(o.read_budget, manifest.live_segments.len() + 1),
         },

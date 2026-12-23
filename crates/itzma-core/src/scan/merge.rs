@@ -126,6 +126,11 @@ pub(crate) struct Open<'a> {
     /// what lies beyond.
     pub(crate) until: Option<&'a str>,
     pub(crate) mode: Mode,
+    /// On a page of a version 3 segment, the only attributes the caller will
+    /// read besides the predicate's: a row that passes carries just those
+    /// fields, rebuilt from their columns, and its attribute block is never
+    /// fetched. `None` reads whole rows.
+    pub(crate) project: Option<&'a [String]>,
     /// Open each segment's `sparse.bin`, for a scan that returns sparse
     /// vectors.
     pub(crate) with_sparse: bool,
@@ -275,6 +280,9 @@ pub(crate) struct SegmentSource<'a> {
 struct Evaluate<'a> {
     predicate: &'a Predicate,
     fields: Vec<usize>,
+    /// The positions of the predicate's columns and the projection's, when
+    /// the caller reads only those fields of a row that passes.
+    project: Option<Vec<usize>>,
     passes: Arc<Mutex<Passes>>,
 }
 
@@ -327,8 +335,35 @@ impl Source<'_> {
                     let entries = match (&s.candidates, verdict, &s.evaluate) {
                         (_, Some(Tri::Never), _) => pruned_block(&s.segment, &[], block).await?,
                         (candidates, Some(Tri::Maybe), Some(evaluate)) => {
-                            evaluated_block(&s.segment, evaluate, candidates.as_deref(), block)
-                                .await?
+                            evaluated_block(
+                                &s.segment,
+                                evaluate,
+                                candidates.as_deref(),
+                                block,
+                                false,
+                            )
+                            .await?
+                        }
+                        // A block every row of which passes still has its
+                        // projected columns read, in place of its attribute
+                        // block.
+                        (
+                            candidates,
+                            Some(Tri::Always),
+                            Some(
+                                evaluate @ Evaluate {
+                                    project: Some(_), ..
+                                },
+                            ),
+                        ) => {
+                            evaluated_block(
+                                &s.segment,
+                                evaluate,
+                                candidates.as_deref(),
+                                block,
+                                true,
+                            )
+                            .await?
                         }
                         (None, ..) => s
                             .segment
@@ -501,6 +536,9 @@ pub(crate) struct Merge<'a> {
     sources: Vec<Source<'a>>,
     heads: NewestWins<String>,
     until: Option<String>,
+    /// Newest copies that were proven not to match without being read, so
+    /// they never came out as winners but are live records all the same.
+    skipped: u64,
 }
 
 impl<'a> Merge<'a> {
@@ -532,9 +570,17 @@ impl<'a> Merge<'a> {
             heads: NewestWins::with_capacity(sources.len()),
             sources,
             until: open.until.map(str::to_owned),
+            skipped: 0,
         };
         merge.push_heads();
         Ok(merge)
+    }
+
+    /// How many newest copies the merge passed over so far as
+    /// [`Body::NonMatchingDoc`]: live records a page-mode merge never
+    /// returns as winners.
+    pub(crate) fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// A merge over sources already filled.
@@ -544,6 +590,7 @@ impl<'a> Merge<'a> {
             heads: NewestWins::with_capacity(sources.len()),
             sources,
             until: None,
+            skipped: 0,
         };
         merge.push_heads();
         merge
@@ -592,18 +639,24 @@ impl<'a> Merge<'a> {
             while let Some(older) = self.heads.pop_older(&id) {
                 self.take(older).await?;
             }
-            if let Some(Entry {
-                id,
-                body: Body::Doc(attrs),
-                row,
-            }) = entry
-            {
-                return Ok(Some(Winner {
-                    source: winner,
+            match entry {
+                Some(Entry {
                     id,
-                    attrs,
+                    body: Body::Doc(attrs),
                     row,
-                }));
+                }) => {
+                    return Ok(Some(Winner {
+                        source: winner,
+                        id,
+                        attrs,
+                        row,
+                    }));
+                }
+                Some(Entry {
+                    body: Body::NonMatchingDoc,
+                    ..
+                }) => self.skipped += 1,
+                _ => {}
             }
         }
     }
@@ -635,7 +688,8 @@ impl<'a> Merge<'a> {
                         row: entry.row,
                     }));
                 }
-                Body::NonMatchingDoc | Body::Tombstone => {}
+                Body::NonMatchingDoc => self.skipped += 1,
+                Body::Tombstone => {}
             }
         }
     }
@@ -742,6 +796,11 @@ async fn open_sources<'a>(open: &Open<'a>, ids: &'a [String]) -> Result<Vec<Sour
                 segment.field_positions(names).map(|fields| Evaluate {
                     predicate,
                     fields,
+                    project: open.project.and_then(|names| {
+                        let mut all: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                        predicate.fields_into(&mut all);
+                        segment.field_positions(all)
+                    }),
                     passes: Arc::clone(&passes),
                 })
             });
@@ -850,18 +909,20 @@ fn entries_of(
 /// that match (among `candidates`, if an index narrowed them) get their
 /// attributes read whole, and every other row is `NonMatchingDoc`. A block no
 /// row of which matches costs its ids and those columns, not its attribute
-/// block.
+/// block. With a projection (`evaluate.project`) a matching row is rebuilt
+/// from the projected columns and no attribute block is read at all; `always`
+/// says the zone maps already passed every row.
 async fn evaluated_block(
     segment: &RangedSegment<'_>,
     evaluate: &Evaluate<'_>,
     candidates: Option<&[u32]>,
     block: usize,
+    always: bool,
 ) -> Result<Vec<Entry>> {
     let first = first_row(block);
-    let (ids, columns) = futures::try_join!(
-        segment.id_block(block),
-        segment.columns_of(block, &evaluate.fields)
-    )?;
+    let load = evaluate.project.as_deref().unwrap_or(&evaluate.fields);
+    let (ids, columns) =
+        futures::try_join!(segment.id_block(block), segment.columns_of(block, load))?;
     if ids.len() != columns.rows() {
         return Err(segment.corrupt("an id block and its attribute block differ in length"));
     }
@@ -877,9 +938,28 @@ async fn evaluated_block(
             within
         }
     };
-    let hits = evaluate
-        .predicate
-        .on_columns_planned(&columns, &within, &evaluate.passes);
+    let hits = if always {
+        within
+    } else {
+        evaluate
+            .predicate
+            .on_columns_planned(&columns, &within, &evaluate.passes)
+    };
+    if let Some(project) = &evaluate.project {
+        return Ok(ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| Entry {
+                id,
+                body: if hits.get(i) {
+                    Body::Doc(Attrs::Parsed(Some(columns.fields_row(i, project))))
+                } else {
+                    Body::NonMatchingDoc
+                },
+                row: Some(first + i as u32),
+            })
+            .collect());
+    }
     let wanted: Vec<u32> = (0..ids.len())
         .filter(|&i| hits.get(i))
         .map(|i| first + i as u32)
@@ -1155,6 +1235,7 @@ mod tests {
             predicate: None,
             after,
             until: None,
+            project: None,
             mode,
             with_sparse: false,
         };

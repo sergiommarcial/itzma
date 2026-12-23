@@ -3499,6 +3499,7 @@ impl Namespace {
             predicate: None,
             after: None,
             until: None,
+            project: None,
             mode: scan::merge::Mode::Forward {
                 window_bytes: scan::merge::window_bytes(
                     self.read_budget,
@@ -3653,6 +3654,7 @@ impl Namespace {
                 predicate: None,
                 after: None,
                 until: None,
+                project: None,
                 mode: scan::merge::Mode::Forward {
                     window_bytes: scan::merge::window_bytes(
                         self.read_budget,
@@ -3957,6 +3959,7 @@ impl Namespace {
                 decoded: decoded.as_ref(),
                 attr_indexes: &plan.manifest.attr_indexes,
                 attrs: &self.schema.attrs,
+                project: None,
             };
             let reader = self.reader(&budget);
             let tail = self.views.tail(&reader, &plan);

@@ -841,6 +841,30 @@ impl ColumnBlock {
         Some(Value::Object(map))
     }
 
+    /// Row `i` as an object of the fields at `wanted` alone: each one the row
+    /// has, `null` where not valued. A column that was not loaded has nothing
+    /// present, so it is left out; whether the row had an object at all is
+    /// not asked, since a facet or filter reads a missing object and an empty
+    /// one the same way.
+    pub(crate) fn fields_row(&self, i: usize, wanted: &[usize]) -> Value {
+        let mut map = Map::new();
+        for &at in wanted {
+            let (Some(field), Some(column)) = (self.fields.get(at), self.columns.get(at)) else {
+                continue;
+            };
+            if !column.present.get(i) {
+                continue;
+            }
+            let value = if column.valued.get(i) {
+                column.value(i)
+            } else {
+                Value::Null
+            };
+            map.insert(field.name.clone(), value);
+        }
+        Value::Object(map)
+    }
+
     /// Bytes the block keeps alive, for the decoded cache.
     pub(crate) fn weight(&self) -> u64 {
         let texts = |t: &Texts| match t {
@@ -1319,5 +1343,29 @@ mod tests {
             let got = reason(ColumnBlock::decode("t", fields, &bytes, rows).unwrap_err());
             assert!(got.contains(want), "{want:?} not in {got:?}");
         }
+    }
+
+    #[test]
+    fn a_projected_row_holds_only_the_fields_asked_for() {
+        let fields = every_type();
+        let rows: Vec<Option<Value>> = vec![
+            Some(json!({"n": 3, "s": "x", "b": true})),
+            Some(json!({"n": null, "b": false})),
+            None,
+        ];
+        let whole = ColumnBlock::from_rows(&fields, &rows).unwrap();
+        let at = |name: &str| fields.iter().position(|f| f.name == name).unwrap();
+        let (n, s) = (at("n"), at("s"));
+        assert_eq!(whole.fields_row(0, &[n]), json!({"n": 3}));
+        assert_eq!(whole.fields_row(0, &[n, s]), json!({"n": 3, "s": "x"}));
+        assert_eq!(whole.fields_row(1, &[n, s]), json!({"n": null}));
+        assert_eq!(whole.fields_row(2, &[n, s]), json!({}));
+
+        let mut bytes = Vec::new();
+        let ranges = whole.encode(&mut bytes);
+        let (from, len) = ranges[n];
+        let part = (n, &bytes[from as usize..(from + len) as usize]);
+        let picked = ColumnBlock::project("t", &fields, rows.len(), &[part]).unwrap();
+        assert_eq!(picked.fields_row(0, &[n, s]), json!({"n": 3}));
     }
 }
