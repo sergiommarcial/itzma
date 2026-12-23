@@ -48,6 +48,7 @@ It is a library that runs in your process. Open a namespace, and S3 (or a local 
 - Facets: counts of an attribute's values, over every eligible record, the window the sources returned, or the page.
 - Similar items: the records nearest to one already stored.
 - Nearest-first geographic search: the eligible records closest to a point, exact.
+- Reranking: hand the best candidates and a table of named features to a model of your own, which can only reorder them.
 - Upserts and deletes go in batches, and many writers can send them at once. Idempotency keys are optional.
 - S3 (and anything else `object_store` supports), local disk and in-memory stores.
 - Compaction, garbage collection and manifest recovery.
@@ -265,6 +266,52 @@ selected first and count toward these constraints.
 When diversity leaves a page short, the search can double source depths
 within the same snapshot and read budget. The response reports expansion
 rounds, group counts, and the bound that stopped a short page.
+
+## Reranking
+
+`SearchRequest::rerank_with(RerankSpec)` (`rerank=Rerank(model, ...)` in Python)
+hands the best `window` candidates (100 by default, at most 1,000, at least
+`top_k`) to a model of yours, once the sources, fusion, boosts and floors have
+run and before pins and diversity. The model is a `Reranker`: it names the
+`features` it wants and returns one finite score per candidate, in the order it
+was given. It cannot add, drop or swap a record. The engine orders the window by
+score, then id, and what is past the window keeps its place.
+
+A feature is a string: `source_raw:<n>` and `source_rank:<n>` (what source `n`
+gave the record), `fused_score`, `base_relevance`, `boost:<label>` (a labelled
+boost's term), `geo_distance` and `attr:<field>`. A value a record does not have
+reaches the model as missing, never as 0. The spec can also ask for chosen
+attributes or each candidate's payload, and gives a `query_text` for a model
+that reads text. `LinearReranker` is a weighted sum you fit yourself, with a rule
+for each feature's missing values. With weight 1 on `base_relevance` and every
+boost it reproduces the boosted order.
+
+```python
+class ByRating:
+    features = ["source_raw:0", "attr:rating"]
+
+    def rerank(self, batch):
+        return batch.values @ [-0.5, 1.0]  # one row per candidate, one column per feature
+
+hits = ns.search(Dense(query), 10, rerank=Rerank(ByRating(), window=50, attrs=["rating"])).hits
+```
+
+A model that fails, or returns a wrong length or a value that is not finite,
+makes the request `RerankFailed` and returns nothing; `OnError::Fallback`
+(`on_error="fallback"`) keeps the boosted order instead, and
+`SearchResponse::rerank` says which happened, with the model's name, the window
+and how many candidates it scored. The model must give the same answer for the
+same batch: an expansion round and a cursor page each call it again, and a
+cursor refuses another model or window. A request without `rerank` runs as it
+always did.
+
+A model sees only what it is handed, so reading more costs more. The example
+`rerank_cost` runs 20 queries over 50,000 records with a rating and a text of
+about 250 bytes each. A model over the distance alone changed nothing and read what the
+plain search read, 48.4 MB in 60 requests. One that weighed the ratings read the
+same, because the scan had the attributes already, and lifted the mean NDCG@10
+against the dataset's grades from 0.39 to 0.82. Handing it the 50 best texts
+too took 764 requests and 53.1 MB.
 
 ## Record lookup and geographic filters
 
@@ -607,6 +654,7 @@ Every fallible call returns `itzma_core::Result<T>` with `ItzmaError`, which is 
 | `KeyConflict` | a keyed retry found its key on a different batch |
 | `ReadBudgetExceeded` | a read past the handle's budget |
 | `CursorExpired` | a cursor's snapshot is no longer current; start again from the first page |
+| `RerankFailed` | the reranker failed or answered anything but one finite score per candidate; use `OnError::Fallback` to keep the boosted order |
 | `WalFormatTooNew`, `SegmentFormatTooNew` | the namespace is at a level this build does not read; upgrade the build |
 | `WalFormatTooOld`, `SegmentFormatTooOld` | the call needs a higher level; run the matching `upgrade_*` |
 | `CorruptWal`, `CorruptSegment`, `CorruptIndex`, `CorruptSparseIndex`, `CorruptManifest` | an object is damaged or does not match; a query never falls back to a flat scan over a damaged index |
@@ -648,6 +696,7 @@ A store counts as supported when it passes the conformance suite in `crates/itzm
 - A cursor works only while the namespace is unchanged, and names at most 10,000 positions.
 - An `Eligible` facet scans every eligible record's attributes on each search.
 - An exhaustive search of a similar source is not built yet.
+- A rerank window holds at most 1,000 candidates and is called again for each expansion round and cursor page. A model is a callback of yours: itzma does not ship one that learns.
 - One batch is one object, at most 64 MiB.
 - A payload is at most 1 MiB.
 - A batch search holds at most 256 requests, and a schema at most 8 named vector fields.

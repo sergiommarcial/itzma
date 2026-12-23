@@ -1117,6 +1117,62 @@ def build_similar_seeds(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl", "seeds.json"), rows=len(rows))
 
 
+RERANK_DIM = 4
+RERANK_ROWS = {"small": 2_000, "full": 50_000}
+RERANK_QUERIES = {"small": 8, "full": 20}
+RERANK_CANDIDATES = 50
+RERANK_SCHEMA = {"rating": "number"}
+
+
+def build_rerank_grades(directory: Path, size: str, rng: random.Random) -> Built:
+    """Records with a rating and a text, and queries with a grade for each nearest record.
+
+    Every vector component is a multiple of 0.125, so squared L2 distances are
+    exact and ties fall to the id, as the engine's do. A record's grade is its
+    rating less two, from 0 to 3, so a model that weighs the rating beats the
+    plain nearest-first order. `queries.json` lists each query vector and, for
+    its `RERANK_CANDIDATES` nearest records, the feature columns a model is
+    fitted on (`distance`, `rating`) beside the `grade`. Records outside that
+    list have grade 0.
+    """
+    rows = []
+    for number in range(RERANK_ROWS[size]):
+        rating = 1 + rng.randrange(5)
+        rows.append(
+            {
+                "id": f"doc-{number:07d}",
+                "vector": [rng.randrange(-16, 17) / 8 for _ in range(RERANK_DIM)],
+                "attrs": {"rating": rating},
+                "payload": f"document {number} " + "lorem ipsum " * 20,
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    queries = []
+    for _ in range(RERANK_QUERIES[size]):
+        vector = [rng.randrange(-16, 17) / 8 for _ in range(RERANK_DIM)]
+        ranked = sorted(
+            (sum((a - b) ** 2 for a, b in zip(vector, row["vector"], strict=True)), row["id"], row)
+            for row in rows
+        )[:RERANK_CANDIDATES]
+        queries.append(
+            {
+                "vector": vector,
+                "candidates": [
+                    {
+                        "id": identifier,
+                        "distance": distance,
+                        "rating": row["attrs"]["rating"],
+                        "grade": row["attrs"]["rating"] - 2 if row["attrs"]["rating"] > 2 else 0,
+                    }
+                    for distance, identifier, row in ranked
+                ],
+            }
+        )
+    (directory / "queries.json").write_text(json.dumps(queries, indent=2, sort_keys=True) + "\n")
+    (directory / "schema.json").write_text(json.dumps(RERANK_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(files=("rows.jsonl", "queries.json", "schema.json"), rows=len(rows))
+
+
 GEO_SCHEMES = ("zorder", "lat_band", "cell_1deg", "city_major", "random")
 GEO_ROWS = {"small": 2_000, "full": 200_000}
 GEO_ORIGINS = {"small": 8, "full": 40}
@@ -1463,6 +1519,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_geo_nearest,
         shown_by="crates/itzma-core/examples/geo_sweep.rs",
         readme="Nearest-first geographic search",
+    ),
+    Dataset(
+        name="rerank-grades",
+        since="0.7.0",
+        summary="Records with a rating and a text, and queries whose nearest records carry a grade and the feature columns a model is fitted on, to see what a rerank window reads",
+        build=build_rerank_grades,
+        shown_by="crates/itzma-core/examples/rerank_cost.rs",
+        readme="Reranking",
     ),
 )
 

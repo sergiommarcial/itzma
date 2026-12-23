@@ -56,9 +56,11 @@ that section into the version's notes.
   `rerank=Rerank(model, window=..., on_error=...)` takes an object with
   `features` and a `rerank` method, sync or `async`, on `search` and on each
   `SearchQuery` of `search_batch`; a failure is `itzma.RerankFailed`.
-- Two examples that chart bytes and requests: `facet_cost` (an eligible facet
-  on segment format 3 against format 2) and `geo_sweep` (nearest-first search
-  under five id schemes).
+- Three examples that chart bytes and requests: `facet_cost` (an eligible facet
+  on segment format 3 against format 2), `geo_sweep` (nearest-first search
+  under five id schemes) and `rerank_cost` (a rerank window over distances,
+  ratings and texts). `rerank_eval` compares tuned boosts with a fitted linear
+  model on graded queries.
 
 ### Compatibility
 

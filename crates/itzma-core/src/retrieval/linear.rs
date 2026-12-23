@@ -85,7 +85,7 @@ impl From<LinearReranker> for Table {
 }
 
 impl LinearReranker {
-    /// A model called `name` (recorded in the retrieval log) over `features`.
+    /// A model called `name` (reported in the response) over `features`.
     ///
     /// # Errors
     ///
