@@ -566,6 +566,105 @@ impl GraphSource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgeRow {
+    pub(crate) src: String,
+    pub(crate) dst: String,
+    pub(crate) rel: Option<String>,
+    pub(crate) weight: f64,
+}
+
+impl EdgeRow {
+    /// Read an edge record's attributes through `spec`'s field names. A record
+    /// that names no source or no target is not an edge and is `None`; a
+    /// weight that is missing or not finite is 0.
+    pub(crate) fn from_attrs(attrs: &serde_json::Value, spec: &EdgeSpec) -> Option<Self> {
+        let text = |field: &str| attrs.get(field).and_then(serde_json::Value::as_str);
+        Some(Self {
+            src: text(&spec.src)?.to_owned(),
+            dst: text(&spec.dst)?.to_owned(),
+            rel: text(&spec.rel).map(str::to_owned),
+            weight: attrs
+                .get(&spec.weight)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|w| w.is_finite())
+                .unwrap_or(0.0),
+        })
+    }
+}
+
+/// What a walk found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Walked {
+    /// Every entity reached, the seeds included, in id order.
+    pub(crate) visited: Vec<String>,
+    /// Hops that ran.
+    pub(crate) hops: u32,
+    /// Edges read over all hops.
+    pub(crate) edges_read: usize,
+    /// New entities the `fan_out` cut dropped over all hops.
+    pub(crate) cut: usize,
+    /// The state of the edges namespace the walk read.
+    pub(crate) snapshot: crate::retrieval::Snapshot,
+}
+
+/// What one hop found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    /// The entities this hop adds, heaviest first, then by id.
+    pub(crate) found: Vec<String>,
+    /// How many new entities the cut to `fan_out` dropped.
+    pub(crate) cut: usize,
+}
+
+/// The entities one hop from `frontier` over `edges`: the other end of every
+/// edge that leaves a frontier entity the way `direction` says and passes the
+/// `rel` list, not already in `visited`. An entity several edges reach weighs
+/// as its heaviest edge. The `fan_out` heaviest are kept, ties by id, so the
+/// cut is the same on every run; `cut` counts the rest.
+///
+/// `visited` must hold the frontier. An edge with both ends in the frontier
+/// adds nothing, and a self loop never does.
+pub(crate) fn next_frontier(
+    edges: &[EdgeRow],
+    frontier: &[String],
+    visited: &std::collections::BTreeSet<String>,
+    direction: Direction,
+    rel: Option<&[String]>,
+    fan_out: usize,
+) -> Step {
+    use std::collections::{BTreeMap, BTreeSet};
+    let here: BTreeSet<&str> = frontier.iter().map(String::as_str).collect();
+    let mut best: BTreeMap<&str, f64> = BTreeMap::new();
+    for edge in edges {
+        if rel.is_some_and(|wanted| !edge.rel.as_ref().is_some_and(|r| wanted.contains(r))) {
+            continue;
+        }
+        let ends = [
+            (matches!(direction, Direction::Out | Direction::Both))
+                .then_some((&edge.src, &edge.dst)),
+            (matches!(direction, Direction::In | Direction::Both))
+                .then_some((&edge.dst, &edge.src)),
+        ];
+        for (mine, other) in ends.into_iter().flatten() {
+            if here.contains(mine.as_str()) && !visited.contains(other) {
+                let weight = best.entry(other.as_str()).or_insert(edge.weight);
+                if edge.weight > *weight {
+                    *weight = edge.weight;
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(&str, f64)> = best.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    let cut = ranked.len().saturating_sub(fan_out);
+    ranked.truncate(fan_out);
+    Step {
+        found: ranked.into_iter().map(|(id, _)| id.to_owned()).collect(),
+        cut,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +954,247 @@ mod tests {
         request = request.depth_policy(None);
         let deeper = request.at_round(1);
         assert!(deeper.sources[0].depth().is_some(), "round 1 asks deeper");
+    }
+
+    fn edge(src: &str, dst: &str, rel: Option<&str>, weight: f64) -> EdgeRow {
+        EdgeRow {
+            src: src.into(),
+            dst: dst.into(),
+            rel: rel.map(Into::into),
+            weight,
+        }
+    }
+
+    fn visited(ids: &[&str]) -> std::collections::BTreeSet<String> {
+        ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_hop_follows_the_direction_and_skips_what_was_visited() {
+        let edges = [
+            edge("a", "b", None, 1.0),
+            edge("c", "a", None, 1.0),
+            edge("a", "seen", None, 9.0),
+        ];
+        let f = strings(&["a"]);
+        let v = visited(&["a", "seen"]);
+        let hop = |d| next_frontier(&edges, &f, &v, d, None, 10).found;
+        assert_eq!(hop(Direction::Out), strings(&["b"]));
+        assert_eq!(hop(Direction::In), strings(&["c"]));
+        assert_eq!(hop(Direction::Both), strings(&["b", "c"]));
+    }
+
+    // requirement: CAL-REQ-087
+    #[test]
+    fn the_cut_keeps_the_heaviest_then_the_smallest_id_and_counts_the_rest() {
+        let edges = [
+            edge("a", "x", None, 0.5),
+            edge("a", "y", None, 0.9),
+            edge("a", "z", None, 0.5),
+            edge("a", "w", None, 0.1),
+        ];
+        let step = next_frontier(
+            &edges,
+            &strings(&["a"]),
+            &visited(&["a"]),
+            Direction::Out,
+            None,
+            2,
+        );
+        assert_eq!(step.found, strings(&["y", "x"]), "0.9, then the tie by id");
+        assert_eq!(step.cut, 2);
+        let all = next_frontier(
+            &edges,
+            &strings(&["a"]),
+            &visited(&["a"]),
+            Direction::Out,
+            None,
+            4,
+        );
+        assert_eq!(all.cut, 0);
+    }
+
+    #[test]
+    fn an_entity_reached_twice_weighs_as_its_heaviest_edge() {
+        let edges = [
+            edge("a", "x", None, 0.1),
+            edge("b", "x", None, 0.8),
+            edge("a", "y", None, 0.5),
+        ];
+        let step = next_frontier(
+            &edges,
+            &strings(&["a", "b"]),
+            &visited(&["a", "b"]),
+            Direction::Out,
+            None,
+            10,
+        );
+        assert_eq!(step.found, strings(&["x", "y"]));
+    }
+
+    #[test]
+    fn a_relation_list_keeps_only_listed_edges_and_drops_edges_without_one() {
+        let edges = [
+            edge("a", "x", Some("cites"), 0.5),
+            edge("a", "y", Some("owns"), 0.5),
+            edge("a", "z", None, 0.5),
+        ];
+        let rel = strings(&["cites"]);
+        let step = next_frontier(
+            &edges,
+            &strings(&["a"]),
+            &visited(&["a"]),
+            Direction::Out,
+            Some(&rel),
+            10,
+        );
+        assert_eq!(step.found, strings(&["x"]));
+        let none = strings(&["missing"]);
+        let nothing = next_frontier(
+            &edges,
+            &strings(&["a"]),
+            &visited(&["a"]),
+            Direction::Out,
+            Some(&none),
+            10,
+        );
+        assert!(nothing.found.is_empty());
+        assert_eq!(nothing.cut, 0);
+    }
+
+    #[test]
+    fn edges_inside_the_frontier_and_self_loops_add_nothing() {
+        let edges = [
+            edge("a", "b", None, 1.0),
+            edge("b", "a", None, 1.0),
+            edge("a", "a", None, 1.0),
+        ];
+        let step = next_frontier(
+            &edges,
+            &strings(&["a", "b"]),
+            &visited(&["a", "b"]),
+            Direction::Both,
+            None,
+            10,
+        );
+        assert!(step.found.is_empty());
+        assert_eq!(step.cut, 0);
+    }
+
+    #[test]
+    fn edge_rows_read_through_the_field_names_and_tolerate_missing_weights() {
+        let spec = EdgeSpec::in_namespace(Arc::new(
+            futures::executor::block_on(Namespace::create(
+                Arc::new(InMemory::new()),
+                "edges",
+                Schema::new(1, Metric::L2),
+            ))
+            .expect("create"),
+        ))
+        .ends("from", "to");
+        let row = EdgeRow::from_attrs(
+            &serde_json::json!({"from": "a", "to": "b", "rel": "cites", "weight": 0.25}),
+            &spec,
+        )
+        .expect("edge");
+        assert_eq!(row, edge("a", "b", Some("cites"), 0.25));
+        let bare =
+            EdgeRow::from_attrs(&serde_json::json!({"from": "a", "to": "b"}), &spec).expect("edge");
+        assert_eq!((bare.rel, bare.weight), (None, 0.0));
+        let odd = EdgeRow::from_attrs(
+            &serde_json::json!({"from": "a", "to": "b", "weight": "heavy"}),
+            &spec,
+        )
+        .expect("edge");
+        assert_eq!(odd.weight, 0.0, "a weight that is not a number weighs 0");
+        assert!(EdgeRow::from_attrs(&serde_json::json!({"from": "a"}), &spec).is_none());
+        assert!(EdgeRow::from_attrs(&serde_json::json!({"src": "a", "dst": "b"}), &spec).is_none());
+    }
+
+    /// A slow reference that shares nothing with `next_frontier`: one candidate
+    /// at a time, every edge that reaches it, the heaviest.
+    fn naive(
+        edges: &[EdgeRow],
+        frontier: &[String],
+        seen: &std::collections::BTreeSet<String>,
+        direction: Direction,
+        rel: Option<&[String]>,
+        fan_out: usize,
+    ) -> (Vec<String>, usize) {
+        let mut nodes: Vec<&String> = edges.iter().flat_map(|e| [&e.src, &e.dst]).collect();
+        nodes.sort();
+        nodes.dedup();
+        let mut found: Vec<(f64, &String)> = Vec::new();
+        for node in nodes {
+            if seen.contains(node) {
+                continue;
+            }
+            let mut weights = Vec::new();
+            for e in edges {
+                let relation_ok = rel.is_none_or(|r| e.rel.as_ref().is_some_and(|x| r.contains(x)));
+                let out = direction != Direction::In && frontier.contains(&e.src) && &e.dst == node;
+                let inn =
+                    direction != Direction::Out && frontier.contains(&e.dst) && &e.src == node;
+                if relation_ok && (out || inn) {
+                    weights.push(e.weight);
+                }
+            }
+            if let Some(best) = weights.into_iter().reduce(f64::max) {
+                found.push((best, node));
+            }
+        }
+        found.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(b.1)));
+        let cut = found.len().saturating_sub(fan_out);
+        (
+            found
+                .into_iter()
+                .take(fan_out)
+                .map(|(_, n)| n.clone())
+                .collect(),
+            cut,
+        )
+    }
+
+    // requirement: CAL-REQ-087
+    #[test]
+    fn next_frontier_agrees_with_a_naive_reference_on_random_graphs() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % n
+        };
+        let rels = ["cites", "owns", "part_of"];
+        for _ in 0..400 {
+            let nodes = 3 + next(10);
+            let id = |i: usize| format!("n{i:02}");
+            let edges: Vec<EdgeRow> = (0..next(30))
+                .map(|_| EdgeRow {
+                    src: id(next(nodes)),
+                    dst: id(next(nodes)),
+                    rel: (next(4) != 0).then(|| rels[next(3)].to_owned()),
+                    weight: next(5) as f64 / 4.0,
+                })
+                .collect();
+            let frontier: Vec<String> = (0..1 + next(3)).map(|_| id(next(nodes))).collect();
+            let mut seen: std::collections::BTreeSet<String> = frontier.iter().cloned().collect();
+            for _ in 0..next(3) {
+                seen.insert(id(next(nodes)));
+            }
+            let direction = [Direction::Out, Direction::In, Direction::Both][next(3)];
+            let rel: Option<Vec<String>> = (next(2) == 0).then(|| vec![rels[next(3)].to_owned()]);
+            let fan_out = 1 + next(6);
+            let got = next_frontier(&edges, &frontier, &seen, direction, rel.as_deref(), fan_out);
+            let (want, want_cut) =
+                naive(&edges, &frontier, &seen, direction, rel.as_deref(), fan_out);
+            assert_eq!(got.found, want, "{edges:?} from {frontier:?} {direction:?}");
+            assert_eq!(got.cut, want_cut);
+        }
     }
 
     fn refused_by_schema(source: &GraphSource, searched: &crate::attrs::AttrSchema) -> ItzmaError {
