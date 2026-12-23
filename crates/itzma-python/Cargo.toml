@@ -29,10 +29,10 @@ arrow-schema = "59"
 # A record's payload is `bytes::Bytes` in itzma-core's `Document`.
 # Already in the tree through itzma-core; MIT.
 bytes = "1"
-itzma-core = { path = "../itzma-core", version = "=0.7.0" }
-itzma-store-aws = { path = "../itzma-store-aws", version = "=0.7.0" }
-itzma-store-azure = { path = "../itzma-store-azure", version = "=0.7.0" }
-itzma-store-gcs = { path = "../itzma-store-gcs", version = "=0.7.0" }
+itzma-core = { path = "../itzma-core", version = "=0.6.0" }
+itzma-store-aws = { path = "../itzma-store-aws", version = "=0.6.0" }
+itzma-store-azure = { path = "../itzma-store-azure", version = "=0.6.0" }
+itzma-store-gcs = { path = "../itzma-store-gcs", version = "=0.6.0" }
 # The Arrow reader becomes a `Stream` of batches for `upsert_stream`. Already
 # in the tree through itzma-core and pyo3-async-runtimes.
 futures = "0.3"

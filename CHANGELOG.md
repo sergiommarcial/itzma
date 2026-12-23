@@ -10,8 +10,6 @@ that section into the version's notes.
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-23
-
 ### Added
 
 - Cursors. A search response carries `next` when a full page came back, and
