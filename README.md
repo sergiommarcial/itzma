@@ -44,6 +44,10 @@ It is a library that runs in your process. Open a namespace, and S3 (or a local 
 - Context assembly: the neighbouring chunks of each hit, merged into windows per parent document and cut to a budget.
 - Batch search: many requests on one snapshot, sharing their reads, with a soft byte cap per source.
 - Named vector fields: up to eight more vectors per record, each with its own dimension and metric, searched and indexed on its own.
+- Paging with cursors: the next page of a search, on the state the first page read.
+- Facets: counts of an attribute's values, over every eligible record, the window the sources returned, or the page.
+- Similar items: the records nearest to one already stored.
+- Nearest-first geographic search: the eligible records closest to a point, exact.
 - Upserts and deletes go in batches, and many writers can send them at once. Idempotency keys are optional.
 - S3 (and anything else `object_store` supports), local disk and in-memory stores.
 - Compaction, garbage collection and manifest recovery.
@@ -369,6 +373,70 @@ source and fuses with the others like any. A named source is always ranked: an
 struct column `named` with one list of floats per field, null for a record
 without it.
 
+## Paging with cursors
+
+A search response carries `next` when a full page came back. Pass it, with the
+same request, as `cursor` to get the following page. The cursor names the state
+the first page read: the manifest generation and the WAL tail. itzma keeps no
+history, so it works only while that state is current. Any write, delete,
+compaction or index build ends it with `CursorExpired` (`itzma.CursorExpired` in
+Python, carrying the generation), and the caller starts again from the first
+page. A namespace that takes writes all the time pages badly for that reason;
+`scan` is the tool for a full export.
+
+A page is the request run `positions + top_k` deep with the first `positions`
+hits dropped, so ties, pins and diversity behave as in one large request. The
+cursor holds a SHA-256 digest of the request (the cursor itself, the trace level
+and `top_k` aside), so a different request is `InvalidQuery`, and so is a
+cursor whose last hit has changed. A cursor names at most 10,000 positions, and
+a damaged or forged one is refused before anything is read. A fused request with
+default depths can move its boundary between pages; that is refused, not
+answered wrongly.
+
+## Facets
+
+`SearchRequest::facets` takes up to eight `FacetSpec`s, and the response's
+`facets` returns one `FacetResult` for each. A facet counts the values of a
+declared attribute (`bool`, `number`, `string`, `set<string>`, `set<number>`),
+returns the `limit` most frequent (at most 1,000, ties by value), and reports
+`null` (the value is null), `missing` (the record has no such field) and `other`
+(values past the limit) apart, so the numbers add up. A number field takes
+`ranges`, ascending bucket edges. Every result states its scope, so a count is
+never read as a count of something larger:
+
+- `Eligible`: every live record that passes the request's filter. Exact. It scans the eligible records' attributes, never their vectors, once per search, within the read budget (`ReadBudgetExceeded` otherwise). On segment format 3 it loads only the facet's column and the filter's; on format 2 it reads attributes whole. The cost grows with the namespace and no attribute index shortens it yet.
+- `Candidates`: the window the sources returned, before diversity. Cheap, and not a count over the collection.
+- `Page`: the returned hits.
+
+A request that asks only for facets sets `top_k` to 0. The facets are not part of
+a cursor's digest, and a page's facets count what that page's request counted.
+
+## Similar items
+
+`SourceSpec::Similar` (`Similar` in Python) returns the records nearest to one
+already stored: the seed's vector is read with `get` at the request's snapshot
+and ranked like a dense source, or by a named vector field with `field`. The seed
+is never returned. A seed that is missing, fails the filter or lacks the field
+gives an empty source. It takes the dense source's options and fuses with the
+others. An `exhaustive` request with one is refused for now.
+
+## Nearest-first geographic search
+
+`SourceSpec::GeoNearest` (`GeoNearest` in Python, `SearchRequest::geo_nearest`)
+returns the eligible records whose `geo_point` field is closest to an origin,
+ordered by distance in metres and then id. The answer is exact and an `exhaustive`
+request returns the same one. A record without a valid point is never a
+candidate, and a radius is still the `GeoRadius` filter. It fuses, pages by
+cursor and takes a filter like any other source.
+
+On segment format 3 every block of a segment keeps a bounding box of its points,
+and the search reads blocks nearest first, stopping when the next block cannot
+hold anything closer than the best found. How many blocks it can skip depends on
+how much a record's id says about where it is, since a segment keeps ids in
+order. On 200,000 points the median search read about 0.4 MB in 21 requests when
+ids led with a Morton code, and about 8.4 MB in 1,569 requests when they were
+hashes. There is no spatial index; the example `geo_sweep` runs the comparison.
+
 ## Filtering
 
 Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Text`, `TextSet` or `NumberSet`. Writes are checked against the schema: an undeclared field is `UnknownAttr`, a wrong type `AttrTypeMismatch`. `null` is allowed for any field.
@@ -538,6 +606,7 @@ Every fallible call returns `itzma_core::Result<T>` with `ItzmaError`, which is 
 | `WriteContention`, `ManifestContention` | 32 lost races in a row; nothing was written |
 | `KeyConflict` | a keyed retry found its key on a different batch |
 | `ReadBudgetExceeded` | a read past the handle's budget |
+| `CursorExpired` | a cursor's snapshot is no longer current; start again from the first page |
 | `WalFormatTooNew`, `SegmentFormatTooNew` | the namespace is at a level this build does not read; upgrade the build |
 | `WalFormatTooOld`, `SegmentFormatTooOld` | the call needs a higher level; run the matching `upgrade_*` |
 | `CorruptWal`, `CorruptSegment`, `CorruptIndex`, `CorruptSparseIndex`, `CorruptManifest` | an object is damaged or does not match; a query never falls back to a flat scan over a damaged index |
@@ -576,7 +645,9 @@ A store counts as supported when it passes the conformance suite in `crates/itzm
 - A clustered index is approximate unless `nprobe` reaches its partition count; recall is measured on SIFT1M and GloVe-25 only.
 - In Rust, compaction and indexing are explicit and the library starts no task. `Namespace::maintenance_lease` lets the processes sharing a namespace agree on one maintainer; `crates/itzma-core/examples/maintenance_loop.rs` is a loop built on it. In Python, `open` and `create` start that loop unless you pass `maintenance=None`.
 - Filtering without a vector scans ids and attributes until a page is full.
-- Vector queries do not paginate.
+- A cursor works only while the namespace is unchanged, and names at most 10,000 positions.
+- An `Eligible` facet scans every eligible record's attributes on each search.
+- An exhaustive search of a similar source is not built yet.
 - One batch is one object, at most 64 MiB.
 - A payload is at most 1 MiB.
 - A batch search holds at most 256 requests, and a schema at most 8 named vector fields.
