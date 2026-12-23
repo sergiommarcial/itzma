@@ -84,6 +84,7 @@ pub(crate) fn thresholds(sources: &[SourceSpec]) -> Vec<Option<f32>> {
             SourceSpec::Dense(dense) => dense.max_distance,
             SourceSpec::Named(named) => named.max_distance,
             SourceSpec::Similar(similar) => similar.max_distance,
+            SourceSpec::Graph(graph) => graph.max_distance,
             SourceSpec::Sparse(sparse) => sparse.min_score,
             SourceSpec::Lookup(_) | SourceSpec::GeoNearest(_) => None,
         })
@@ -568,6 +569,7 @@ mod tests {
             kind: SourceKind::Dense,
             hits,
             truncated: false,
+            graph: None,
         }
     }
 
@@ -576,6 +578,7 @@ mod tests {
             kind: SourceKind::Sparse,
             hits,
             truncated: false,
+            graph: None,
         }
     }
 

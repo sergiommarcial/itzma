@@ -850,6 +850,7 @@ mod tests {
                 kind,
                 hits,
                 truncated: false,
+                graph: None,
             }
         }
 

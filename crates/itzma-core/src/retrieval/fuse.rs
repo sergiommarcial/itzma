@@ -36,6 +36,9 @@ pub(crate) struct SourceList {
     pub(crate) hits: Vec<ListedHit>,
     /// The source stopped on its `max_bytes` with more to look at.
     pub(crate) truncated: bool,
+    /// What a graph source's walk did and the state of the edges namespace it
+    /// read.
+    pub(crate) graph: Option<crate::retrieval::GraphTrace>,
 }
 
 /// A request's reciprocal rank fusion with its defaults filled in: one weight
@@ -258,6 +261,7 @@ mod tests {
         SourceList {
             kind,
             truncated: false,
+            graph: None,
             hits: ids
                 .iter()
                 .map(|(id, raw)| ListedHit {

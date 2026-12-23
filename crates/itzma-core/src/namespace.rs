@@ -2171,6 +2171,7 @@ impl Namespace {
             rounds: 0,
             context: Vec::new(),
             parent_snapshot: None,
+            graph_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
@@ -2416,6 +2417,7 @@ impl Namespace {
             rounds: 0,
             context: Vec::new(),
             parent_snapshot: None,
+            graph_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
@@ -2547,6 +2549,7 @@ impl Namespace {
                 request.trace,
                 parts,
                 &cut_lists,
+                &[],
                 &hits,
                 &rank_trace,
                 (snapshot, attempts),
@@ -2562,6 +2565,7 @@ impl Namespace {
             rounds,
             context,
             parent_snapshot,
+            graph_snapshot: None,
             truncated_sources,
             next: None,
             facets,
@@ -3380,6 +3384,9 @@ impl Namespace {
             recorder: tracing.map(|trace| trace.recorder),
         };
         match &request.sources[at] {
+            SourceSpec::Graph(_) => Err(ItzmaError::InvalidQuery(
+                "a graph source is not wired into search yet",
+            )),
             SourceSpec::Dense(dense) => {
                 let depth = request.depth_of(at);
                 let options = QueryOptions::default()
@@ -3391,6 +3398,7 @@ impl Namespace {
                     .query_once(None, &dense.vector, depth, &options, &read, tail)
                     .await?;
                 Ok(SourceList {
+                    graph: None,
                     kind: SourceKind::Dense,
                     truncated: budget.truncated(),
                     hits: hits
@@ -3422,6 +3430,7 @@ impl Namespace {
                     )
                     .await?;
                 Ok(SourceList {
+                    graph: None,
                     kind: SourceKind::Dense,
                     truncated: budget.truncated(),
                     hits: hits
@@ -3441,6 +3450,7 @@ impl Namespace {
                     .sparse_once(&sparse.vector, depth, &options, &read, tail)
                     .await?;
                 Ok(SourceList {
+                    graph: None,
                     kind: SourceKind::Sparse,
                     truncated: budget.truncated(),
                     // The engine's distance is the negated dot product.
@@ -3463,6 +3473,7 @@ impl Namespace {
                     .nearest_once(nearest, depth, request, &read, tail)
                     .await?;
                 Ok(SourceList {
+                    graph: None,
                     kind: SourceKind::Dense,
                     truncated: false,
                     hits,
@@ -3555,6 +3566,7 @@ impl Namespace {
                 recorder.stop(0, crate::retrieval::SourceStop::SeedMissing);
             }
             return Ok(SourceList {
+                graph: None,
                 kind: SourceKind::Dense,
                 truncated: read.budget.truncated(),
                 hits: Vec::new(),
@@ -3576,6 +3588,7 @@ impl Namespace {
             )
             .await?;
         Ok(SourceList {
+            graph: None,
             kind: SourceKind::Dense,
             truncated: read.budget.truncated(),
             hits: hits
@@ -3731,6 +3744,7 @@ impl Namespace {
             );
         }
         Ok(SourceList {
+            graph: None,
             kind: SourceKind::Lookup,
             truncated: false,
             hits,
@@ -3761,6 +3775,11 @@ impl Namespace {
                 SourceSpec::Lookup(_) => (None, 0),
                 SourceSpec::Named(_) | SourceSpec::Similar(_) => (Some(self.scorer_of(source)?), 0),
                 SourceSpec::GeoNearest(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
+                SourceSpec::Graph(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "a graph source is not wired into search yet",
+                    ));
+                }
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -3843,6 +3862,7 @@ impl Namespace {
                     let hits = ranked.pop().unwrap_or_default();
                     let sparse = matches!(source, SourceSpec::Sparse(_));
                     SourceList {
+                        graph: None,
                         kind: if sparse {
                             SourceKind::Sparse
                         } else {
@@ -3905,6 +3925,11 @@ impl Namespace {
                 field: nearest.field.clone(),
                 origin: nearest.origin,
             },
+            SourceSpec::Graph(_) => {
+                return Err(ItzmaError::InvalidQuery(
+                    "a graph source is not wired into search yet",
+                ));
+            }
         }))
     }
 
@@ -3940,6 +3965,11 @@ impl Namespace {
                 SourceSpec::GeoNearest(_) => {
                     return Err(ItzmaError::InvalidQuery(
                         "this source runs through a hybrid search",
+                    ));
+                }
+                SourceSpec::Graph(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "a graph source is not wired into search yet",
                     ));
                 }
             });
@@ -3994,7 +4024,8 @@ impl Namespace {
             SourceSpec::Lookup(_)
             | SourceSpec::Named(_)
             | SourceSpec::Similar(_)
-            | SourceSpec::GeoNearest(_) => Err(ItzmaError::InvalidQuery(
+            | SourceSpec::GeoNearest(_)
+            | SourceSpec::Graph(_) => Err(ItzmaError::InvalidQuery(
                 "this source runs through a hybrid search",
             )),
         }

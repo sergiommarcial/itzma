@@ -98,6 +98,32 @@ pub struct SourceTrace {
     pub bytes: u64,
     /// With [`TraceLevel::Ids`], the rows themselves.
     pub ids: Option<TracedIds>,
+    /// What the walk of a graph source did before this source ranked
+    /// anything; `None` for every other source. Counts only, never
+    /// an entity id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<GraphTrace>,
+}
+
+/// What a graph source's walk over the edges namespace did. Counts
+/// and the state it read, never an id: an entity the request may not see is
+/// not named here, and neither is one the cut dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GraphTrace {
+    /// Hops the walk ran (fewer than asked when the frontier ran dry).
+    pub hops: u32,
+    /// Edge records it read, over all hops.
+    pub edges_read: u64,
+    /// New entities the `fan_out` cut dropped, over all hops.
+    pub cut: u64,
+    /// The state of the edges namespace it read.
+    pub snapshot: Snapshot,
+    /// Requests the walk sent to the edges namespace's store. Like
+    /// [`SourceTrace::requests`], it varies with cache state.
+    pub requests: u64,
+    /// Bytes those requests returned.
+    pub bytes: u64,
 }
 
 /// Which part of the namespace a source is.
@@ -578,6 +604,7 @@ pub(crate) fn hybrid_trace(
     level: TraceLevel,
     parts: Vec<SourceTraces>,
     lists: &[SourceList],
+    walks: &[(usize, GraphTrace)],
     page: &[SearchHit],
     ranking: &RankTrace,
     (snapshot, attempts): (Snapshot, u32),
@@ -588,6 +615,11 @@ pub(crate) fn hybrid_trace(
     };
     let mut sources: Vec<SourceTrace> = parts.into_iter().flat_map(|part| part.sources).collect();
     sources.sort_by_key(|source| source.request_source);
+    for (at, walk) in walks {
+        if let Some(source) = sources.iter_mut().find(|s| s.request_source == *at) {
+            source.graph = Some(*walk);
+        }
+    }
     let listed: u64 = lists.iter().map(|list| list.hits.len() as u64).sum();
     let distinct: std::collections::BTreeSet<&str> = lists
         .iter()
@@ -873,6 +905,7 @@ fn source_trace(
         requests,
         bytes,
         ids: cap.map(|cap| traced_ids(rows, cap)),
+        graph: None,
     }
 }
 
