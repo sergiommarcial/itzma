@@ -1001,6 +1001,190 @@ def build_named_vectors(directory: Path, size: str, rng: random.Random) -> Built
     return Built(files=("rows.jsonl", "queries.jsonl"), rows=len(rows))
 
 
+# --- phase 7: facets, similar items, nearest-first geo ------------------------
+
+FACET_DIM = 4
+FACET_ROWS = {"small": 600, "full": 100_000}
+FACET_SCHEMA = {"brand": "string", "color": "string", "price": "number", "note": "string"}
+FACET_BRANDS = ("acme", "borealis", "cobalt", "delta", "ember", "fjord", "garnet", "harbor")
+FACET_COLORS = ("red", "green", "blue", "black", "white")
+FACET_BELOW = 500.0
+
+
+def _facet_attr(
+    rng: random.Random, name: str, values: tuple[str, ...], null: float, missing: float
+) -> dict:
+    """A low-cardinality value, a `null` or no key at all, with skewed weights."""
+    draw = rng.random()
+    if draw < missing:
+        return {}
+    if draw < missing + null:
+        return {name: None}
+    weights = [1.0 / (rank + 1) for rank in range(len(values))]
+    return {name: rng.choices(values, weights)[0]}
+
+
+def _facet_counts(rows: list[dict], field: str, keep: Callable[[dict], bool]) -> dict:
+    """What an `eligible` facet must return: values by count then value, and the two gaps."""
+    counts: dict[str, int] = {}
+    null = missing = 0
+    for row in rows:
+        attrs = row["attrs"]
+        if not keep(attrs):
+            continue
+        if field not in attrs:
+            missing += 1
+        elif attrs[field] is None:
+            null += 1
+        else:
+            counts[attrs[field]] = counts.get(attrs[field], 0) + 1
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return {"counts": [[value, count] for value, count in ordered], "null": null, "missing": missing}
+
+
+def build_facet_attributes(directory: Path, size: str, rng: random.Random) -> Built:
+    """Low-cardinality attributes with nulls and missing keys, behind a wide `note`.
+
+    `brand` has eight values with a skew, 6% null and 6% missing; `color` has five,
+    4% and 4%. Every row has a price and a 120 character note, so reading attributes
+    whole costs far more than reading the one column a facet needs. `facets.json`
+    holds what each facet must count, over every row and over the rows under a price.
+    """
+    rows = []
+    for number in range(FACET_ROWS[size]):
+        attrs = {
+            **_facet_attr(rng, "brand", FACET_BRANDS, 0.06, 0.06),
+            **_facet_attr(rng, "color", FACET_COLORS, 0.04, 0.04),
+            "price": round(rng.uniform(0.0, 1000.0), 2),
+            "note": "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789 ", k=120)),
+        }
+        rows.append(
+            {
+                "id": f"item-{number:07d}",
+                "vector": [round(rng.gauss(0.0, 1.0), 6) for _ in range(FACET_DIM)],
+                "attrs": attrs,
+            }
+        )
+    write_jsonl(directory / "rows.jsonl", rows)
+    below = lambda attrs: attrs["price"] < FACET_BELOW  # noqa: E731
+    everything = lambda attrs: True  # noqa: E731
+    facets = {
+        "eligible": {f: _facet_counts(rows, f, everything) for f in ("brand", "color")},
+        "below": {
+            "price_lt": FACET_BELOW,
+            "brand": _facet_counts(rows, "brand", below),
+        },
+    }
+    (directory / "facets.json").write_text(json.dumps(facets, indent=2, sort_keys=True) + "\n")
+    (directory / "schema.json").write_text(json.dumps(FACET_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(files=("rows.jsonl", "facets.json", "schema.json"), rows=len(rows))
+
+
+SIMILAR_DIM = 4
+SIMILAR_ROWS = {"small": 300, "full": 20_000}
+SIMILAR_SEEDS = 12
+SIMILAR_K = 5
+
+
+def build_similar_seeds(directory: Path, size: str, rng: random.Random) -> Built:
+    """Clustered records on a grid of eighths, and seeds with their exact neighbours.
+
+    Every component is a multiple of 0.125, so squared L2 distances are exact in
+    `f32` and `f64` and the answer cannot depend on rounding. Ties fall to the id,
+    as the engine's do. `seeds.json` lists each seed and its nearest `SIMILAR_K`
+    other records, the seed itself left out.
+    """
+    centres = [[rng.randrange(-80, 80) / 8 for _ in range(SIMILAR_DIM)] for _ in range(4)]
+    rows = []
+    for number in range(SIMILAR_ROWS[size]):
+        centre = centres[number % len(centres)]
+        vector = [centre[axis] + rng.randrange(-16, 17) / 8 for axis in range(SIMILAR_DIM)]
+        rows.append({"id": f"rec-{number:06d}", "vector": vector, "attrs": {"group": number % 4}})
+    write_jsonl(directory / "rows.jsonl", rows)
+
+    def distance(left: list[float], right: list[float]) -> float:
+        return sum((a - b) ** 2 for a, b in zip(left, right, strict=True))
+
+    seeds = []
+    for row in rng.sample(rows, SIMILAR_SEEDS):
+        ranked = sorted(
+            (distance(row["vector"], other["vector"]), other["id"])
+            for other in rows
+            if other["id"] != row["id"]
+        )
+        seeds.append({"id": row["id"], "nearest": [identifier for _, identifier in ranked[:SIMILAR_K]]})
+    (directory / "seeds.json").write_text(json.dumps(seeds, indent=2, sort_keys=True) + "\n")
+    return Built(files=("rows.jsonl", "seeds.json"), rows=len(rows))
+
+
+GEO_SCHEMES = ("zorder", "lat_band", "cell_1deg", "city_major", "random")
+GEO_ROWS = {"small": 2_000, "full": 200_000}
+GEO_ORIGINS = {"small": 8, "full": 40}
+GEO_CITIES = 20
+GEO_SCHEMA = {"loc": "geo_point"}
+
+
+def _spread(value: int) -> int:
+    """Spread the low 16 bits of `value` over the even bits."""
+    value &= 0xFFFF
+    value = (value | (value << 8)) & 0x00FF00FF
+    value = (value | (value << 4)) & 0x0F0F0F0F
+    value = (value | (value << 2)) & 0x33333333
+    return (value | (value << 1)) & 0x55555555
+
+
+def _mix(number: int) -> int:
+    return ((number * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF) ^ (number >> 29)
+
+
+def _geo_row(scheme: str, number: int, rows: int, rng: random.Random, cities: list[tuple[float, float]]) -> dict:
+    """One point in the box 40 to 50 north, 0 to 10 east, and its id under `scheme`."""
+    if scheme == "city_major":
+        city = number * GEO_CITIES // max(rows, 1)
+        lat = min(max(cities[city][0] + (sum(rng.random() for _ in range(4)) - 2.0) * 0.3, 40.0), 50.0)
+        lon = min(max(cities[city][1] + (sum(rng.random() for _ in range(4)) - 2.0) * 0.3, 0.0), 10.0)
+    else:
+        lat, lon = 40.0 + 10.0 * rng.random(), 10.0 * rng.random()
+    if scheme == "zorder":
+        y, x = int((lat - 40.0) / 10.0 * 65_535), int(lon / 10.0 * 65_535)
+        identifier = f"z-{_spread(y) | (_spread(x) << 1):08x}-{number:08d}"
+    elif scheme == "lat_band":
+        identifier = f"b-{int(lat * 1e4):06d}-{int(lon * 1e4):06d}-{number:08d}"
+    elif scheme == "cell_1deg":
+        identifier = f"c-{int(lat - 40.0):02d}{int(lon):02d}-{_mix(number):016x}"
+    elif scheme == "city_major":
+        identifier = f"m-{number * GEO_CITIES // max(rows, 1):02d}-{_mix(number):016x}"
+    else:
+        identifier = f"r-{_mix(number):016x}"
+    return {
+        "id": identifier,
+        "vector": [0.0, 0.0],
+        "attrs": {"loc": {"lat": round(lat, 6), "lon": round(lon, 6)}},
+    }
+
+
+def build_geo_nearest(directory: Path, size: str, rng: random.Random) -> Built:
+    """The same kind of points under five id schemes, and seeded origins to ask from.
+
+    How much an id says about where its point is decides whether a block's bounding
+    box is small, so how many blocks a nearest-first search can skip. `zorder` leads
+    the id with the point's Morton code, `lat_band` with the latitude, `cell_1deg`
+    with its one-degree cell, `city_major` with the city the point was drawn around,
+    `random` with a hash (no locality).
+    """
+    rows = GEO_ROWS[size]
+    cities = [(41.0 + 8.0 * rng.random(), 1.0 + 8.0 * rng.random()) for _ in range(GEO_CITIES)]
+    files = []
+    for scheme in GEO_SCHEMES:
+        points = [_geo_row(scheme, number, rows, rng, cities) for number in range(rows)]
+        write_jsonl(directory / f"geo-{scheme}.jsonl", points)
+        files.append(f"geo-{scheme}.jsonl")
+    origins = [[round(40.0 + 10.0 * rng.random(), 6), round(10.0 * rng.random(), 6)] for _ in range(GEO_ORIGINS[size])]
+    (directory / "origins.json").write_text(json.dumps(origins, indent=2) + "\n")
+    (directory / "schema.json").write_text(json.dumps(GEO_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(files=(*files, "origins.json", "schema.json"), rows=rows * len(GEO_SCHEMES))
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -1255,6 +1439,30 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_cache_owner,
         shown_by="crates/itzma-core/examples/cache_owner.rs",
         readme="Caching and read budgets",
+    ),
+    Dataset(
+        name="facet-attributes",
+        since="0.7.0",
+        summary="Low-cardinality brand and colour attributes with nulls and missing keys behind a wide note, with each facet's expected counts, for facets and the cost of reading their column",
+        build=build_facet_attributes,
+        shown_by="crates/itzma-core/examples/facet_cost.rs",
+        readme="Facets",
+    ),
+    Dataset(
+        name="similar-seeds",
+        since="0.7.0",
+        summary="Clustered records on a grid of eighths and seeds with their exact nearest neighbours, for similar-item search",
+        build=build_similar_seeds,
+        shown_by="py-itzma/tests/test_synthetic_similar_seeds.py",
+        readme="Similar items",
+    ),
+    Dataset(
+        name="geo-nearest",
+        since="0.7.0",
+        summary="Points under five id schemes, from Morton order to a hash, and seeded origins, to see how many blocks nearest-first geo search can skip",
+        build=build_geo_nearest,
+        shown_by="crates/itzma-core/examples/geo_sweep.rs",
+        readme="Nearest-first geographic search",
     ),
 )
 
