@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use itzma_core::{
-    Feature, FeatureMatrix, GeoDistance, GroupBy, ItzmaError, OnError, Pin, Predicate, RerankBatch,
-    RerankSpec, Reranker, Result, SearchRequest,
+    Boost, Feature, FeatureMatrix, GeoDistance, GroupBy, ItzmaError, LinearReranker, MissingRule,
+    OnError, Pin, Predicate, RerankBatch, RerankSpec, Reranker, Result, SearchRequest,
 };
 use world::{doc, here, ids, query, world};
 
@@ -436,6 +436,109 @@ async fn batch_members_each_rerank_with_their_own_model_on_one_snapshot() {
             .iter()
             .all(|answer| answer.snapshot == answers[0].snapshot)
     );
+}
+
+fn linear(
+    features: Vec<Feature>,
+    weights: Vec<(Feature, f64)>,
+    missing: Vec<(Feature, MissingRule)>,
+) -> Arc<LinearReranker> {
+    Arc::new(
+        LinearReranker::new(
+            "linear-1",
+            0.0,
+            features,
+            weights.into_iter().collect(),
+            missing.into_iter().collect(),
+        )
+        .unwrap(),
+    )
+}
+
+fn labelled(boost: Boost, name: &str) -> Boost {
+    match boost {
+        Boost::Proximity {
+            field,
+            origin,
+            scale_m,
+            decay,
+            weight,
+            ..
+        } => Boost::Proximity {
+            field,
+            origin,
+            scale_m,
+            decay,
+            weight,
+            label: Some(name.to_owned()),
+        },
+        other => other,
+    }
+}
+
+#[tokio::test]
+async fn a_linear_model_with_the_boost_weights_reproduces_the_boosted_order() {
+    let ns = world().await;
+    let near = labelled(world::near(0.5), "near");
+    let boosted = SearchRequest::dense(query(), 10).boost(near);
+    let plain = ns.search(&boosted).await.unwrap();
+    let model = linear(
+        vec![
+            Feature::BaseRelevance,
+            Feature::BoostContribution("near".into()),
+        ],
+        vec![
+            (Feature::BaseRelevance, 1.0),
+            (Feature::BoostContribution("near".into()), 1.0),
+        ],
+        Vec::new(),
+    );
+    let response = ns
+        .search(
+            &boosted
+                .clone()
+                .rerank_with(RerankSpec::with_model(model).window(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_ids(&response), plain_ids(&plain));
+    // The columns are f32 and the engine sums its own f64 parts, so a score
+    // can differ in the last bit; the order does not.
+    for (got, want) in response.hits.iter().zip(&plain.hits) {
+        let (got, want) = (got.score.unwrap(), want.score.unwrap());
+        assert!(
+            (got - want).abs() <= f32::EPSILON * want.abs(),
+            "{got} {want}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_missing_indicator_ranks_no_location_below_the_origin() {
+    let ns = world().await;
+    ns.upsert(vec![doc("origin", [0.6, 0.8, 0.0, 0.0], Some(0.0), None)])
+        .await
+        .unwrap();
+    let model = linear(
+        vec![Feature::GeoDistance],
+        vec![(Feature::GeoDistance, -0.000_001)],
+        vec![(
+            Feature::GeoDistance,
+            MissingRule {
+                default: 0.0,
+                indicator: -10.0,
+            },
+        )],
+    );
+    let request = SearchRequest::dense(query(), 30)
+        .geo_distance(Some(GeoDistance::new("place", here())))
+        .rerank_with(RerankSpec::with_model(model).window(30));
+    let response = ns.search(&request).await.unwrap();
+    let position = |id: &str| response.hits.iter().position(|hit| hit.id == id).unwrap();
+    let score = |id: &str| response.hits[position(id)].score.unwrap();
+    assert_eq!(score("origin"), 0.0);
+    assert!(score("nowhere") < score("origin"));
+    assert!(position("origin") < position("nowhere"));
 }
 
 #[tokio::test]

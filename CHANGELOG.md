@@ -40,6 +40,19 @@ that section into the version's notes.
   block already stores and stops when the next block cannot hold anything
   closer. It fuses with other sources, pages by cursor and matches the
   exhaustive search.
+- Reranking. `SearchRequest::rerank` hands the top `window` candidates (100 by
+  default, at most 1,000) of the boosted order to a model of yours, a
+  `Reranker`, as a matrix of named features: source scores and ranks, the fused
+  score, the base relevance, labelled boosts (`boost:<label>`), the distance to
+  a point and chosen attributes. The model returns one finite score per row and
+  nothing else, so it cannot add, drop or swap a record: the engine orders by
+  score then id, and pins and diversity run after it. A missing value reaches
+  the model as missing, never as zero. `OnError::Fallback` keeps the boosted
+  order and says so in `SearchResponse::rerank`; otherwise a failing model is
+  `ItzmaError::RerankFailed`. `LinearReranker` is a weighted sum with a rule
+  for each feature's missing values, fitted by you. A request without `rerank`
+  runs exactly as before. Expansion rounds and cursor pages each call the
+  model, and a cursor refuses another model or window.
 - Two examples that chart bytes and requests: `facet_cost` (an eligible facet
   on segment format 3 against format 2) and `geo_sweep` (nearest-first search
   under five id schemes).
@@ -50,8 +63,9 @@ that section into the version's notes.
   a namespace written by 0.7.0 opens in 0.6.x. The new request fields and
   sources need 0.7.0 to be asked.
 - `SourceSpec`, `Stage` and `ItzmaError` are `#[non_exhaustive]`, so the new
-  variants (`Similar`, `GeoNearest`, a facet stage, `CursorExpired`) do not
-  break a `match` that has a wildcard arm.
+  variants (`Similar`, `GeoNearest`, a facet stage, `CursorExpired`,
+  `RerankFailed`, a rerank stage) do not break a `match` that has a wildcard
+  arm.
 
 ## [0.6.0] - 2026-12-22
 
