@@ -10,6 +10,49 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+### Added
+
+- Cursors. A search response carries `next` when a full page came back, and
+  `SearchRequest::cursor` (`cursor=` in Python) takes it with the same request
+  to get the following page. itzma keeps no history, so a cursor works only
+  while the namespace is unchanged: any write, delete, compaction or index
+  build ends it with `ItzmaError::CursorExpired` (`itzma.CursorExpired`,
+  carrying the generation). A cursor holds a SHA-256 digest of its request, so a
+  different request is `InvalidQuery`, and it names at most 10,000 positions.
+- Facets. `SearchRequest::facets` (`facets=[Facet(...)]` in Python) takes up to
+  eight facets and returns one `FacetResult` for each: the `limit` most frequent
+  values of an attribute, with `null`, `missing` and `other` counted apart. Each
+  result states its scope, `Eligible` (every live record that passes the
+  filter, by one scan of attributes), `Candidates` (the window the sources
+  returned) or `Page` (the returned hits). A number field takes bucket edges.
+  On segment format 3 an `Eligible` facet loads only its own column and the
+  filter's.
+- Similar items. `SourceSpec::Similar` (`Similar` in Python) returns the
+  records nearest to one already stored, by its default vector or a named
+  vector field, with the seed left out. An exhaustive request with it is
+  refused for now.
+- Nearest-first geographic search. `SourceSpec::GeoNearest`
+  (`SearchRequest::geo_nearest`, `GeoNearest` in Python) returns the eligible
+  records closest to a point, exactly, by distance in metres and then id. On
+  segment format 3 it reads blocks nearest first by the bounding box each
+  block already stores and stops when the next block cannot hold anything
+  closer. It fuses with other sources, pages by cursor and matches the
+  exhaustive search.
+- Two examples that chart bytes and requests: `facet_cost` (an eligible facet
+  on segment format 3 against format 2) and `geo_sweep` (nearest-first search
+  under five id schemes).
+
+### Compatibility
+
+- No format changes. WAL gate level 14 and the segment formats are the same, so
+  a namespace written by 0.7.0 opens in 0.6.x. The new request fields and
+  sources need 0.7.0 to be asked.
+- `SourceSpec`, `Stage` and `ItzmaError` are `#[non_exhaustive]`, so the new
+  variants (`Similar`, `GeoNearest`, a facet stage, `CursorExpired`) do not
+  break a `match` that has a wildcard arm.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
