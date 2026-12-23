@@ -121,12 +121,23 @@ class StoreError(ItzmaError):
     """The object store failed (network, permissions, an unsupported call)."""
 
 
+class CursorExpired(ItzmaError):
+    """A search cursor no longer applies: the namespace changed since the page
+    that returned it (a write, a delete, a compaction or an index build).
+
+    Start the walk again from the first page.
+    """
+
+    generation: int | None = None
+
+
 __all__ = [
     "BatchTooLarge",
     "ItzmaError",
     "Contention",
     "Corrupt",
     "FormatTooNew",
+    "CursorExpired",
     "FormatTooOld",
     "InvalidAttrs",
     "InvalidInput",

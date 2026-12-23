@@ -132,3 +132,69 @@ async def test_async_named_search(store: itzma.Store, ns_id: str) -> None:
     query = np.asarray([0.1, 0.2, 0.3], dtype=np.float32)
     response = await ns.search(Named("title", query, rerank=None), 4)
     assert [h.id for h in response.hits] == brute(data, "title", query, 4)
+
+
+def test_an_arrow_table_with_a_named_struct_column_equals_rows(
+    store: itzma.Store, ns_id: str
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    data = rows()
+    by_rows = itzma.Namespace.create(store, ns_id + "r", SCHEMA)
+    by_rows.upsert(data)
+
+    def column(field: str, dim: int) -> Any:
+        values = [r["named"].get(field) for r in data]
+        return pa.array(
+            [None if v is None else [float(x) for x in v] for v in values],
+            type=pa.list_(pa.float32(), dim),
+        )
+
+    named = pa.StructArray.from_arrays(
+        [column("title", 3), column("body", 4)], names=["title", "body"]
+    )
+    table = pa.table(
+        {
+            "id": [r["id"] for r in data],
+            "vector": pa.array(
+                [list(map(float, r["vector"])) for r in data], pa.list_(pa.float32())
+            ),
+            "tag": [r["attrs"]["tag"] for r in data],
+            "named": named,
+        }
+    )
+    by_arrow = itzma.Namespace.create(store, ns_id + "a", SCHEMA)
+    by_arrow.upsert(table)
+    rng = np.random.default_rng(5)
+    for field, dim in [("title", 3), ("body", 4)]:
+        query = rng.standard_normal(dim).astype(np.float32)
+        want = by_rows.search(Named(field, query, rerank=None), 9)
+        got = by_arrow.search(Named(field, query, rerank=None), 9)
+        assert [h.id for h in got.hits] == [h.id for h in want.hits]
+        assert [h.id for h in got.hits] == brute(data, field, query, 9)
+
+
+def test_a_named_struct_column_with_a_bad_vector_is_refused(store: itzma.Store, ns_id: str) -> None:
+    pa = pytest.importorskip("pyarrow")
+    ns = itzma.Namespace.create(store, ns_id, SCHEMA)
+    table = pa.table(
+        {
+            "id": ["a"],
+            "vector": pa.array([[0.0, 1.0]], pa.list_(pa.float32())),
+            "tag": ["t"],
+            "named": pa.StructArray.from_arrays(
+                [pa.array([[1.0, 0.0]], pa.list_(pa.float32()))], names=["title"]
+            ),
+        }
+    )
+    with pytest.raises(itzma.InvalidVector):
+        ns.upsert(table)
+    with pytest.raises(itzma.InvalidVector):
+        ns.upsert(
+            table.set_column(
+                3,
+                "named",
+                pa.StructArray.from_arrays(
+                    [pa.array([[1.0, 0.0, 0.0]], pa.list_(pa.float32()))], names=["ghost"]
+                ),
+            )
+        )

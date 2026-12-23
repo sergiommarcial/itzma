@@ -10,7 +10,7 @@ import pyarrow as pa
 import pytest
 
 import itzma
-from itzma import GeoPoint, attr
+from itzma import Dense, GeoNearest, GeoPoint, attr
 
 RADIUS_M = 6_371_008.8
 GEO = itzma.Schema(
@@ -163,3 +163,51 @@ async def test_async_geo_filter(store: itzma.Store, ns_id: str) -> None:
     await ns.upsert(arrow_table(points(30)))
     page = await ns.filter(attr("place").within(GeoPoint(41, -3), 1e6), limit=100)
     assert len(page) == 27
+
+
+def nearest_reference(
+    places: list[GeoPoint | None], origin: GeoPoint, n: int
+) -> list[tuple[str, float]]:
+    scored = [(f"p{i:04d}", haversine(origin, p)) for i, p in enumerate(places) if p is not None]
+    scored.sort(key=lambda s: (s[1], s[0]))
+    return scored[:n]
+
+
+def test_geo_only_search(cas_store: itzma.Store, ns_id: str) -> None:
+    places = points(300)
+    ns = itzma.Namespace.create(cas_store, ns_id, GEO)
+    ns.upsert(rows(places))
+    ns.compact()
+    origin = GeoPoint(41.0, -3.0)
+    got = ns.search(GeoNearest("place", origin), 8)
+    want = nearest_reference(places, origin, 8)
+    assert [h.id for h in got.hits] == [w[0] for w in want]
+    for hit, (_, metres) in zip(got.hits, want, strict=True):
+        raw = hit.sources[0].raw
+        assert raw is not None and abs(raw - metres) <= metres * 1e-6
+    # The filter applies, and an exhaustive request agrees with the ranked one.
+    only_tagged = ns.search(GeoNearest("place", origin), 8, filter=attr("tag") == "none")
+    assert only_tagged.hits == []
+    assert [h.id for h in ns.search(GeoNearest("place", origin), 8, exhaustive=True).hits] == [
+        h.id for h in got.hits
+    ]
+
+
+def test_geo_nearest(store: itzma.Store, ns_id: str) -> None:
+    places = points(300)
+    ns = itzma.Namespace.create(store, ns_id, GEO)
+    ns.upsert(rows(places))
+    origin = GeoPoint(40.5, -3.5)
+    fused = ns.search([Dense([0.0, 0.0]), GeoNearest("place", origin, label="near")], 10)
+    assert fused.hits
+    assert any(m.label == "near" for hit in fused.hits for m in hit.sources), (
+        "the geo list takes part in the fusion"
+    )
+    page = ns.search(GeoNearest("place", origin, depth=40), 10)
+    assert page.next is not None
+    rest = ns.search(GeoNearest("place", origin, depth=40), 10, cursor=page.next)
+    assert not {h.id for h in page.hits} & {h.id for h in rest.hits}
+    with pytest.raises(itzma.InvalidInput):
+        ns.search(GeoNearest("place", (41.0, -3.0)), 3)  # type: ignore[arg-type]
+    with pytest.raises(itzma.InvalidAttrs):
+        ns.search(GeoNearest("tag", origin), 3)

@@ -225,7 +225,127 @@ class Named:
         }
 
 
-Source = Dense | Sparse | Lookup | Named
+@dataclass(frozen=True)
+class Facet:
+    """Count the values of the attribute ``field``, returning the
+    ``limit`` most frequent, ties by value. ``scope`` is what is counted:
+    ``"eligible"`` every live record passing the filter, ``"candidates"`` the
+    window the sources returned, ``"page"`` the returned hits. ``ranges`` are
+    ascending bucket edges for a number field."""
+
+    field: str
+    scope: Literal["eligible", "candidates", "page"] = "eligible"
+    limit: int = 10
+    ranges: Sequence[float] | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if self.scope not in ("eligible", "candidates", "page"):
+            raise InvalidInput('a facet scope is "eligible", "candidates" or "page"')
+        wire: dict[str, Any] = {
+            "field": self.field,
+            "scope": self.scope,
+            "limit": _index(self.limit, "limit"),
+        }
+        if self.ranges is not None:
+            wire["ranges"] = [_optional_finite(edge, "ranges") for edge in self.ranges]
+        return wire
+
+
+@dataclass(frozen=True)
+class FacetCount:
+    """One value of a facet and how many records hold it; a ranged facet's
+    value is ``{"from": .., "to": ..}`` with ``None`` for an open end."""
+
+    value: Any
+    count: int
+
+
+@dataclass(frozen=True)
+class FacetResult:
+    """A facet's counts and what they were counted over. ``null`` and
+    ``missing`` count records with a null or no value, ``other`` those whose
+    value fell past ``limit``."""
+
+    field: str
+    scope: Literal["eligible", "candidates", "page"]
+    counts: list[FacetCount]
+    null: int
+    missing: int
+    other: int
+
+    @staticmethod
+    def _from(raw: Mapping[str, Any]) -> FacetResult:
+        return FacetResult(
+            raw["field"],
+            raw["scope"],
+            [FacetCount(c["value"], c["count"]) for c in raw["counts"]],
+            raw["null"],
+            raw["missing"],
+            raw["other"],
+        )
+
+
+@dataclass(frozen=True)
+class Similar:
+    """The records like the stored record ``id``: its own vector,
+    read at the request's snapshot, searched as ``Dense`` is, or as ``Named``
+    when ``field`` names a vector field. The seed itself is never returned. A
+    seed that is missing, fails the filter or has no vector for the field gives
+    an empty source. ``rerank``, ``nprobe``, ``exact``, ``depth``,
+    ``max_distance``, ``label`` and ``max_bytes`` are as for ``Dense``."""
+
+    id: str
+    field: str | None = None
+    rerank: int | None = 4
+    nprobe: int | None = None
+    exact: bool = False
+    depth: int | None = None
+    max_distance: float | None = None
+    label: str | None = None
+    max_bytes: int | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.id,
+            "rerank": _int(self.rerank, "rerank"),
+            "nprobe": _int(self.nprobe, "nprobe"),
+            "exact": bool(self.exact),
+            "depth": _int(self.depth, "depth"),
+            "max_distance": _optional_finite(self.max_distance, "max_distance"),
+            **_named(self.label, self.max_bytes),
+        }
+        if self.field is not None:
+            wire["field"] = self.field
+        return {"similar": wire}
+
+
+@dataclass(frozen=True)
+class GeoNearest:
+    """The records nearest ``origin`` in the ``geo_point`` field ``field``
+    (experimental like every geo feature): exact, whatever the
+    segments, by haversine metres then id. The request's filter applies; a
+    record with no point is never a candidate. A hit's ``SourceMatch.raw`` is
+    the distance in metres. ``depth`` and ``label`` are as for ``Dense``."""
+
+    field: str
+    origin: GeoPoint
+    depth: int | None = None
+    label: str | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if not isinstance(self.origin, GeoPoint):
+            raise InvalidInput(f"origin is a GeoPoint, got {type(self.origin).__name__}")
+        return {
+            "geo_nearest": {
+                "field": self.field,
+                "origin": {"lat": self.origin.lat, "lon": self.origin.lon},
+                "depth": _int(self.depth, "depth"),
+                **_named(self.label, None),
+            }
+        }
+
+
+Source = Dense | Sparse | Lookup | Named | Similar | GeoNearest
 
 
 @dataclass(frozen=True)
@@ -783,6 +903,8 @@ class SearchResponse:
     context: list[ParentContext] = field(default_factory=list)
     parent_snapshot: Snapshot | None = None
     truncated_sources: list[int] = field(default_factory=list)
+    next: str | None = None
+    facets: list[FacetResult] = field(default_factory=list)
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -826,23 +948,27 @@ class SearchResponse:
                 else Snapshot(raw["parent_snapshot"]["generation"], raw["parent_snapshot"]["seq"])
             ),
             truncated_sources=list(raw.get("truncated_sources", [])),
+            next=raw.get("next"),
+            facets=[FacetResult._from(facet) for facet in raw.get("facets", [])],
         )
 
 
 def _sources(sources: Source | Sequence[Source]) -> list[Source]:
-    if isinstance(sources, (Dense, Sparse, Lookup, Named)):
+    if isinstance(sources, (Dense, Sparse, Lookup, Named, Similar, GeoNearest)):
         return [sources]
     if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
         raise InvalidInput(
-            "search takes a Dense, Sparse, Lookup or Named source, or a list of them"
+            "search takes a Dense, Sparse, Lookup, Named, Similar or GeoNearest source, "
+            "or a list of them"
         )
     listed = list(sources)
     if not listed:
         raise InvalidInput("search needs at least one source")
     for source in listed:
-        if not isinstance(source, (Dense, Sparse, Lookup, Named)):
+        if not isinstance(source, (Dense, Sparse, Lookup, Named, Similar, GeoNearest)):
             raise InvalidInput(
-                f"a source is a Dense, Sparse, Lookup or Named, got {type(source).__name__}"
+                "a source is a Dense, Sparse, Lookup, Named, Similar or GeoNearest, "
+                f"got {type(source).__name__}"
             )
     return listed
 
@@ -877,6 +1003,23 @@ def _assembly(assembly: ContextAssembly | None) -> dict[str, Any]:
     if not isinstance(assembly, ContextAssembly):
         raise InvalidInput(f"assembly is a ContextAssembly, got {type(assembly).__name__}")
     return {"assembly": assembly._to_wire()}
+
+
+def _facets(facets: Sequence[Facet]) -> dict[str, Any]:
+    if isinstance(facets, (str, bytes)) or not isinstance(facets, Sequence):
+        raise InvalidInput("facets is a list of Facet")
+    for facet in facets:
+        if not isinstance(facet, Facet):
+            raise InvalidInput(f"a facet is a Facet, got {type(facet).__name__}")
+    return {"facets": [facet._to_wire() for facet in facets]} if facets else {}
+
+
+def _cursor(cursor: str | None) -> dict[str, str]:
+    if cursor is None:
+        return {}
+    if not isinstance(cursor, str):
+        raise InvalidInput(f"cursor is the next of a response, a str, got {type(cursor).__name__}")
+    return {"cursor": cursor}
 
 
 def _trace(trace: SearchTrace) -> Any:
@@ -937,6 +1080,8 @@ def _request_json(
     depth_policy: DepthPolicy | None = None,
     diversity: Diversity | None = None,
     assembly: ContextAssembly | None = None,
+    cursor: str | None = None,
+    facets: Sequence[Facet] = (),
 ) -> str:
     """The core's ``SearchRequest`` as JSON."""
     ranking = ranking or Ranking()
@@ -953,6 +1098,8 @@ def _request_json(
             "depth_policy": _depth_policy(depth_policy),
             **_diversity(diversity),
             **_assembly(assembly),
+            **_cursor(cursor),
+            **_facets(facets),
         },
         allow_nan=False,
     )
@@ -980,6 +1127,8 @@ class SearchQuery:
     depth_policy: DepthPolicy | None = None
     diversity: Diversity | None = None
     assembly: ContextAssembly | None = None
+    cursor: str | None = None
+    facets: Sequence[Facet] = ()
 
     def _to_json(self) -> str:
         if self.top_k < 0:
@@ -1006,6 +1155,8 @@ class SearchQuery:
             self.depth_policy,
             self.diversity,
             self.assembly,
+            self.cursor,
+            self.facets,
         )
 
 
