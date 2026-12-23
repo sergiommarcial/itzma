@@ -210,15 +210,17 @@ pub use query::{DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, QueryOptions};
 pub use recover::RecoverReport;
 pub use retrieval::{
     BaseExplain, BaseScore, Boost, Bound, Budget, ContextAssembly, ContextChunk, ContextHydrate,
-    Contribution, ContributionInput, DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS,
-    DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN,
-    DEFAULT_TRACE_IDS, Decay, DenseSource, DepthPolicy, Diversity, DropReason, Evidence, Expansion,
-    Explanation, Fingerprint, Fusion, GeoDistance, GetOptions, GetResult, GroupBy, GroupCount,
+    Contribution, ContributionInput, Cursor, DEFAULT_EXPANSION_CANDIDATES,
+    DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR,
+    DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS, Decay, DenseSource, DepthPolicy, Diversity,
+    DropReason, Evidence, Expansion, Explanation, FacetCount, FacetResult, FacetScope, FacetSpec,
+    Fingerprint, Fusion, GeoDistance, GeoNearestSource, GetOptions, GetResult, GroupBy, GroupCount,
     IndexLabel, LookupOptions, LookupSource, MAX_BATCH, MAX_BOOSTS, MAX_CONTEXT_WINDOW,
-    MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES, MissingGroup, Mmr, NamedSource, ParentContext,
-    ParentHandle, ParentSource, Pin, Record, SearchHit, SearchRequest, SearchResponse, Snapshot,
-    SourceLabel, SourceMatch, SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage,
-    StageTrace, Trace, TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
+    MAX_CURSOR_POSITIONS, MAX_FACET_LIMIT, MAX_FACETS, MAX_GET_IDS, MAX_LOOKUP_VALUES, MAX_SOURCES,
+    MissingGroup, Mmr, NamedSource, ParentContext, ParentHandle, ParentSource, Pin, Record,
+    SearchHit, SearchRequest, SearchResponse, SimilarSource, Snapshot, SourceLabel, SourceMatch,
+    SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace,
+    TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
 };
 pub use search::Hit;
 pub use segment::Matrix;

@@ -44,6 +44,7 @@ use crate::recover::{self, RecoverReport};
 use crate::retrieval::batch::{self, MAX_BATCH};
 use crate::retrieval::context::{self, Budget, ContextAssembly, ParentContext, ParentSource};
 use crate::retrieval::diversity::{self, Bound};
+use crate::retrieval::facet::{self, Counter, FacetScope, FacetSpec};
 use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
 use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
 use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions, Record};
@@ -2050,7 +2051,10 @@ impl Namespace {
     /// # Errors
     ///
     /// Input validation errors and errors reading the namespace, including
-    /// [`ItzmaError::ReadBudgetExceeded`].
+    /// [`ItzmaError::ReadBudgetExceeded`]. A request with a cursor fails with
+    /// [`ItzmaError::CursorExpired`] when the namespace has changed since the
+    /// cursor was made (a write, a compaction or an index build), since there
+    /// is no history to read the old state from.
     ///
     /// ```
     /// # async fn example(ns: &itzma_core::Namespace) -> itzma_core::Result<()> {
@@ -2060,8 +2064,20 @@ impl Namespace {
     /// # }
     /// ```
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
-        let mut response = self.search_checked(request).await?;
+        request.check(&self.schema)?;
+        let (resume, inner) = match crate::retrieval::cursor::open(request)? {
+            Some((resume, inner)) => (Some(resume), Some(inner)),
+            None => (None, None),
+        };
+        let mut response = self
+            .search_checked(inner.as_ref().unwrap_or(request))
+            .await?;
         request.stamp_labels(&mut response);
+        crate::retrieval::cursor::close(request, resume, &mut response)?;
+        if !request.facets.is_empty() {
+            let counted = std::mem::take(&mut response.facets);
+            response.facets = facet::assemble(&request.facets, counted, &response.hits);
+        }
         Ok(response)
     }
 
@@ -2155,6 +2171,8 @@ impl Namespace {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
+            facets: Vec::new(),
         })
     }
 
@@ -2397,6 +2415,8 @@ impl Namespace {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
+            facets: Vec::new(),
         })
     }
 
@@ -2451,6 +2471,8 @@ impl Namespace {
             cut_lists,
             mut rank_trace,
         } = finished;
+        rank_trace.eligible = gathered.eligible.as_ref().map(|e| (e.live, e.in_scope));
+        let facets = facet::counted(&request.facets, gathered.eligible.take(), &cut_lists);
         rank_trace.expansions = (1..=gathered.rounds)
             .map(|round| {
                 let total = |round| {
@@ -2537,6 +2559,8 @@ impl Namespace {
             context,
             parent_snapshot,
             truncated_sources,
+            next: None,
+            facets,
         })
     }
 
@@ -2564,7 +2588,7 @@ impl Namespace {
                 seq.store(state.last_seq, Ordering::Relaxed);
                 Ok(state.layer.clone())
             });
-            let outcome = if request.top_k == 0 {
+            let outcome = if request.top_k == 0 && !request.has_eligible_facets() {
                 tail.get().await.map(|_| Gathered::default())
             } else {
                 self.hybrid_rounds(request, now, &plan.manifest, &tail, &budget, tracings)
@@ -2590,12 +2614,95 @@ impl Namespace {
         }
     }
 
+    /// The attempt's rounds, and beside them the one pass over every eligible
+    /// record when a facet asks for it, on the same manifest, tail and
+    /// budget. The pass runs once per attempt, never once per round.
+    async fn hybrid_rounds<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let gather = async {
+            if request.top_k == 0 {
+                return Ok(Gathered::default());
+            }
+            self.gather_rounds(request, now, manifest, tail, budget, tracings)
+                .await
+        };
+        let (mut gathered, eligible) = futures::try_join!(
+            gather,
+            self.eligible_facets(request, manifest, tail, budget)
+        )?;
+        gathered.eligible = eligible;
+        Ok(gathered)
+    }
+
+    /// Count every live record that passes the request's filter into each
+    /// `Eligible` facet: the scan merge at the attempt's snapshot, reading no
+    /// vector, charged to the request's one budget. The read cost grows with
+    /// the namespace, since there is no attribute-index shortcut.
+    async fn eligible_facets<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+    ) -> Result<Option<facet::Eligible>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let specs: Vec<&FacetSpec> = request
+            .facets
+            .iter()
+            .filter(|facet| facet.scope == FacetScope::Eligible)
+            .collect();
+        if specs.is_empty() {
+            return Ok(None);
+        }
+        let everything = Predicate::And(Vec::new());
+        let fields: Vec<String> = specs.iter().map(|spec| spec.field.clone()).collect();
+        let decoded = self.decoded();
+        let scan = filter::Scan {
+            store: &*self.query_store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            predicate: request.filter.as_ref().unwrap_or(&everything),
+            limit: usize::MAX,
+            after: None,
+            budget,
+            policy: &self.read_policy,
+            attr_indexes: &manifest.attr_indexes,
+            attrs: &self.schema.attrs,
+            decoded: decoded.as_ref(),
+            project: Some(&fields),
+        };
+        let mut counters: Vec<Counter<'_>> = specs.into_iter().map(Counter::new).collect();
+        let counted = filter::count(&scan, manifest, tail.get(), |attrs| {
+            counters.iter_mut().for_each(|counter| counter.add(attrs));
+        })
+        .await?;
+        Ok(Some(facet::Eligible {
+            results: counters.into_iter().map(Counter::finish).collect(),
+            live: counted.live,
+            in_scope: counted.eligible,
+        }))
+    }
+
     /// The attempt's rounds: the sources and pins once, and when the
     /// diversity stage leaves the page short and a source could say more, again
     /// at twice the depth, on the same manifest, tail and budget. The lists
     /// come back from the last round, so the result is the request at that
     /// depth.
-    async fn hybrid_rounds<F, Fut>(
+    async fn gather_rounds<F, Fut>(
         &self,
         request: &SearchRequest,
         now: i64,
@@ -2768,7 +2875,7 @@ impl Namespace {
             .context_once(
                 request,
                 assembly,
-                &finished.hits,
+                finished.hits.get(request.skip..).unwrap_or_default(),
                 manifest,
                 tail,
                 budget,
@@ -3226,8 +3333,207 @@ impl Namespace {
                         .collect(),
                 })
             }
+            SourceSpec::Similar(similar) => {
+                self.similar_once(request, at, similar, &read, tail).await
+            }
+            SourceSpec::GeoNearest(nearest) => {
+                let depth = request.depth_of(at);
+                let hits = self
+                    .nearest_once(nearest, depth, request, &read, tail)
+                    .await?;
+                Ok(SourceList {
+                    kind: SourceKind::Dense,
+                    truncated: false,
+                    hits,
+                })
+            }
             SourceSpec::Lookup(lookup) => self.lookup_once(request, at, lookup, &read, tail).await,
         }
+    }
+
+    /// A similar source's seed vector as of `read`'s manifest and `tail`: the
+    /// default vector, or the named `field`'s. `None` when the seed is
+    /// missing, fails the request's filter or has no such vector.
+    async fn seed_vector(
+        &self,
+        request: &SearchRequest,
+        similar: &crate::retrieval::SimilarSource,
+        field: Option<(&str, crate::document::VectorField)>,
+        read: &SearchRead<'_>,
+        tail: &Arc<Layer>,
+    ) -> Result<Option<Vec<f32>>> {
+        let options = GetOptions {
+            vectors: field.is_none(),
+            named: field.map(|(name, f)| (name.to_owned(), f.dim)),
+            ..GetOptions::default()
+        };
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let ids = BTreeSet::from([similar.id.clone()]);
+        let mut found = get::run_wanted(
+            &open,
+            read.manifest,
+            std::future::ready(Ok(tail.clone())),
+            &get::Wanted::Ids(&ids),
+        )
+        .await?;
+        Ok(match found.remove(&similar.id) {
+            Some(get::Found::Doc(seed))
+                if request
+                    .filter
+                    .as_ref()
+                    .is_none_or(|p| p.matches(seed.attrs.as_ref())) =>
+            {
+                if field.is_some() {
+                    seed.named
+                } else {
+                    seed.vector
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// A similar source's records against `manifest` and `tail`: the seed's
+    /// vector read there, then its nearest eligible neighbours with the seed
+    /// left out. The engine is asked for one more than `depth`, so dropping
+    /// the seed still leaves `depth` others.
+    async fn similar_once(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        similar: &crate::retrieval::SimilarSource,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<SourceList> {
+        let depth = request.depth_of(at);
+        let field = match &similar.field {
+            Some(name) => Some((name.as_str(), self.vector_field(name)?)),
+            None => None,
+        };
+        let tail = tail.await?;
+        let Some(vector) = self
+            .seed_vector(request, similar, field, read, &tail)
+            .await?
+        else {
+            if let Some(recorder) = read.recorder {
+                recorder.begin(
+                    vec![crate::retrieval::SourceLabel::Seed {
+                        id: similar.id.clone(),
+                    }],
+                    false,
+                );
+                recorder.stop(0, crate::retrieval::SourceStop::SeedMissing);
+            }
+            return Ok(SourceList {
+                kind: SourceKind::Dense,
+                truncated: read.budget.truncated(),
+                hits: Vec::new(),
+            });
+        };
+        let options = QueryOptions::default()
+            .rerank(similar.rerank)
+            .nprobe(similar.nprobe)
+            .exact(similar.exact)
+            .filter(request.filter.clone());
+        let hits = self
+            .query_once(
+                field,
+                &vector,
+                depth.saturating_add(1),
+                &options,
+                read,
+                std::future::ready(Ok(tail)),
+            )
+            .await?;
+        Ok(SourceList {
+            kind: SourceKind::Dense,
+            truncated: read.budget.truncated(),
+            hits: hits
+                .into_iter()
+                .filter(|hit| hit.id != similar.id)
+                .take(depth)
+                .map(|hit| ListedHit {
+                    id: hit.id,
+                    raw: Some(hit.distance),
+                    attrs: hit.attrs,
+                })
+                .collect(),
+        })
+    }
+
+    /// A nearest-first geo source's records against `read`'s manifest and
+    /// `tail`: the `depth` eligible records nearest the origin, with their
+    /// distance in metres as `raw`.
+    async fn nearest_once(
+        &self,
+        nearest: &crate::retrieval::GeoNearestSource,
+        depth: usize,
+        request: &SearchRequest,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<ListedHit>> {
+        let tail = tail.await?;
+        let options = GetOptions::default();
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let query = crate::retrieval::nearest::Query {
+            field: &nearest.field,
+            origin: nearest.origin,
+            depth,
+            filter: request.filter.as_ref(),
+        };
+        let outcome = crate::retrieval::nearest::run(&open, read.manifest, tail, &query).await?;
+        if let Some(recorder) = read.recorder {
+            recorder.begin(
+                vec![crate::retrieval::SourceLabel::Nearest {
+                    field: nearest.field.clone(),
+                }],
+                false,
+            );
+            recorder.batch(
+                0,
+                crate::retrieval::trace::BatchRecord {
+                    rows: outcome.rows,
+                    rest_lower_bound: None,
+                    exhausted: !outcome.pruned,
+                },
+            );
+            recorder.stop(
+                0,
+                if outcome.pruned {
+                    crate::retrieval::SourceStop::Bound
+                } else {
+                    crate::retrieval::SourceStop::Exhausted
+                },
+            );
+        }
+        Ok(outcome
+            .hits
+            .into_iter()
+            .map(|hit| ListedHit {
+                id: hit.id,
+                // Metres as `f32`: the list's order is by the exact `f64`.
+                raw: Some(hit.distance_m as f32),
+                attrs: hit.attrs,
+            })
+            .collect())
     }
 
     /// A lookup source's records against `manifest` and `tail`: the request's
@@ -3332,7 +3638,8 @@ impl Namespace {
                 SourceSpec::Dense(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Sparse(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Lookup(_) => (None, 0),
-                SourceSpec::Named(_) => (Some(self.scorer_of(source)?), 0),
+                SourceSpec::Named(_) | SourceSpec::Similar(_) => (Some(self.scorer_of(source)?), 0),
+                SourceSpec::GeoNearest(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -3363,6 +3670,7 @@ impl Namespace {
             predicate: None,
             after: None,
             until: None,
+            project: None,
             mode: scan::merge::Mode::Forward {
                 window_bytes: scan::merge::window_bytes(
                     self.read_budget,
@@ -3467,6 +3775,15 @@ impl Namespace {
                     "an exhaustive search of a named vector source is not built yet",
                 ));
             }
+            SourceSpec::Similar(_) => {
+                return Err(ItzmaError::InvalidQuery(
+                    "an exhaustive search of a similar source is not built yet",
+                ));
+            }
+            SourceSpec::GeoNearest(nearest) => exhaustive::Scorer::Geo {
+                field: nearest.field.clone(),
+                origin: nearest.origin,
+            },
         }))
     }
 
@@ -3494,6 +3811,16 @@ impl Namespace {
                         "an exhaustive search of a named vector source is not built yet",
                     ));
                 }
+                SourceSpec::Similar(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "an exhaustive search of a similar source is not built yet",
+                    ));
+                }
+                SourceSpec::GeoNearest(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "this source runs through a hybrid search",
+                    ));
+                }
             });
             let open = scan::merge::Open {
                 store: read.store,
@@ -3507,6 +3834,7 @@ impl Namespace {
                 predicate: None,
                 after: None,
                 until: None,
+                project: None,
                 mode: scan::merge::Mode::Forward {
                     window_bytes: scan::merge::window_bytes(
                         self.read_budget,
@@ -3542,7 +3870,10 @@ impl Namespace {
                 self.sparse_once(&source.vector, request.top_k, &options, read, tail)
                     .await
             }
-            SourceSpec::Lookup(_) | SourceSpec::Named(_) => Err(ItzmaError::InvalidQuery(
+            SourceSpec::Lookup(_)
+            | SourceSpec::Named(_)
+            | SourceSpec::Similar(_)
+            | SourceSpec::GeoNearest(_) => Err(ItzmaError::InvalidQuery(
                 "this source runs through a hybrid search",
             )),
         }
@@ -3811,6 +4142,7 @@ impl Namespace {
                 decoded: decoded.as_ref(),
                 attr_indexes: &plan.manifest.attr_indexes,
                 attrs: &self.schema.attrs,
+                project: None,
             };
             let reader = self.reader(&budget);
             let tail = self.views.tail(&reader, &plan);

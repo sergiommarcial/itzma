@@ -27,6 +27,8 @@ object_store = "0.14"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The request digest inside a search cursor (retrieval/cursor.rs).
+sha2 = "0.11"
 # The streaming ingest's channel (stream.rs). Already in the tree through
 # object_store; only the sync primitives are used.
 tokio = { version = "1", default-features = false, features = ["sync"] }

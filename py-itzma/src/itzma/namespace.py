@@ -34,6 +34,7 @@ from itzma.search import (
     ContextAssembly,
     DepthPolicy,
     Diversity,
+    Facet,
     Fusion,
     GeoDistance,
     Pin,
@@ -435,7 +436,9 @@ class Namespace(_Handle):
         a ``payload`` (bytes, up to 1 MiB): a ``"payload"`` key in a row, a
         binary ``payload`` column in an Arrow table, or ``payloads=`` beside
         ``ids=``. It is stored apart from the attributes and read only by
-        ``get(..., payload=True)``. A big unkeyed
+        ``get(..., payload=True)``. Named vector fields (``"named": {field:
+        vector}`` in a row) come in an Arrow table as a ``named`` struct column
+        with one list of floats per field, null for a record without it. A big unkeyed
         write is split into batches; if one fails, the error's ``last_seq``
         says how far it got. ``key`` makes the write idempotent;
         ``retry_from`` looks for an earlier attempt from that sequence number.
@@ -502,8 +505,23 @@ class Namespace(_Handle):
         depth_policy: DepthPolicy | None = None,
         diversity: Diversity | None = None,
         assembly: ContextAssembly | None = None,
+        cursor: str | None = None,
+        facets: Sequence[Facet] = (),
     ) -> SearchResponse:
-        """Search one or several sources with optional rank fusion."""
+        """Search one or several sources with optional rank fusion.
+
+        ``cursor`` is the ``next`` of the previous response, passed with the
+        same request: it returns the following page. A full page has a
+        ``next``, the last one has none. A changed request, a forged cursor or
+        one past 10,000 positions is ``InvalidQuery``; a cursor from before a
+        write, delete, compaction or index build is ``CursorExpired``.
+
+        ``facets`` (``Facet``, at most eight) count the values of an
+        attribute, and every result says its ``scope``: ``"eligible"`` counts
+        every live record that passes ``filter`` (exact, bounded by the read
+        budget, whatever ``top_k`` is), ``"candidates"`` the window the
+        sources returned and ``"page"`` the returned hits.
+        """
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
         request = _request_json(
             sources,
@@ -517,6 +535,8 @@ class Namespace(_Handle):
             depth_policy,
             diversity,
             assembly,
+            cursor,
+            facets,
         )
         return SearchResponse._from_json(
             self._handle().search(request, parents=_parent_handle(assembly))
@@ -844,6 +864,8 @@ class AsyncNamespace(_Handle):
         depth_policy: DepthPolicy | None = None,
         diversity: Diversity | None = None,
         assembly: ContextAssembly | None = None,
+        cursor: str | None = None,
+        facets: Sequence[Facet] = (),
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -859,6 +881,8 @@ class AsyncNamespace(_Handle):
             depth_policy,
             diversity,
             assembly,
+            cursor,
+            facets,
         )
         return SearchResponse._from_json(
             await self._handle().search_async(request, parents=_parent_handle(assembly))

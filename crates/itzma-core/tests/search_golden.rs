@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use itzma_core::geo::GeoPoint;
 use itzma_core::{
     AttrSchema, AttrType, Budget, ChunkIds, ContextAssembly, DenseSource, Diversity, Document,
-    Fusion, GroupBy, Metric, NamedSource, Namespace, ParentSource, Predicate, Schema,
-    SearchRequest, SourceSpec, SparseSource, TextCompare, VectorField,
+    FacetScope, FacetSpec, Fusion, GroupBy, Metric, NamedSource, Namespace, ParentSource,
+    Predicate, Schema, SearchRequest, SimilarSource, SourceSpec, SparseSource, TextCompare,
+    VectorField,
 };
 use object_store::memory::InMemory;
 
@@ -16,6 +18,10 @@ const EXPECTED_CONTEXT: u64 = 0xf9f22e432913a73c;
 /// The digest of the batch and named vector answers below, over a catalogue of
 /// their own.
 const EXPECTED_BATCH_NAMED: u64 = 0x940a7fdf885272ed;
+
+/// The digest of the navigation answers below (cursor pages, facets, nearest
+/// and similar records), over a catalogue of their own.
+const EXPECTED_NAVIGATION: u64 = 0x19e2370fea6758d2;
 
 fn digest_of(value: &impl serde::Serialize) -> u64 {
     serde_json::to_vec(value)
@@ -65,7 +71,10 @@ async fn search_answers_have_stable_ids_scores_and_source_ranks() {
     for request in [dense, hybrid, diverse] {
         let response = ns.search(&request).await.unwrap();
         let reference = ns.search(&request.exhaustive(true)).await.unwrap();
-        assert_eq!(response, reference);
+        // A page's cursor names its own request, and the exhaustive one is a
+        // different request, so the rows are what must agree.
+        assert_eq!(response.hits, reference.hits);
+        assert_eq!(response.snapshot, reference.snapshot);
         answers.push(
             response
                 .hits
@@ -261,6 +270,125 @@ async fn batch_and_named_answers_have_stable_ids_scores_and_labels() {
     let digest = digest_of(&answers);
     assert_eq!(
         digest, EXPECTED_BATCH_NAMED,
+        "digest {digest:#018x}, answers {answers:?}"
+    );
+}
+
+#[tokio::test]
+async fn navigation_answers_have_stable_pages_facets_nearest_and_similar() {
+    let schema = Schema::new(2, Metric::L2).with_attrs(
+        AttrSchema::new()
+            .field("brand", AttrType::Text)
+            .field("loc", AttrType::GeoPoint),
+    );
+    let ns = Namespace::create(Arc::new(InMemory::new()), "navigation-golden", schema)
+        .await
+        .unwrap();
+    let brands = ["acme", "delta", "ember"];
+    let docs: Vec<Document> = (0..30u32)
+        .map(|n| {
+            let attrs = match n % 7 {
+                // No brand at all, and a null brand: two different gaps.
+                5 => {
+                    serde_json::json!({ "loc": { "lat": 44.0 + f64::from(n) / 10.0, "lon": 2.0 } })
+                }
+                6 => serde_json::json!({
+                    "brand": null,
+                    "loc": { "lat": 44.0 + f64::from(n) / 10.0, "lon": 2.0 },
+                }),
+                _ => serde_json::json!({
+                    "brand": brands[(n % 3) as usize],
+                    "loc": { "lat": 44.0 + f64::from(n) / 10.0, "lon": 2.0 },
+                }),
+            };
+            Document {
+                id: format!("n{n:03}"),
+                vector: vec![(n % 10) as f32, (n / 10) as f32],
+                attrs: Some(attrs),
+                sparse: None,
+                payload: None,
+                named: Default::default(),
+            }
+        })
+        .collect();
+    ns.upsert(docs).await.unwrap();
+    ns.compact(&Default::default()).await.unwrap();
+
+    let summarize = |response: &itzma_core::SearchResponse| {
+        response
+            .hits
+            .iter()
+            .map(|hit| {
+                let sources: Vec<_> = hit
+                    .sources
+                    .iter()
+                    .map(|m| (m.source, m.rank, m.raw.map(f32::to_bits)))
+                    .collect();
+                (hit.id.clone(), hit.score.map(f32::to_bits), sources)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Three pages of one request, each handed the cursor of the one before.
+    let walk = SearchRequest::dense(vec![4.0, 1.0], 4);
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    for _ in 0..3 {
+        let page = ns
+            .search(&walk.clone().cursor(cursor.take()))
+            .await
+            .unwrap();
+        pages.push(summarize(&page));
+        cursor = page.next;
+    }
+    let whole = ns
+        .search(&SearchRequest::dense(vec![4.0, 1.0], 12))
+        .await
+        .unwrap();
+    assert_eq!(
+        pages
+            .iter()
+            .flatten()
+            .map(|h| h.0.clone())
+            .collect::<Vec<_>>(),
+        whole.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+        "three pages are one search of twelve"
+    );
+
+    let facets = ns
+        .search(&SearchRequest::dense(vec![4.0, 1.0], 3).facets(vec![
+            FacetSpec::new("brand", FacetScope::Eligible, 10),
+            FacetSpec::new("brand", FacetScope::Candidates, 10),
+            FacetSpec::new("brand", FacetScope::Page, 10),
+        ]))
+        .await
+        .unwrap();
+
+    let origin = GeoPoint::new(45.0, 2.0).unwrap();
+    let nearest = ns
+        .search(&SearchRequest::geo_nearest("loc", origin, 5))
+        .await
+        .unwrap();
+    let reference = ns
+        .search(&SearchRequest::geo_nearest("loc", origin, 5).exhaustive(true))
+        .await
+        .unwrap();
+    assert_eq!(nearest.hits, reference.hits);
+
+    let mut similar = SearchRequest::dense(vec![0.0, 0.0], 4);
+    similar.sources[0] = SourceSpec::Similar(SimilarSource::new("n012"));
+    let similar = ns.search(&similar).await.unwrap();
+    assert!(similar.hits.iter().all(|hit| hit.id != "n012"));
+
+    let answers = (
+        pages,
+        &facets.facets,
+        summarize(&nearest),
+        summarize(&similar),
+    );
+    let digest = digest_of(&answers);
+    assert_eq!(
+        digest, EXPECTED_NAVIGATION,
         "digest {digest:#018x}, answers {answers:?}"
     );
 }

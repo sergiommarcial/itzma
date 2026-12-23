@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
 use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentSource};
+use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
-use crate::document::{Schema, SparseVector};
+use super::facet::{FacetResult, FacetSpec};
+use crate::document::{Schema, SparseVector, validate_id};
 use crate::error::{ItzmaError, Result};
 use crate::predicate::{self, Predicate};
 use crate::query::DEFAULT_RERANK;
@@ -180,6 +182,20 @@ pub struct SearchRequest {
     /// filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly: Option<ContextAssembly>,
+    /// Where the page starts: the `next` of the previous response, with the
+    /// same request. It works only while the namespace is unchanged since
+    /// that response; otherwise the search fails with `CursorExpired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+    /// Counts of attribute values to return beside the hits, each stating
+    /// what it counts. At most [`MAX_FACETS`](super::MAX_FACETS).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<FacetSpec>,
+    /// How many leading hits a cursor's page drops: the request a cursor
+    /// expands to runs `positions + top_k` deep, and the first `positions` hits
+    /// were returned already. Set only when a cursor is opened.
+    #[serde(skip)]
+    pub(crate) skip: usize,
 }
 
 /// Which `geo_point` field to measure each hit's distance on, and from where.
@@ -208,6 +224,20 @@ impl SearchRequest {
     #[must_use]
     pub fn dense(vector: Vec<f32>, top_k: usize) -> Self {
         Self::with_source(SourceSpec::Dense(DenseSource::new(vector)), top_k)
+    }
+
+    /// A search for the `top_k` eligible records whose `geo_point` `field`
+    /// is nearest `origin`.
+    #[must_use]
+    pub fn geo_nearest(
+        field: impl Into<String>,
+        origin: crate::geo::GeoPoint,
+        top_k: usize,
+    ) -> Self {
+        Self::with_source(
+            SourceSpec::GeoNearest(GeoNearestSource::new(field, origin)),
+            top_k,
+        )
     }
 
     /// A search for the `top_k` best sparse matches of `vector`.
@@ -242,6 +272,9 @@ impl SearchRequest {
             depth_policy: None,
             diversity: None,
             assembly: None,
+            cursor: None,
+            facets: Vec::new(),
+            skip: 0,
         }
     }
 
@@ -276,6 +309,7 @@ impl SearchRequest {
         };
         let field_of = |at: usize| match self.sources.get(at) {
             Some(SourceSpec::Named(named)) => Some(named.field.clone()),
+            Some(SourceSpec::Similar(similar)) => similar.field.clone(),
             _ => None,
         };
         if let Some(trace) = &mut response.trace {
@@ -336,6 +370,8 @@ impl SearchRequest {
                 SourceSpec::Sparse(source) => source.depth = depth,
                 SourceSpec::Lookup(source) => source.depth = depth,
                 SourceSpec::Named(source) => source.depth = depth,
+                SourceSpec::Similar(source) => source.depth = depth,
+                SourceSpec::GeoNearest(source) => source.depth = depth,
             }
         }
         std::borrow::Cow::Owned(deeper)
@@ -432,6 +468,20 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`facets`](Self::facets).
+    #[must_use]
+    pub fn facets(mut self, facets: Vec<FacetSpec>) -> Self {
+        self.facets = facets;
+        self
+    }
+
+    /// Set [`cursor`](Self::cursor).
+    #[must_use]
+    pub fn cursor(mut self, cursor: Option<Cursor>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
     /// Set [`now`](Self::now).
     #[must_use]
     pub fn now(mut self, now: Option<i64>) -> Self {
@@ -463,6 +513,7 @@ impl SearchRequest {
         self.scored()
             || self.is_diverse()
             || self.assembly.is_some()
+            || !self.facets.is_empty()
             || !self.pins.is_empty()
             || self.explain
             || self
@@ -474,12 +525,16 @@ impl SearchRequest {
             || self
                 .sources
                 .iter()
-                .any(|source| matches!(source, SourceSpec::Named(_)))
+                .any(|source| matches!(
+                    source,
+                    SourceSpec::Named(_) | SourceSpec::Similar(_) | SourceSpec::GeoNearest(_)
+                ))
             || self.sources.iter().any(|source| match source {
                 SourceSpec::Dense(dense) => dense.max_distance.is_some(),
                 SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
                 SourceSpec::Named(named) => named.max_distance.is_some(),
-                SourceSpec::Lookup(_) => false,
+                SourceSpec::Similar(similar) => similar.max_distance.is_some(),
+                SourceSpec::Lookup(_) | SourceSpec::GeoNearest(_) => false,
             })
     }
 
@@ -523,6 +578,20 @@ impl SearchRequest {
                         ));
                     }
                 }
+                SourceSpec::Similar(similar) => {
+                    similar.check(schema)?;
+                    check_depth(similar.depth)?;
+                    check_threshold(similar.max_distance)?;
+                    if self.exhaustive {
+                        return Err(ItzmaError::InvalidQuery(
+                            "an exhaustive search of a similar source is not built yet",
+                        ));
+                    }
+                }
+                SourceSpec::GeoNearest(nearest) => {
+                    nearest.check(schema)?;
+                    check_depth(nearest.depth)?;
+                }
                 SourceSpec::Lookup(lookup) => {
                     let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
                     super::get::check_lookup(&schema.attrs, &lookup.field, &values)?;
@@ -543,6 +612,7 @@ impl SearchRequest {
         self.check_ranking(schema)?;
         self.check_diversity(schema)?;
         self.check_assembly(schema)?;
+        self.check_navigation(schema)?;
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -551,6 +621,61 @@ impl SearchRequest {
 }
 
 impl SearchRequest {
+    /// The cursor and the facets, before any read.
+    fn check_navigation(&self, schema: &Schema) -> Result<()> {
+        if let Some(cursor) = &self.cursor {
+            if cursor.as_str().len() > super::cursor::MAX_CURSOR_BYTES {
+                return Err(ItzmaError::InvalidQuery("the cursor is too long"));
+            }
+        }
+        if self.facets.len() > super::MAX_FACETS {
+            return Err(ItzmaError::InvalidQuery("search takes at most 8 facets"));
+        }
+        for facet in &self.facets {
+            if facet.limit == 0 || facet.limit > super::MAX_FACET_LIMIT {
+                return Err(ItzmaError::InvalidQuery("a facet limit must be 1 to 1,000"));
+            }
+            let ty = schema
+                .attrs
+                .get(&facet.field)
+                .ok_or_else(|| ItzmaError::UnknownAttr {
+                    field: facet.field.clone(),
+                })?;
+            if ty == crate::attrs::AttrType::GeoPoint {
+                return Err(ItzmaError::InvalidQuery(
+                    "a geo point cannot be counted as a facet",
+                ));
+            }
+            if let Some(ranges) = &facet.ranges {
+                if !matches!(
+                    ty,
+                    crate::attrs::AttrType::Number | crate::attrs::AttrType::NumberSet
+                ) {
+                    return Err(ItzmaError::InvalidQuery(
+                        "ranges apply to a number or set<number> facet",
+                    ));
+                }
+                if ranges.is_empty()
+                    || ranges.iter().any(|edge| !edge.is_finite())
+                    || ranges.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(ItzmaError::InvalidQuery(
+                        "facet ranges must be finite, ascending and not empty",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any facet counts every eligible record, which reads the
+    /// namespace and not just the sources' answers.
+    pub(crate) fn has_eligible_facets(&self) -> bool {
+        self.facets
+            .iter()
+            .any(|facet| facet.scope == super::FacetScope::Eligible)
+    }
+
     /// Boosts, pins, the base and the floors, before any read.
     fn check_ranking(&self, schema: &Schema) -> Result<()> {
         if self.boosts.len() > MAX_BOOSTS {
@@ -794,6 +919,14 @@ pub enum SourceSpec {
     /// segment's index over that field where it has one. A record without a
     /// vector for the field is never a candidate of this source.
     Named(NamedSource),
+    /// Records like one already stored: the seed's own vector, read at the
+    /// request's snapshot, searched as a dense or named source with the seed
+    /// left out.
+    Similar(SimilarSource),
+    /// The eligible records nearest to a point on the globe, by great-circle
+    /// distance, exact. Block statistics of a format 3 segment skip what
+    /// cannot beat the best found so far.
+    GeoNearest(GeoNearestSource),
 }
 
 impl SourceSpec {
@@ -805,6 +938,9 @@ impl SourceSpec {
         match (self, last) {
             (Self::Dense(dense), Some(raw)) => dense.max_distance.is_some_and(|max| raw > max),
             (Self::Named(named), Some(raw)) => named.max_distance.is_some_and(|max| raw > max),
+            (Self::Similar(similar), Some(raw)) => {
+                similar.max_distance.is_some_and(|max| raw > max)
+            }
             (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
             _ => false,
         }
@@ -817,6 +953,8 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.label.as_deref(),
             Self::Lookup(lookup) => lookup.label.as_deref(),
             Self::Named(named) => named.label.as_deref(),
+            Self::Similar(similar) => similar.label.as_deref(),
+            Self::GeoNearest(nearest) => nearest.label.as_deref(),
         }
     }
 
@@ -827,7 +965,8 @@ impl SourceSpec {
             Self::Dense(dense) => dense.max_bytes,
             Self::Sparse(sparse) => sparse.max_bytes,
             Self::Named(named) => named.max_bytes,
-            Self::Lookup(_) => None,
+            Self::Similar(similar) => similar.max_bytes,
+            Self::Lookup(_) | Self::GeoNearest(_) => None,
         }
     }
 
@@ -838,6 +977,8 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.depth,
             Self::Lookup(lookup) => lookup.depth,
             Self::Named(named) => named.depth,
+            Self::Similar(similar) => similar.depth,
+            Self::GeoNearest(nearest) => nearest.depth,
         }
     }
 }
@@ -1120,6 +1261,185 @@ impl NamedSource {
     }
 }
 
+/// A similar-items source: the records nearest to one already stored, found
+/// by reading the seed's vector at the request's snapshot and ranking it like
+/// a [`DenseSource`] (or a [`NamedSource`] when `field` is set). The seed
+/// itself is never returned. A seed that is missing, fails the request's
+/// filter or has no vector for the field gives an empty source, and the trace
+/// says so.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SimilarSource {
+    /// The seed record's id.
+    pub id: String,
+    /// The named vector field to compare by; `None` is the default vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// As [`DenseSource::rerank`].
+    #[serde(default = "default_rerank")]
+    pub rerank: Option<usize>,
+    /// As [`DenseSource::nprobe`].
+    #[serde(default)]
+    pub nprobe: Option<usize>,
+    /// As [`DenseSource::exact`].
+    #[serde(default)]
+    pub exact: bool,
+    /// As [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// As [`DenseSource::max_distance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f32>,
+    /// As [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// As [`DenseSource::max_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+impl SimilarSource {
+    /// A source of the records like `id`, by the default vector.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            field: None,
+            rerank: default_rerank(),
+            nprobe: None,
+            exact: false,
+            depth: None,
+            max_distance: None,
+            label: None,
+            max_bytes: None,
+        }
+    }
+
+    /// Compare by the named vector field `field`.
+    #[must_use]
+    pub fn field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Set [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set [`max_distance`](Self::max_distance).
+    #[must_use]
+    pub fn max_distance(mut self, max_distance: Option<f32>) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Set [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn rerank(mut self, rerank: Option<usize>) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Set [`nprobe`](Self::nprobe).
+    #[must_use]
+    pub fn nprobe(mut self, nprobe: Option<usize>) -> Self {
+        self.nprobe = nprobe;
+        self
+    }
+
+    /// Set [`exact`](Self::exact).
+    #[must_use]
+    pub fn exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    fn check(&self, schema: &Schema) -> Result<()> {
+        validate_id(&self.id)?;
+        if let Some(field) = &self.field {
+            if !schema.vector_fields.contains_key(field) {
+                return Err(ItzmaError::InvalidVector("unknown named vector field"));
+            }
+        }
+        if self.rerank == Some(0) {
+            return Err(ItzmaError::InvalidQuery("rerank must be at least 1"));
+        }
+        if self.nprobe == Some(0) {
+            return Err(ItzmaError::InvalidQuery("nprobe must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
+/// A nearest-first geo source: the eligible records whose
+/// `geo_point` field `field` is nearest to `origin`, in metres, ties by id.
+/// A record without a valid point is never a candidate. There is no
+/// threshold; a radius is the `GeoRadius` filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GeoNearestSource {
+    /// The `geo_point` field.
+    pub field: String,
+    /// The point distances are measured from.
+    pub origin: crate::geo::GeoPoint,
+    /// How many of its nearest eligible records the source returns for
+    /// fusion; see [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// A name for the source; see [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl GeoNearestSource {
+    /// A source of the records nearest to `origin` by `field`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+        Self {
+            field: field.into(),
+            origin,
+            depth: None,
+            label: None,
+        }
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    fn check(&self, schema: &Schema) -> Result<()> {
+        expect_geo(schema, &self.field)?;
+        valid_point(self.origin, "geo nearest: the origin is not a valid point")
+    }
+}
+
 /// A sparse candidate source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1344,6 +1664,14 @@ pub struct SearchResponse {
     /// callers must read this.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated_sources: Vec<usize>,
+    /// The cursor of the next page, set when this page is full and the
+    /// request has a `top_k`. Pass it back with the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Cursor>,
+    /// The requested facets' counts, in request order, each stating what it
+    /// counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<FacetResult>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1557,6 +1885,8 @@ mod tests {
             context: Vec::new(),
             parent_snapshot: None,
             truncated_sources: Vec::new(),
+            next: None,
+            facets: Vec::new(),
         };
         let mut request = SearchRequest::dense(vec![1.0, 0.0], 1);
         request.stamp_labels(&mut response);
@@ -1761,6 +2091,8 @@ mod tests {
             truncated: None,
             rounds: 0,
             truncated_sources: Vec::new(),
+            next: None,
+            facets: Vec::new(),
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();

@@ -111,6 +111,26 @@ fn put_texts(out: &mut Vec<u8>, texts: &Texts) {
     }
 }
 
+/// A geo column's bounding box in one block: the least and greatest latitude
+/// and longitude of its points. A block holding points on both sides of the
+/// antimeridian has a wide longitude range, which is conservative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GeoBox {
+    pub(crate) south: f64,
+    pub(crate) west: f64,
+    pub(crate) north: f64,
+    pub(crate) east: f64,
+}
+
+/// One block's statistics of a geo column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GeoZone {
+    /// Rows without a point.
+    pub(crate) nulls: u16,
+    /// `None` when no row of the block has a point.
+    pub(crate) bbox: Option<GeoBox>,
+}
+
 /// A text column's range in one block: the least and greatest value, each
 /// cut to [`ZONE_STRING_BYTES`]. A cut `max` means "at most this prefix
 /// followed by anything".
@@ -126,7 +146,8 @@ pub(crate) struct TextZone {
 /// `None` when the column holds no value (no element, for a set).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ZoneStats {
-    Geo,
+    /// The block's bounding box, `None` when no row has a point.
+    Geo(Option<GeoBox>),
     /// Rows that are `true`; `false` is the valued rest.
     Bool {
         trues: u16,
@@ -212,16 +233,27 @@ pub(crate) fn decode_zone(
                 }
                 ZoneStats::Bool { trues }
             }
-            AttrType::GeoPoint => {
-                let lat = read_numbers(&mut r, path, valued > 0)?;
-                let lon = read_numbers(&mut r, path, valued > 0)?;
-                if lat.is_some_and(|(low, high)| low < -90.0 || high > 90.0)
-                    || lon.is_some_and(|(low, high)| low < -180.0 || high > 180.0)
-                {
-                    return Err(corrupt(path, "a geographic zone lies outside the globe"));
+            AttrType::GeoPoint => ZoneStats::Geo(if valued > 0 {
+                let (south, north) = (r.f64()?, r.f64()?);
+                let (west, east) = (r.f64()?, r.f64()?);
+                let on_globe = south >= -90.0
+                    && south <= north
+                    && north <= 90.0
+                    && west >= -180.0
+                    && west <= east
+                    && east <= 180.0;
+                if !on_globe {
+                    return Err(corrupt(path, "a geo zone's box is not a box on the globe"));
                 }
-                ZoneStats::Geo
-            }
+                Some(GeoBox {
+                    south,
+                    west,
+                    north,
+                    east,
+                })
+            } else {
+                None
+            }),
             AttrType::Number => ZoneStats::Number(read_numbers(&mut r, path, valued > 0)?),
             AttrType::Text => ZoneStats::Text(read_texts(&mut r, path, valued > 0)?),
             AttrType::NumberSet | AttrType::TextSet => {
@@ -249,6 +281,21 @@ pub(crate) fn decode_zone(
         return Err(corrupt(path, "a zone block has bytes after its last entry"));
     }
     Ok(entries)
+}
+
+/// A geo field's entry as a [`GeoZone`], `None` for any other kind.
+pub(crate) fn geo_zone(entry: Option<&ZoneEntry>) -> Option<GeoZone> {
+    match entry? {
+        ZoneEntry {
+            nulls,
+            stats: ZoneStats::Geo(bbox),
+            ..
+        } => Some(GeoZone {
+            nulls: *nulls,
+            bbox: *bbox,
+        }),
+        _ => None,
+    }
 }
 
 fn read_numbers(r: &mut Reader<'_>, path: &str, present: bool) -> Result<Option<(f64, f64)>> {
@@ -302,6 +349,21 @@ mod tests {
     use crate::attrs::{AttrSchema, AttrType};
     use crate::error::ItzmaError;
     use crate::segment::columns::{ColumnBlock, fields_of};
+
+    /// One geo field's statistics from one zone block.
+    fn decode_geo(
+        path: &str,
+        block: &[u8],
+        fields: &[Field],
+        field: usize,
+        rows: usize,
+    ) -> Result<GeoZone> {
+        if fields.get(field).map(|f| f.ty) != Some(AttrType::GeoPoint) {
+            return Err(corrupt(path, "not a geo point"));
+        }
+        let entries = decode_zone(path, block, fields, rows)?;
+        geo_zone(entries.get(field)).ok_or_else(|| corrupt(path, "no entry"))
+    }
 
     fn zone_of(schema: AttrSchema, rows: &[Option<Value>]) -> Vec<u8> {
         let block = ColumnBlock::from_rows(&fields_of(&schema), rows).unwrap();
@@ -423,6 +485,7 @@ mod tests {
             .field("c_text", AttrType::Text)
             .field("d_tags", AttrType::TextSet)
             .field("e_nums", AttrType::NumberSet)
+            .field("loc", AttrType::GeoPoint)
             .field("z_text", AttrType::Text)
     }
 
@@ -430,12 +493,67 @@ mod tests {
         vec![
             Some(
                 json!({"a_bool": true, "b_num": 1, "c_text": "x", "d_tags": ["p", "q"], "e_nums": [3],
-                "z_text": "k"}),
+                "loc": {"lat": 10.0, "lon": -20.0}, "z_text": "k"}),
             ),
-            Some(json!({"b_num": null, "d_tags": [], "e_nums": []})),
+            Some(
+                json!({"b_num": null, "d_tags": [], "e_nums": [], "loc": {"lat": -5.5, "lon": 30.25}}),
+            ),
             None,
-            Some(json!({"c_text": "yy"})),
+            Some(json!({"loc": {"lat": 40.0, "lon": 179.5}, "c_text": "yy"})),
         ]
+    }
+
+    fn geo_of(schema: &AttrSchema, rows: &[Option<Value>], field: &str) -> Result<GeoZone> {
+        let fields = fields_of(schema);
+        let at = fields.iter().position(|f| f.name == field).unwrap();
+        let zone = zone_of(schema.clone(), rows);
+        decode_geo("seg", &zone, &fields, at, rows.len())
+    }
+
+    #[test]
+    fn a_geo_column_zone_round_trips_among_every_other_kind_of_column() {
+        let zone = geo_of(&mixed(), &mixed_rows(), "loc").unwrap();
+        assert_eq!(zone.nulls, 1);
+        assert_eq!(
+            zone.bbox,
+            Some(GeoBox {
+                south: -5.5,
+                west: -20.0,
+                north: 40.0,
+                east: 179.5
+            })
+        );
+    }
+
+    #[test]
+    fn a_geo_column_with_no_points_has_no_box_and_counts_its_nulls() {
+        let rows = vec![Some(json!({"loc": null})), None, Some(json!({}))];
+        let zone = geo_of(&mixed(), &rows, "loc").unwrap();
+        assert_eq!((zone.nulls, zone.bbox), (3, None));
+    }
+
+    #[test]
+    fn a_set_column_of_only_empty_sets_and_a_text_column_before_it_are_skipped_right() {
+        // The set holds no element, so it has no min and max; the geo column
+        // after it must still be found.
+        let schema = AttrSchema::new()
+            .field("a", AttrType::TextSet)
+            .field("b", AttrType::Text)
+            .field("loc", AttrType::GeoPoint);
+        let rows = vec![
+            Some(json!({"a": [], "b": "hello", "loc": {"lat": 1.0, "lon": 2.0}})),
+            Some(json!({"a": [], "loc": {"lat": 3.0, "lon": 4.0}})),
+        ];
+        let zone = geo_of(&schema, &rows, "loc").unwrap();
+        assert_eq!(
+            zone.bbox,
+            Some(GeoBox {
+                south: 1.0,
+                west: 2.0,
+                north: 3.0,
+                east: 4.0
+            })
+        );
     }
 
     fn zone_and_ranges(schema: &AttrSchema, rows: &[Option<Value>]) -> (Vec<u8>, Vec<(u32, u32)>) {
@@ -482,6 +600,15 @@ mod tests {
                         empties: 1,
                         range: Some((3.0, 3.0))
                     }
+                ),
+                (
+                    1,
+                    ZoneStats::Geo(Some(GeoBox {
+                        south: -5.5,
+                        west: -20.0,
+                        north: 40.0,
+                        east: 179.5
+                    }))
                 ),
                 (3, ZoneStats::Text(texts("k", "k", false))),
             ]
@@ -558,6 +685,60 @@ mod tests {
                 bad[byte] ^= 1 << bit;
                 let _ = decode_zone("seg", &bad, &fields, rows.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_field_that_is_not_a_geo_point_is_refused() {
+        let err = geo_of(&mixed(), &mixed_rows(), "b_num").unwrap_err();
+        assert!(matches!(err, ItzmaError::CorruptSegment { .. }), "{err}");
+    }
+
+    #[test]
+    fn every_truncation_and_bit_flip_of_a_geo_zone_errors_or_decodes_never_panics() {
+        let schema = mixed();
+        let rows = mixed_rows();
+        let fields = fields_of(&schema);
+        let at = fields.iter().position(|f| f.name == "loc").unwrap();
+        let zone = zone_of(schema, &rows);
+        for cut in 0..zone.len() {
+            assert!(
+                decode_geo("seg", &zone[..cut], &fields, at, rows.len()).is_err(),
+                "a zone cut to {cut} bytes decoded"
+            );
+        }
+        for byte in 0..zone.len() {
+            for bit in 0..8 {
+                let mut bad = zone.clone();
+                bad[byte] ^= 1 << bit;
+                let _ = decode_geo("seg", &bad, &fields, at, rows.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_that_is_not_a_box_is_corrupt() {
+        // South above north, and a latitude past the pole.
+        for (lat, lon) in [
+            ((5.0, 1.0), (0.0, 1.0)),
+            ((0.0, 91.0), (0.0, 1.0)),
+            ((0.0, 1.0), (3.0, 2.0)),
+            ((0.0, 1.0), (0.0, 181.0)),
+        ] {
+            let schema = AttrSchema::new().field("loc", AttrType::GeoPoint);
+            let fields = fields_of(&schema);
+            let mut zone = zone_of(schema, &[Some(json!({"loc": {"lat": 0.0, "lon": 0.0}}))]);
+            let at = zone.len() - 32;
+            for (i, x) in [lat.0, lat.1, lon.0, lon.1].into_iter().enumerate() {
+                zone[at + i * 8..at + i * 8 + 8].copy_from_slice(&f64::to_le_bytes(x));
+            }
+            assert!(
+                matches!(
+                    decode_geo("seg", &zone, &fields, 0, 1),
+                    Err(ItzmaError::CorruptSegment { .. })
+                ),
+                "{lat:?} {lon:?}"
+            );
         }
     }
 }

@@ -44,6 +44,10 @@ pub struct GetOptions {
     /// its own sidecar, only for the records returned, and only when this is
     /// on.
     pub payload: bool,
+    /// Return each record's vector of this named field and its dimension, in
+    /// [`Record::named`]. Only a similar source asks.
+    #[serde(skip)]
+    pub(crate) named: Option<(String, usize)>,
 }
 
 impl Default for GetOptions {
@@ -53,6 +57,7 @@ impl Default for GetOptions {
             vectors: false,
             sparse: false,
             payload: false,
+            named: None,
         }
     }
 }
@@ -107,6 +112,9 @@ pub struct Record {
         with = "crate::document::payload_serde"
     )]
     pub payload: Option<Bytes>,
+    /// Its vector of the named field asked for, if it has one.
+    #[serde(skip)]
+    pub(crate) named: Option<Vec<f32>>,
 }
 
 /// The records found, the ids or values that found none, and the state read.
@@ -152,7 +160,10 @@ pub(crate) struct GetOpen<'a> {
 /// Live segments already opened by this attempt.
 type OpenedMap<'a> = BTreeMap<String, RangedSegment<'a>>;
 
-async fn open_one<'a>(open: &GetOpen<'a>, segment: String) -> Result<(String, RangedSegment<'a>)> {
+pub(super) async fn open_one<'a>(
+    open: &GetOpen<'a>,
+    segment: String,
+) -> Result<(String, RangedSegment<'a>)> {
     let ranged = RangedSegment::open(
         open.store,
         open.namespace,
@@ -216,7 +227,14 @@ async fn run<'a>(
             .map(String::as_str)
             .collect();
         let has_payload = manifest.payload_segments.contains(segment);
-        resolve_in_segment(open, cache, segment, &open_ids, &mut found, has_payload).await?;
+        let named_required = open.options.named.as_ref().is_some_and(|(field, _)| {
+            manifest
+                .named_segments
+                .get(field)
+                .is_some_and(|segments| segments.contains(segment))
+        });
+        let files = (has_payload, named_required);
+        resolve_in_segment(open, cache, segment, &open_ids, &mut found, files).await?;
     }
     for id in ids {
         found.entry(id.clone()).or_insert(Found::Missing);
@@ -239,6 +257,11 @@ fn record_of(open: &GetOpen<'_>, doc: &crate::document::Document) -> Record {
         } else {
             None
         },
+        named: open
+            .options
+            .named
+            .as_ref()
+            .and_then(|(field, _)| doc.named.get(field).cloned()),
     }
 }
 
@@ -266,7 +289,7 @@ async fn resolve_in_segment<'a>(
     segment: &str,
     ids: &[&str],
     found: &mut BTreeMap<String, Found>,
-    has_payload: bool,
+    (has_payload, named_required): (bool, bool),
 ) -> Result<()> {
     let ranged = match cache.entry(segment.to_owned()) {
         Entry::Occupied(entry) => entry.into_mut(),
@@ -334,8 +357,30 @@ async fn resolve_in_segment<'a>(
     } else {
         None
     };
+    let named = match &open.options.named {
+        Some((field, dim)) => {
+            let path = crate::named::named_path(open.namespace, segment, field);
+            match crate::named::NamedRows::open(
+                open.store,
+                path.clone(),
+                ranged.doc_count(),
+                *dim,
+                open.budget,
+            )
+            .await?
+            {
+                Some(named_rows) => Some(named_rows.rows_at(&row_numbers).await?),
+                // The manifest names every segment that holds the field; one
+                // it does not name has no sidecar.
+                None if named_required => return Err(crate::named::missing(&path)),
+                None => None,
+            }
+        }
+        None => None,
+    };
     for (at, ((_, id), attrs)) in rows.into_iter().zip(attrs).enumerate() {
         let record = Record {
+            named: named.as_ref().and_then(|rows| rows[at].clone()),
             attrs: project(attrs, &open.options.attrs),
             vector: vectors.as_ref().map(|m| m.row(at).to_vec()),
             sparse: sparse.as_ref().and_then(|rows| rows[at].clone()),

@@ -64,8 +64,9 @@ pub(crate) fn thresholds(sources: &[SourceSpec]) -> Vec<Option<f32>> {
         .map(|source| match source {
             SourceSpec::Dense(dense) => dense.max_distance,
             SourceSpec::Named(named) => named.max_distance,
+            SourceSpec::Similar(similar) => similar.max_distance,
             SourceSpec::Sparse(sparse) => sparse.min_score,
-            SourceSpec::Lookup(_) => None,
+            SourceSpec::Lookup(_) | SourceSpec::GeoNearest(_) => None,
         })
         .collect()
 }
@@ -125,9 +126,13 @@ pub(crate) fn resolve_base(request: &SearchRequest, metric: Metric) -> Option<Ba
             .unwrap_or_else(|| match request.sources.as_slice() {
                 _ if request.fused() => BaseScore::Rrf,
                 [SourceSpec::Dense(_)] if metric == Metric::Cosine => BaseScore::Similarity,
-                [SourceSpec::Dense(_) | SourceSpec::Sparse(_) | SourceSpec::Named(_)] => {
-                    BaseScore::MinMax
-                }
+                [
+                    SourceSpec::Dense(_)
+                    | SourceSpec::Sparse(_)
+                    | SourceSpec::Named(_)
+                    | SourceSpec::Similar(_)
+                    | SourceSpec::GeoNearest(_),
+                ] => BaseScore::MinMax,
                 _ => BaseScore::Rrf,
             }),
     )

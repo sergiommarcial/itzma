@@ -30,3 +30,9 @@ async fn a_tie_at_the_page_edge_cuts_by_id_across_sources() {
     pools();
     cases::a_tie_at_the_page_edge_cuts_by_id_across_sources().await;
 }
+
+#[tokio::test]
+async fn a_tie_at_a_cursor_edge_pages_by_id_across_sources() {
+    pools();
+    cases::a_tie_at_a_cursor_edge_pages_by_id_across_sources().await;
+}

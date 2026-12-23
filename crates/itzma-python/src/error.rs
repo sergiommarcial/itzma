@@ -42,13 +42,14 @@ pub(crate) enum Kind {
     FormatTooOld,
     Corrupt,
     StoreError,
+    CursorExpired,
     /// A core variant this build does not know (`ItzmaError` is
     /// non-exhaustive). Raised as the base class.
     Other,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Kind; 15] = [
+    pub(crate) const ALL: [Kind; 16] = [
         Kind::InvalidInput,
         Kind::InvalidVector,
         Kind::InvalidAttrs,
@@ -63,6 +64,7 @@ impl Kind {
         Kind::FormatTooOld,
         Kind::Corrupt,
         Kind::StoreError,
+        Kind::CursorExpired,
         Kind::Other,
     ];
 
@@ -82,6 +84,7 @@ impl Kind {
             Kind::FormatTooOld => "FormatTooOld",
             Kind::Corrupt => "Corrupt",
             Kind::StoreError => "StoreError",
+            Kind::CursorExpired => "CursorExpired",
             Kind::Other => "ItzmaError",
         }
     }
@@ -186,6 +189,10 @@ pub(crate) fn classify(e: &Core) -> (Kind, Fields) {
         Core::CorruptWal { path, reason } => corrupt("wal", path, reason),
         Core::CorruptManifest(reason) => corrupt("manifest", "", reason),
         Core::KeyConflict { key } => (Kind::KeyConflict, vec![("key", Text(key.clone()))]),
+        Core::CursorExpired { generation } => (
+            Kind::CursorExpired,
+            vec![("generation", Number(*generation))],
+        ),
         Core::BatchTooLarge { bytes, max } => (
             Kind::BatchTooLarge,
             vec![("bytes", Number(*bytes)), ("max", Number(*max))],
@@ -362,6 +369,7 @@ mod tests {
             },
             Core::InvalidKey("k"),
             Core::KeyConflict { key: "k".into() },
+            Core::CursorExpired { generation: 3 },
             Core::BatchTooLarge { bytes: 10, max: 5 },
             Core::ReadBudgetExceeded {
                 path: "p".into(),

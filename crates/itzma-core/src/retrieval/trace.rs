@@ -106,6 +106,18 @@ pub enum SourceLabel {
         /// The field.
         field: String,
     },
+    /// The seed record of a similar source, when it gave nothing to search
+    /// by.
+    Seed {
+        /// The seed's id.
+        id: String,
+    },
+    /// A nearest-first geo source: every source it weighed, the tail and each
+    /// segment, as one.
+    Nearest {
+        /// The `geo_point` field.
+        field: String,
+    },
 }
 
 impl SourceLabel {
@@ -200,6 +212,9 @@ pub enum SourceStop {
     Bound,
     /// It had read its `max_bytes` and stopped with more to look at.
     Cap,
+    /// A similar source's seed was missing, restricted by the filter or had
+    /// no vector for the field, so nothing was searched.
+    SeedMissing,
 }
 
 /// A stage of the pipeline after the sources.
@@ -233,6 +248,10 @@ pub enum Stage {
     /// wanted (the page's own and their neighbours), `output` the chunks it
     /// placed, and what it did not place is dropped by reason.
     Context,
+    /// The pass over every eligible record for `Eligible` facets: `input` is
+    /// the live records it read, `output` those the filter let through.
+    /// Nothing is dropped by name.
+    Facet,
 }
 
 /// What one stage took in and gave out.
@@ -501,6 +520,9 @@ pub(crate) struct RankTrace {
     pub(crate) expansions: Vec<(u64, u64)>,
     /// What the context stage placed and left out, when the request has one.
     pub(crate) context: Option<ContextRecord>,
+    /// Live records an `Eligible` facet pass read and how many of them the
+    /// filter let through.
+    pub(crate) eligible: Option<(u64, u64)>,
 }
 
 /// What a request's context placed and what it left out, for the trace.
@@ -709,6 +731,15 @@ pub(crate) fn hybrid_trace(
             context.placed,
             dropped,
             ids,
+        ));
+    }
+    if let Some((live, in_scope)) = ranking.eligible {
+        stages.push(stage(
+            Stage::Facet,
+            live,
+            in_scope,
+            BTreeMap::new(),
+            Vec::new(),
         ));
     }
     Trace {

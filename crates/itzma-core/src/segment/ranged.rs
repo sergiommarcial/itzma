@@ -38,7 +38,7 @@ use super::v2::{
     AttrLayout, BLOCK_ROWS, Directory, END_MAGIC, HEADER_LEN, TRAILER_LEN, VERSION, corrupt,
     read_block,
 };
-use super::zone::{ZoneEntry, decode_zone};
+use super::zone::{GeoZone, ZoneEntry, decode_zone, geo_zone};
 use super::{MAGIC, Matrix, Reader, missing, segment_path};
 use crate::bloom::Bloom;
 use crate::budget::ReadBudget;
@@ -1054,6 +1054,35 @@ impl<'a> RangedSegment<'a> {
             return Ok(Held::Tombstone);
         }
         Ok(Held::No)
+    }
+
+    /// The zone statistics of the geo column `field`, one entry per id
+    /// block, or `None` when this segment keeps none: a version 2 segment, a
+    /// free-form one, or a field that is not a geo point. The zone section is
+    /// read as [`zones`](Self::zones) says.
+    ///
+    /// # Errors
+    ///
+    /// As [`zones`](Self::zones).
+    pub(crate) async fn geo_zones(&self, field: &str) -> Result<Option<Arc<Vec<GeoZone>>>> {
+        let AttrLayout::Columns(fields) = &self.directory.attrs else {
+            return Ok(None);
+        };
+        let Some(at) = fields
+            .iter()
+            .position(|f| f.name == field && f.ty == crate::attrs::AttrType::GeoPoint)
+        else {
+            return Ok(None);
+        };
+        let Some(zones) = self.zones().await? else {
+            return Ok(None);
+        };
+        let geo = zones
+            .iter()
+            .map(|block| geo_zone(block.get(at)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| corrupt(&self.name(), "a zone block has no entry for the field"))?;
+        Ok(Some(Arc::new(geo)))
     }
 
     /// Every field's zone statistics, one row per id block (the entries of
@@ -3117,5 +3146,147 @@ mod tests {
             matches!(err, ItzmaError::ReadBudgetExceeded { .. }),
             "{err}"
         );
+    }
+
+    fn geo_schema() -> crate::document::Schema {
+        crate::document::Schema::new(4, crate::Metric::L2).with_attrs(
+            crate::attrs::AttrSchema::new()
+                .field("loc", crate::attrs::AttrType::GeoPoint)
+                .field("n", crate::attrs::AttrType::Number),
+        )
+    }
+
+    /// 600 documents; every seventh has no point, so a block can have nulls.
+    fn geo_layer() -> (Layer, Vec<Option<(f64, f64)>>) {
+        let mut layer = layer_of(600, 0, 4);
+        let docs: Vec<Document> = layer.sorted_docs().into_iter().cloned().collect();
+        let mut points = Vec::new();
+        for (i, mut doc) in docs.into_iter().enumerate() {
+            let point = (i % 7 != 0).then(|| {
+                (
+                    ((i * 37) % 170) as f64 - 85.0,
+                    ((i * 91) % 359) as f64 - 179.0,
+                )
+            });
+            doc.attrs = Some(match point {
+                Some((lat, lon)) => json!({ "loc": { "lat": lat, "lon": lon }, "n": i }),
+                None => json!({ "n": i }),
+            });
+            points.push(point);
+            layer.apply(WalOp::Upsert(doc));
+        }
+        (layer, points)
+    }
+
+    #[tokio::test]
+    async fn a_geo_zone_per_block_is_the_boxes_of_its_points() {
+        let (layer, points) = geo_layer();
+        let bytes = crate::segment::encode_with_schema(&layer, &geo_schema(), 3).expect("encode");
+        let (store, _) = put(bytes).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        let zones = seg.geo_zones("loc").await.expect("zones").expect("some");
+        assert_eq!(zones.len(), 3);
+        for (block, zone) in zones.iter().enumerate() {
+            let rows = &points[block * BLOCK_ROWS..((block + 1) * BLOCK_ROWS).min(points.len())];
+            let held: Vec<(f64, f64)> = rows.iter().flatten().copied().collect();
+            assert_eq!(usize::from(zone.nulls), rows.len() - held.len());
+            let box_ = zone.bbox.expect("points");
+            let fold = |pick: fn(&(f64, f64)) -> f64, min: bool| {
+                held.iter()
+                    .map(pick)
+                    .fold(if min { f64::MAX } else { f64::MIN }, |a, b| {
+                        if min { a.min(b) } else { a.max(b) }
+                    })
+            };
+            assert_eq!(
+                (box_.south, box_.west, box_.north, box_.east),
+                (
+                    fold(|p| p.0, true),
+                    fold(|p| p.1, true),
+                    fold(|p| p.0, false),
+                    fold(|p| p.1, false)
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_geo_zones_are_fetched_once_per_segment_and_charged() {
+        let (layer, _) = geo_layer();
+        let bytes = crate::segment::encode_with_schema(&layer, &geo_schema(), 3).expect("encode");
+        let (store, _) = put(bytes).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        store.reset();
+        let before = budget.used();
+        seg.geo_zones("loc").await.expect("zones");
+        assert_eq!(store.requests(), 1);
+        assert_eq!(store.bytes(), budget.used() - before);
+        seg.geo_zones("loc").await.expect("zones");
+        assert_eq!(store.requests(), 1, "held for the life of the handle");
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_a_geo_zone_answers_none_and_reads_nothing() {
+        let (store, _) = setup(300, 0, 4).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        store.reset();
+        assert!(seg.geo_zones("loc").await.expect("zones").is_none());
+        let (store, _) = stored_typed(300, 0, 3).await;
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        store.reset();
+        assert!(seg.geo_zones("n").await.expect("a number field").is_none());
+        assert!(seg.geo_zones("nope").await.expect("unknown").is_none());
+        assert_eq!(store.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_geo_zones_over_the_budget_are_read_budget_exceeded() {
+        let (layer, _) = geo_layer();
+        let bytes = crate::segment::encode_with_schema(&layer, &geo_schema(), 3).expect("encode");
+        let (store, _) = put(bytes).await;
+        let policy = FetchPolicy::local();
+        let open_budget = ReadBudget::unlimited();
+        let probe = open(&store, 4, &open_budget, &policy).await.expect("open");
+        let spent = open_budget.used();
+        drop(probe);
+        let tight = ReadBudget::new(spent + 8);
+        let seg = open(&store, 4, &tight, &policy).await.expect("open");
+        let err = seg.geo_zones("loc").await.unwrap_err();
+        assert!(
+            matches!(err, ItzmaError::ReadBudgetExceeded { .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_zone_box_that_the_rows_do_not_fit_is_corrupt_on_a_whole_decode() {
+        let (layer, _) = geo_layer();
+        let bytes = crate::segment::encode_with_schema(&layer, &geo_schema(), 3).expect("encode");
+        crate::segment::decode("seg", &bytes, 4).expect("the honest object decodes");
+        let (store, _) = put(bytes.clone()).await;
+        let budget = ReadBudget::unlimited();
+        let policy = FetchPolicy::local();
+        let seg = open(&store, 4, &budget, &policy).await.expect("open");
+        let zone = seg.geo_zones("loc").await.expect("zones").expect("some")[0];
+        let b = zone.bbox.expect("points");
+        let honest: Vec<u8> = [b.south, b.north, b.west, b.east]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let at = bytes
+            .windows(32)
+            .position(|w| w == honest.as_slice())
+            .expect("the stats are in the object");
+        // A box that is still a box on the globe, but too small for the rows.
+        let mut forged = bytes.to_vec();
+        forged[at..at + 8].copy_from_slice(&(b.south + 1.0).to_le_bytes());
+        let err = crate::segment::decode("seg", &forged, 4).unwrap_err();
+        assert!(matches!(err, ItzmaError::CorruptSegment { .. }), "{err}");
     }
 }

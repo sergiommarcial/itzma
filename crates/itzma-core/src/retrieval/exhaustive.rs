@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::cpu::{self, Cost, Lane};
 use crate::document::Metric;
 use crate::error::Result;
+use crate::geo::{self, GeoPoint};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
@@ -36,11 +37,18 @@ pub(crate) enum Scorer {
     /// The negated sparse dot product; a record sharing no term with the
     /// query is not a candidate, as in `query_sparse`.
     Sparse(Arc<HashMap<u32, f32>>),
+    /// The haversine distance in metres from `origin` to the record's point
+    /// in `field`; a record without a point is not a candidate.
+    Geo { field: String, origin: GeoPoint },
 }
 
 impl Scorer {
     fn is_dense(&self) -> bool {
         matches!(self, Self::Dense { .. })
+    }
+
+    fn is_sparse(&self) -> bool {
+        matches!(self, Self::Sparse(_))
     }
 }
 
@@ -48,14 +56,17 @@ impl Scorer {
 /// first, then the larger id.
 struct Ranked {
     distance: f32,
+    /// What the order uses: the distance itself, or for a geo source the
+    /// exact `f64` metres, so two points a hair apart keep their order.
+    exact: f64,
     id: String,
     attrs: Option<Value>,
 }
 
 impl Ord for Ranked {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.distance
-            .total_cmp(&other.distance)
+        self.exact
+            .total_cmp(&other.exact)
             .then_with(|| self.id.cmp(&other.id))
     }
 }
@@ -106,7 +117,7 @@ pub(crate) async fn run(
         predicate,
         attrs: AttrColumns::All,
         vectors: scorers.iter().any(|scorer| scorer.is_dense()),
-        sparse: scorers.iter().any(|scorer| !scorer.is_dense()),
+        sparse: scorers.iter().any(|scorer| scorer.is_sparse()),
         dim: open.dim,
         renew: false,
         lane: Lane::Query,
@@ -129,7 +140,7 @@ pub(crate) async fn run(
                     rows: batch.ids.len(),
                     dim: vector.len(),
                 },
-                Scorer::Sparse(_) => Cost::Bytes(batch.ids.len()),
+                Scorer::Sparse(_) | Scorer::Geo { .. } => Cost::Bytes(batch.ids.len()),
             };
             let scorer = Arc::clone(scorer);
             let batch = Arc::clone(&batch);
@@ -193,6 +204,20 @@ fn score(scorer: &Scorer, batch: &ScanBatch) -> Vec<Ranked> {
                 .vectors
                 .as_ref()
                 .map(|m| search::distance(*metric, vector, m.row(row))),
+            Scorer::Geo { field, origin } => {
+                let point =
+                    geo::point_in(batch.attrs.as_ref().and_then(|a| a[row].as_ref()), field);
+                if let Some(point) = point {
+                    let metres = geo::distance_m(*origin, point);
+                    out.push(Ranked {
+                        distance: metres as f32,
+                        exact: metres,
+                        id: id.clone(),
+                        attrs: batch.attrs.as_ref().and_then(|attrs| attrs[row].clone()),
+                    });
+                }
+                continue;
+            }
             Scorer::Sparse(weights) => batch
                 .sparse
                 .as_ref()
@@ -203,6 +228,7 @@ fn score(scorer: &Scorer, batch: &ScanBatch) -> Vec<Ranked> {
         if let Some(distance) = distance {
             out.push(Ranked {
                 distance,
+                exact: f64::from(distance),
                 id: id.clone(),
                 attrs: batch.attrs.as_ref().and_then(|attrs| attrs[row].clone()),
             });
