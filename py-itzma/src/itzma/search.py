@@ -11,6 +11,7 @@ by its own score.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import math
@@ -23,6 +24,9 @@ import numpy as np
 
 from itzma.exceptions import InvalidInput, InvalidQuery, InvalidVector, ItzmaError
 from itzma.geo import GeoPoint
+from itzma.rerank import Rerank
+from itzma.rerank import _handle as _rerank_handle
+from itzma.rerank import _wire as _rerank_wire
 
 if TYPE_CHECKING:
     from itzma.results import Record
@@ -533,6 +537,7 @@ class Explanation:
     contributions: list[Contribution]
     final_score: float | None
     pinned: bool
+    reranked: float | None = None
 
     @staticmethod
     def _from_json(raw: Mapping[str, Any]) -> Explanation:
@@ -545,6 +550,7 @@ class Explanation:
             ],
             final_score=_f32(raw["final_score"]),
             pinned=raw["pinned"],
+            reranked=_f32(raw.get("reranked")),
         )
 
 
@@ -889,6 +895,18 @@ SearchTrace = Literal["off", "counts", "ids"] | int
 
 
 @dataclass(frozen=True)
+class RerankReport:
+    """What the rerank stage did: the model's ``name``, the
+    ``window`` the request asked for, how many candidates it ``scored`` (0
+    after a fallback) and whether it ``fell_back`` to the boosted order."""
+
+    name: str
+    window: int
+    scored: int
+    fell_back: bool
+
+
+@dataclass(frozen=True)
 class SearchResponse:
     """The hits, their snapshot and, when asked for, the ``trace`` as the core
     reports it."""
@@ -905,6 +923,7 @@ class SearchResponse:
     truncated_sources: list[int] = field(default_factory=list)
     next: str | None = None
     facets: list[FacetResult] = field(default_factory=list)
+    rerank: RerankReport | None = None
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -950,6 +969,7 @@ class SearchResponse:
             truncated_sources=list(raw.get("truncated_sources", [])),
             next=raw.get("next"),
             facets=[FacetResult._from(facet) for facet in raw.get("facets", [])],
+            rerank=None if raw.get("rerank") is None else RerankReport(**raw["rerank"]),
         )
 
 
@@ -1082,6 +1102,7 @@ def _request_json(
     assembly: ContextAssembly | None = None,
     cursor: str | None = None,
     facets: Sequence[Facet] = (),
+    rerank: Rerank | None = None,
 ) -> str:
     """The core's ``SearchRequest`` as JSON."""
     ranking = ranking or Ranking()
@@ -1100,6 +1121,7 @@ def _request_json(
             **_assembly(assembly),
             **_cursor(cursor),
             **_facets(facets),
+            **_rerank_wire(rerank),
         },
         allow_nan=False,
     )
@@ -1129,6 +1151,7 @@ class SearchQuery:
     assembly: ContextAssembly | None = None
     cursor: str | None = None
     facets: Sequence[Facet] = ()
+    rerank: Rerank | None = None
 
     def _to_json(self) -> str:
         if self.top_k < 0:
@@ -1157,17 +1180,22 @@ class SearchQuery:
             self.assembly,
             self.cursor,
             self.facets,
+            self.rerank,
         )
 
 
 MAX_BATCH = 256
 
 
-def batch_json(queries: Sequence[SearchQuery]) -> tuple[list[str], dict[int, ItzmaError]]:
-    """The request JSON of each query that can be built, and the error of each that
-    cannot, by position. A query that fails its own checks is that slot's answer;
-    the others still run. An empty or oversized batch, or a member that is not a
-    ``SearchQuery``, raises."""
+def batch_json(
+    queries: Sequence[SearchQuery], loop: asyncio.AbstractEventLoop | None = None
+) -> tuple[list[str], list[Any] | None, dict[int, ItzmaError]]:
+    """The request JSON of each query that can be built, the model handle of each
+    (``None`` for one that does not rerank, the whole list ``None`` when no
+    member does; ``loop`` runs an ``async def rerank``) and the error of each
+    query that cannot be built, by position. A query that fails its own checks is
+    that slot's answer; the others still run. An empty or oversized batch, or a
+    member that is not a ``SearchQuery``, raises."""
     if isinstance(queries, (str, bytes)) or not isinstance(queries, Sequence):
         raise InvalidInput("search_batch takes a list of SearchQuery")
     if not queries:
@@ -1178,13 +1206,17 @@ def batch_json(queries: Sequence[SearchQuery]) -> tuple[list[str], dict[int, Itz
         if not isinstance(query, SearchQuery):
             raise InvalidInput(f"a batch member is a SearchQuery, got {type(query).__name__}")
     built: list[str] = []
+    handles: list[Any] = []
     errors: dict[int, ItzmaError] = {}
     for at, query in enumerate(queries):
         try:
-            built.append(query._to_json())
+            text, handle = query._to_json(), _rerank_handle(query.rerank, loop)
         except ItzmaError as error:
             errors[at] = error
-    return built, errors
+        else:
+            built.append(text)
+            handles.append(handle)
+    return built, (handles if any(h is not None for h in handles) else None), errors
 
 
 def batch_results(

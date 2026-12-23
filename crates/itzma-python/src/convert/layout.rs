@@ -368,6 +368,18 @@ impl ArrowLayout {
         )
     }
 
+    /// The attributes a reranker asked for: `id` and one column per field,
+    /// null where a candidate has none.
+    pub(crate) fn attr_batch(
+        &self,
+        ids: Vec<String>,
+        attrs: Vec<Option<Value>>,
+        fields: &[String],
+    ) -> Result<RecordBatch, String> {
+        let columns = Columns::ids_only().attrs(AttrColumns::Fields(fields.to_vec()));
+        self.build(ids, None, None, Some(attrs), None, &columns)
+    }
+
     pub(crate) fn rows(&self, rows: &[Row]) -> Result<RecordBatch, String> {
         let columns = Columns::ids_only().attrs(AttrColumns::All);
         self.build(
@@ -594,6 +606,22 @@ mod tests {
             ["id", "distance", "flag", "labels", "scores", "tag", "year"]
         );
         assert_eq!(out.column(1).as_primitive::<Float32Type>().value(0), 0.5);
+    }
+
+    #[test]
+    fn a_reranker_gets_only_the_requested_attribute_columns() {
+        let layout = ArrowLayout::new(&schema());
+        let out = layout
+            .attr_batch(
+                vec!["a".into(), "b".into()],
+                vec![Some(json!({"year": 2020.0, "tag": "x"})), None],
+                &["year".to_string()],
+            )
+            .expect("attrs");
+        assert_eq!(names(&out), ["id", "year"]);
+        let year = out.column(1).as_primitive::<Float64Type>();
+        assert_eq!(year.value(0), 2020.0);
+        assert!(year.is_null(1));
     }
 
     #[test]

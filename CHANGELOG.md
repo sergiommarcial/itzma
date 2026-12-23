@@ -52,7 +52,10 @@ that section into the version's notes.
   `ItzmaError::RerankFailed`. `LinearReranker` is a weighted sum with a rule
   for each feature's missing values, fitted by you. A request without `rerank`
   runs exactly as before. Expansion rounds and cursor pages each call the
-  model, and a cursor refuses another model or window.
+  model, and a cursor refuses another model or window. In Python,
+  `rerank=Rerank(model, window=..., on_error=...)` takes an object with
+  `features` and a `rerank` method, sync or `async`, on `search` and on each
+  `SearchQuery` of `search_batch`; a failure is `itzma.RerankFailed`.
 - Two examples that chart bytes and requests: `facet_cost` (an eligible facet
   on segment format 3 against format 2) and `geo_sweep` (nearest-first search
   under five id schemes).

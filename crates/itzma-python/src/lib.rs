@@ -12,6 +12,7 @@ mod namespace;
 mod options;
 mod predicate;
 mod reports;
+mod rerank;
 mod results;
 mod runtime;
 mod scan;

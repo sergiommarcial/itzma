@@ -6,6 +6,7 @@ worker, if the server forks) and share the handle across requests.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import timedelta
@@ -25,6 +26,8 @@ from itzma.reports import (
     MaintenanceReport,
     parse_maintenance,
 )
+from itzma.rerank import Rerank
+from itzma.rerank import _handle as _rerank_handle
 from itzma.results import FilterPage, GetResult, Hits
 from itzma.scan import MAX_BATCH_ROWS, AsyncScanReader, ScanReader
 from itzma.schema import Metric, Schema
@@ -507,6 +510,7 @@ class Namespace(_Handle):
         assembly: ContextAssembly | None = None,
         cursor: str | None = None,
         facets: Sequence[Facet] = (),
+        rerank: Rerank | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion.
 
@@ -521,6 +525,18 @@ class Namespace(_Handle):
         every live record that passes ``filter`` (exact, bounded by the read
         budget, whatever ``top_k`` is), ``"candidates"`` the window the
         sources returned and ``"page"`` the returned hits.
+
+        ``rerank`` (a ``Rerank``) hands the best ``window`` boosted
+        candidates to your model once, after the boosts and floors and before
+        pins and diversity. The model's ``features`` name the columns the
+        engine computes (``base_relevance``, ``boost:<label>``,
+        ``geo_distance``, ``attr:<field>``, ``source_raw:<n>``,
+        ``source_rank:<n>``, ``fused_score``); a value a record lacks is NaN
+        and flagged in the batch's ``missing``, never 0. A model that raises
+        or answers anything but one finite score per candidate is
+        ``RerankFailed``, or the boosted order with
+        ``Rerank(on_error="fallback")``. The response's ``rerank`` reports
+        what it did. A ``SearchQuery`` takes ``rerank`` too, one model per member.
         """
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
         request = _request_json(
@@ -537,9 +553,12 @@ class Namespace(_Handle):
             assembly,
             cursor,
             facets,
+            rerank,
         )
         return SearchResponse._from_json(
-            self._handle().search(request, parents=_parent_handle(assembly))
+            self._handle().search(
+                request, parents=_parent_handle(assembly), reranker=_rerank_handle(rerank, None)
+            )
         )
 
     def query_sparse(
@@ -565,8 +584,8 @@ class Namespace(_Handle):
         256 queries raises ``InvalidQuery``. Each query is charged for what it reads, so
         sharing saves requests, not budget.
         """
-        built, errors = batch_json(queries)
-        text = self._handle().search_batch(built) if built else ""
+        built, handles, errors = batch_json(queries)
+        text = self._handle().search_batch(built, handles) if built else ""
         return batch_results(text, len(queries), errors)
 
     def filter(self, where: Expr, *, limit: int = 100, after: str | None = None) -> FilterPage:
@@ -866,6 +885,7 @@ class AsyncNamespace(_Handle):
         assembly: ContextAssembly | None = None,
         cursor: str | None = None,
         facets: Sequence[Facet] = (),
+        rerank: Rerank | None = None,
     ) -> SearchResponse:
         """Search one or several sources with optional rank fusion."""
         ranking = Ranking(boosts, pins, base, min_base, min_final, explain, now)
@@ -883,9 +903,14 @@ class AsyncNamespace(_Handle):
             assembly,
             cursor,
             facets,
+            rerank,
         )
         return SearchResponse._from_json(
-            await self._handle().search_async(request, parents=_parent_handle(assembly))
+            await self._handle().search_async(
+                request,
+                parents=_parent_handle(assembly),
+                reranker=_rerank_handle(rerank, asyncio.get_running_loop()),
+            )
         )
 
     async def query_sparse(
@@ -901,8 +926,8 @@ class AsyncNamespace(_Handle):
         self, queries: Sequence[SearchQuery]
     ) -> list[SearchResponse | ItzmaError]:
         """Several searches on one snapshot; see ``Namespace.search_batch``."""
-        built, errors = batch_json(queries)
-        text = await self._handle().search_batch_async(built) if built else ""
+        built, handles, errors = batch_json(queries, asyncio.get_running_loop())
+        text = await self._handle().search_batch_async(built, handles) if built else ""
         return batch_results(text, len(queries), errors)
 
     async def filter(

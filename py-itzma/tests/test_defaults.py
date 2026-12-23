@@ -157,3 +157,9 @@ def test_context_defaults_match_the_core() -> None:
     # The core refuses a window over its limit; the wire carries what was asked.
     assert assembly._to_wire()["window"] == 1
     assert D["context"]["max_window"] == 32
+
+
+def test_rerank_defaults_match_the_core() -> None:
+    assert itzma.Rerank(model=object()).window == D["rerank"]["window"]  # type: ignore[arg-type]
+    assert itzma.Rerank(model=object()).on_error == "fail"  # type: ignore[arg-type]
+    assert D["rerank"]["max_window"] == 1_000
