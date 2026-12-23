@@ -4,10 +4,6 @@
 //! [`RerankBatch`] and returns one score per candidate. It can reorder what it
 //! was given and nothing else.
 
-// The engine helpers below are called by the wiring that follows this change;
-// until then only the tests reach them.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
