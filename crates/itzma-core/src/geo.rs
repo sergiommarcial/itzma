@@ -142,6 +142,66 @@ pub(crate) fn in_box(p: GeoPoint, south: f64, west: f64, north: f64, east: f64) 
     }
 }
 
+/// Whether `lon` is inside the longitude range of a box, edges included
+/// (`west > east` crosses the antimeridian).
+fn lon_in(lon: f64, west: f64, east: f64) -> bool {
+    same_meridian(lon, west)
+        || same_meridian(lon, east)
+        || if west <= east {
+            (west..=east).contains(&lon)
+        } else {
+            lon >= west || lon <= east
+        }
+}
+
+/// A lower bound, in metres, on the distance from `origin` to any point of
+/// the box, never above what [`distance_m`] gives for a point inside it.
+/// Zero when the origin is inside. The box has the same shape as in
+/// [`in_box`]: `west > east` crosses the antimeridian.
+///
+/// The nearest point of a box is on its boundary: on a meridian edge (the
+/// foot of the perpendicular when it falls inside the edge, else a corner),
+/// or straight along the origin's own meridian when only its latitude is
+/// outside. The result is shaved by a part in a billion and a micrometre, so
+/// rounding in either computation never puts it above a true distance.
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nearest-first geo search uses it in the next change"
+    )
+)]
+pub(crate) fn lower_bound_m(origin: GeoPoint, south: f64, west: f64, north: f64, east: f64) -> f64 {
+    if in_box(origin, south, west, north, east) {
+        return 0.0;
+    }
+    let at = |lat: f64, lon: f64| distance_m(origin, GeoPoint { lat, lon });
+    let mut best = f64::INFINITY;
+    if lon_in(origin.lon, west, east) {
+        // Only the latitude is outside: the nearest point is on this meridian.
+        best = at(south, origin.lon).min(at(north, origin.lon));
+    } else {
+        let phi = origin.lat.to_radians();
+        for edge in [west, east] {
+            best = best.min(at(south, edge)).min(at(north, edge));
+            // The perpendicular from the origin to the edge's great circle
+            // lands at latitude atan2(sin phi, cos phi cos d) on this half
+            // of it when that latitude is in (-90, 90).
+            let d_lambda = shorter_way(edge - origin.lon).to_radians();
+            let along = cos_lat(origin.lat) * libm::cos(d_lambda);
+            if along > 0.0 {
+                let foot = libm::atan2(libm::sin(phi), along).to_degrees();
+                if foot >= south && foot <= north {
+                    let sine = (cos_lat(origin.lat) * libm::sin(d_lambda.abs())).min(1.0);
+                    best = best.min(EARTH_RADIUS_M * libm::asin(sine));
+                }
+            }
+        }
+    }
+    ((best - 1e-6) * (1.0 - 1e-9)).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +317,190 @@ mod tests {
             );
         }
         assert!(GeoPoint::new(90.0, -180.0).is_ok());
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn between(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        /// Mostly interior values, with the extremes drawn often.
+        fn lat(&mut self) -> f64 {
+            match (self.unit() * 8.0) as u32 {
+                0 => 90.0,
+                1 => -90.0,
+                2 => 0.0,
+                _ => self.between(-90.0, 90.0),
+            }
+        }
+
+        fn lon(&mut self) -> f64 {
+            match (self.unit() * 8.0) as u32 {
+                0 => 180.0,
+                1 => -180.0,
+                2 => 0.0,
+                _ => self.between(-180.0, 180.0),
+            }
+        }
+    }
+
+    #[test]
+    fn the_lower_bound_never_exceeds_the_true_minimum_distance() {
+        let mut rng = Lcg(7);
+        for _ in 0..3_000 {
+            let (a, b) = (rng.lat(), rng.lat());
+            let (c, d) = (rng.lon(), rng.lon());
+            let (south, north) = (a.min(b), a.max(b));
+            // A zone's own box has west <= east; a wrapped one is also valid.
+            let (west, east) = if rng.unit() < 0.25 {
+                (c.max(d), c.min(d))
+            } else {
+                (c.min(d), c.max(d))
+            };
+            let origin = p(rng.lat(), rng.lon());
+            let bound = lower_bound_m(origin, south, west, north, east);
+            assert!(bound >= 0.0 && bound.is_finite(), "{bound}");
+            for _ in 0..40 {
+                let lat = if rng.unit() < 0.2 {
+                    [south, north][(rng.unit() * 2.0) as usize]
+                } else {
+                    rng.between(south, north)
+                };
+                let lon = if west <= east {
+                    if rng.unit() < 0.2 {
+                        [west, east][(rng.unit() * 2.0) as usize]
+                    } else {
+                        rng.between(west, east)
+                    }
+                } else {
+                    let span = 360.0 - (west - east);
+                    let mut x = west + rng.unit() * span;
+                    if x > 180.0 {
+                        x -= 360.0;
+                    }
+                    x.clamp(-180.0, 180.0)
+                };
+                let inside = p(lat, lon);
+                let true_distance = distance_m(origin, inside);
+                assert!(
+                    bound <= true_distance,
+                    "bound {bound} > {true_distance}: origin {origin:?}, box {south} {west} {north} {east}, point {inside:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_bound_is_tight_for_simple_boxes() {
+        // Due north of a box on its meridian: the bound is the latitude gap.
+        let gap = lower_bound_m(p(10.0, 5.0), -5.0, 0.0, 5.0, 10.0);
+        let expected = distance_m(p(10.0, 5.0), p(5.0, 5.0));
+        assert!(gap <= expected && gap > expected - 1.0, "{gap} {expected}");
+        // East of a box on the equator: the longitude gap along the equator.
+        let east = lower_bound_m(p(0.0, 20.0), -5.0, 0.0, 5.0, 10.0);
+        let expected = distance_m(p(0.0, 20.0), p(0.0, 10.0));
+        assert!(
+            east <= expected && east > expected - 1.0,
+            "{east} {expected}"
+        );
+    }
+
+    #[test]
+    fn the_bound_is_zero_for_an_origin_inside_and_for_a_box_spanning_all_longitudes_at_the_origins_latitude()
+     {
+        assert_eq!(lower_bound_m(p(1.0, 2.0), 0.0, 0.0, 5.0, 5.0), 0.0);
+        assert_eq!(lower_bound_m(p(0.0, 0.0), 0.0, 0.0, 0.0, 0.0), 0.0);
+        assert_eq!(lower_bound_m(p(40.0, 77.0), 30.0, -180.0, 50.0, 180.0), 0.0);
+        assert_eq!(
+            lower_bound_m(p(90.0, 33.0), 80.0, 0.0, 90.0, 1.0),
+            0.0,
+            "a pole in the box"
+        );
+        assert_eq!(
+            lower_bound_m(p(0.0, 180.0), -1.0, -180.0, 1.0, -179.0),
+            0.0,
+            "180 on a -180 edge"
+        );
+        assert_eq!(
+            lower_bound_m(p(0.0, -179.5), -1.0, 170.0, 1.0, -170.0),
+            0.0,
+            "across the antimeridian"
+        );
+    }
+
+    #[test]
+    fn the_bound_for_a_box_across_the_antimeridian_is_conservative() {
+        // A zone over points on both sides of the antimeridian is wide
+        // (-179.5 to 179.5): the bound may be small, never above the truth.
+        let origin = p(0.0, 90.0);
+        let bound = lower_bound_m(origin, -1.0, -179.5, 1.0, 179.5);
+        assert!(bound <= distance_m(origin, p(0.0, 179.5)));
+        assert!(bound <= distance_m(origin, p(0.0, -179.5)));
+        let near = lower_bound_m(p(0.0, 179.9), -1.0, 170.0, 1.0, -170.0);
+        assert_eq!(near, 0.0);
+    }
+
+    #[test]
+    fn the_bound_is_close_to_the_closest_point_of_a_grid_over_the_box() {
+        let mut rng = Lcg(11);
+        for _ in 0..300 {
+            let (south, west) = (rng.between(-80.0, 70.0), rng.between(-170.0, 150.0));
+            let (north, east) = (
+                south + rng.between(0.1, 10.0),
+                west + rng.between(0.1, 20.0),
+            );
+            let origin = p(rng.between(-85.0, 85.0), rng.between(-180.0, 180.0));
+            let bound = lower_bound_m(origin, south, west, north, east);
+            let mut nearest = f64::INFINITY;
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let at = p(
+                        south + (north - south) * f64::from(i) / 40.0,
+                        west + (east - west) * f64::from(j) / 40.0,
+                    );
+                    nearest = nearest.min(distance_m(origin, at));
+                }
+            }
+            assert!(bound <= nearest, "{bound} {nearest}");
+            // The grid is coarse, so it overshoots a little; a loose bound
+            // would be far below it.
+            assert!(
+                bound >= nearest * 0.9 - 20_000.0,
+                "{bound} vs {nearest}: {origin:?} {south} {west} {north} {east}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bound_near_a_pole_does_not_overshoot() {
+        // A box of one latitude band: any origin at the pole is at the band's
+        // distance whatever the band's longitudes.
+        let band = lower_bound_m(p(90.0, 12.0), 10.0, -170.0, 20.0, -160.0);
+        assert!(band <= distance_m(p(90.0, 0.0), p(20.0, -165.0)) + 1e-6);
+        assert!(band > 0.0);
+        let south = lower_bound_m(p(-90.0, 0.0), 10.0, 30.0, 20.0, 40.0);
+        assert!(south <= distance_m(p(-90.0, 0.0), p(20.0, 35.0)));
+    }
+
+    #[test]
+    fn the_bound_is_deterministic_bit_for_bit() {
+        // Values libm gives; a bound that goes through the target's own
+        // maths could differ in the last bit.
+        let a = lower_bound_m(p(40.4168, -3.7038), 41.0, 2.0, 42.0, 3.0);
+        assert_eq!(
+            a.to_bits(),
+            lower_bound_m(p(40.4168, -3.7038), 41.0, 2.0, 42.0, 3.0).to_bits()
+        );
+        assert_eq!(a.to_bits(), 0x411d_9ab7_2f03_dfce_u64, "{a}");
     }
 }
