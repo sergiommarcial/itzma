@@ -55,7 +55,10 @@ impl PathTally {
                 .map(|id| segment(id))
                 .fold((0, 0), |(r, b), (r2, b2)| (r + r2, b + b2)),
             SourceLabel::Tail => self.under(&format!("{namespace}/wal/")),
-            SourceLabel::Exhaustive | SourceLabel::Lookup { .. } | SourceLabel::Seed { .. } => {
+            SourceLabel::Exhaustive
+            | SourceLabel::Lookup { .. }
+            | SourceLabel::Seed { .. }
+            | SourceLabel::Nearest { .. } => {
                 let (r, b) = self.under(&format!("{namespace}/segments/"));
                 let (r2, b2) = self.under(&format!("{namespace}/wal/"));
                 (r + r2, b + b2)

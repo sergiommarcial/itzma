@@ -32,11 +32,11 @@ pub(crate) use attr_rows::Stored;
 pub(crate) use columns::{Column, ColumnBlock, Field, Values};
 #[cfg(test)]
 pub(crate) use columns::{Texts, fields_of};
-pub(crate) use ranged::{DocWindow, Held, Located, RangedSegment, WindowAttrs};
+pub(crate) use ranged::{DocWindow, Held, IdAttrWindow, Located, RangedSegment, WindowAttrs};
 pub(crate) use v2::BLOCK_ROWS;
 pub(crate) use view::SegmentView;
 pub(crate) use writer::{AttrIn, Chunks, SegmentWriter, Sidecars, attr_json, encode_attr_block};
-pub(crate) use zone::{TextZone, ZoneEntry, ZoneStats};
+pub(crate) use zone::{GeoZone, TextZone, ZoneEntry, ZoneStats};
 #[cfg(test)]
 pub(crate) use zone::{decode_zone, encode_zone};
 

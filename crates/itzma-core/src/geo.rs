@@ -165,13 +165,6 @@ fn lon_in(lon: f64, west: f64, east: f64) -> bool {
 /// outside. The result is shaved by a part in a billion and a micrometre, so
 /// rounding in either computation never puts it above a true distance.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nearest-first geo search uses it in the next change"
-    )
-)]
 pub(crate) fn lower_bound_m(origin: GeoPoint, south: f64, west: f64, north: f64, east: f64) -> f64 {
     if in_box(origin, south, west, north, east) {
         return 0.0;

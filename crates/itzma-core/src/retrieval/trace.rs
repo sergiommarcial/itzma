@@ -112,6 +112,12 @@ pub enum SourceLabel {
         /// The seed's id.
         id: String,
     },
+    /// A nearest-first geo source: every source it weighed, the tail and each
+    /// segment, as one.
+    Nearest {
+        /// The `geo_point` field.
+        field: String,
+    },
 }
 
 impl SourceLabel {

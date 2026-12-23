@@ -3336,6 +3336,17 @@ impl Namespace {
             SourceSpec::Similar(similar) => {
                 self.similar_once(request, at, similar, &read, tail).await
             }
+            SourceSpec::GeoNearest(nearest) => {
+                let depth = request.depth_of(at);
+                let hits = self
+                    .nearest_once(nearest, depth, request, &read, tail)
+                    .await?;
+                Ok(SourceList {
+                    kind: SourceKind::Dense,
+                    truncated: false,
+                    hits,
+                })
+            }
             SourceSpec::Lookup(lookup) => self.lookup_once(request, at, lookup, &read, tail).await,
         }
     }
@@ -3459,6 +3470,72 @@ impl Namespace {
         })
     }
 
+    /// A nearest-first geo source's records against `read`'s manifest and
+    /// `tail`: the `depth` eligible records nearest the origin, with their
+    /// distance in metres as `raw`.
+    async fn nearest_once(
+        &self,
+        nearest: &crate::retrieval::GeoNearestSource,
+        depth: usize,
+        request: &SearchRequest,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+    ) -> Result<Vec<ListedHit>> {
+        let tail = tail.await?;
+        let options = GetOptions::default();
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store: read.store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget: read.budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let query = crate::retrieval::nearest::Query {
+            field: &nearest.field,
+            origin: nearest.origin,
+            depth,
+            filter: request.filter.as_ref(),
+        };
+        let outcome = crate::retrieval::nearest::run(&open, read.manifest, tail, &query).await?;
+        if let Some(recorder) = read.recorder {
+            recorder.begin(
+                vec![crate::retrieval::SourceLabel::Nearest {
+                    field: nearest.field.clone(),
+                }],
+                false,
+            );
+            recorder.batch(
+                0,
+                crate::retrieval::trace::BatchRecord {
+                    rows: outcome.rows,
+                    rest_lower_bound: None,
+                    exhausted: !outcome.pruned,
+                },
+            );
+            recorder.stop(
+                0,
+                if outcome.pruned {
+                    crate::retrieval::SourceStop::Bound
+                } else {
+                    crate::retrieval::SourceStop::Exhausted
+                },
+            );
+        }
+        Ok(outcome
+            .hits
+            .into_iter()
+            .map(|hit| ListedHit {
+                id: hit.id,
+                // Metres as `f32`: the list's order is by the exact `f64`.
+                raw: Some(hit.distance_m as f32),
+                attrs: hit.attrs,
+            })
+            .collect())
+    }
+
     /// A lookup source's records against `manifest` and `tail`: the request's
     /// filter applied, cut at `depth`, in lookup order.
     async fn lookup_once(
@@ -3562,6 +3639,7 @@ impl Namespace {
                 SourceSpec::Sparse(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
                 SourceSpec::Lookup(_) => (None, 0),
                 SourceSpec::Named(_) | SourceSpec::Similar(_) => (Some(self.scorer_of(source)?), 0),
+                SourceSpec::GeoNearest(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -3702,6 +3780,10 @@ impl Namespace {
                     "an exhaustive search of a similar source is not built yet",
                 ));
             }
+            SourceSpec::GeoNearest(nearest) => exhaustive::Scorer::Geo {
+                field: nearest.field.clone(),
+                origin: nearest.origin,
+            },
         }))
     }
 
@@ -3732,6 +3814,11 @@ impl Namespace {
                 SourceSpec::Similar(_) => {
                     return Err(ItzmaError::InvalidQuery(
                         "an exhaustive search of a similar source is not built yet",
+                    ));
+                }
+                SourceSpec::GeoNearest(_) => {
+                    return Err(ItzmaError::InvalidQuery(
+                        "this source runs through a hybrid search",
                     ));
                 }
             });
@@ -3783,9 +3870,12 @@ impl Namespace {
                 self.sparse_once(&source.vector, request.top_k, &options, read, tail)
                     .await
             }
-            SourceSpec::Lookup(_) | SourceSpec::Named(_) | SourceSpec::Similar(_) => Err(
-                ItzmaError::InvalidQuery("this source runs through a hybrid search"),
-            ),
+            SourceSpec::Lookup(_)
+            | SourceSpec::Named(_)
+            | SourceSpec::Similar(_)
+            | SourceSpec::GeoNearest(_) => Err(ItzmaError::InvalidQuery(
+                "this source runs through a hybrid search",
+            )),
         }
     }
 

@@ -226,6 +226,20 @@ impl SearchRequest {
         Self::with_source(SourceSpec::Dense(DenseSource::new(vector)), top_k)
     }
 
+    /// A search for the `top_k` eligible records whose `geo_point` `field`
+    /// is nearest `origin`.
+    #[must_use]
+    pub fn geo_nearest(
+        field: impl Into<String>,
+        origin: crate::geo::GeoPoint,
+        top_k: usize,
+    ) -> Self {
+        Self::with_source(
+            SourceSpec::GeoNearest(GeoNearestSource::new(field, origin)),
+            top_k,
+        )
+    }
+
     /// A search for the `top_k` best sparse matches of `vector`.
     #[must_use]
     pub fn sparse(vector: SparseVector, top_k: usize) -> Self {
@@ -357,6 +371,7 @@ impl SearchRequest {
                 SourceSpec::Lookup(source) => source.depth = depth,
                 SourceSpec::Named(source) => source.depth = depth,
                 SourceSpec::Similar(source) => source.depth = depth,
+                SourceSpec::GeoNearest(source) => source.depth = depth,
             }
         }
         std::borrow::Cow::Owned(deeper)
@@ -510,13 +525,16 @@ impl SearchRequest {
             || self
                 .sources
                 .iter()
-                .any(|source| matches!(source, SourceSpec::Named(_) | SourceSpec::Similar(_)))
+                .any(|source| matches!(
+                    source,
+                    SourceSpec::Named(_) | SourceSpec::Similar(_) | SourceSpec::GeoNearest(_)
+                ))
             || self.sources.iter().any(|source| match source {
                 SourceSpec::Dense(dense) => dense.max_distance.is_some(),
                 SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
                 SourceSpec::Named(named) => named.max_distance.is_some(),
                 SourceSpec::Similar(similar) => similar.max_distance.is_some(),
-                SourceSpec::Lookup(_) => false,
+                SourceSpec::Lookup(_) | SourceSpec::GeoNearest(_) => false,
             })
     }
 
@@ -569,6 +587,10 @@ impl SearchRequest {
                             "an exhaustive search of a similar source is not built yet",
                         ));
                     }
+                }
+                SourceSpec::GeoNearest(nearest) => {
+                    nearest.check(schema)?;
+                    check_depth(nearest.depth)?;
                 }
                 SourceSpec::Lookup(lookup) => {
                     let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
@@ -901,6 +923,10 @@ pub enum SourceSpec {
     /// request's snapshot, searched as a dense or named source with the seed
     /// left out.
     Similar(SimilarSource),
+    /// The eligible records nearest to a point on the globe, by great-circle
+    /// distance, exact. Block statistics of a format 3 segment skip what
+    /// cannot beat the best found so far.
+    GeoNearest(GeoNearestSource),
 }
 
 impl SourceSpec {
@@ -928,6 +954,7 @@ impl SourceSpec {
             Self::Lookup(lookup) => lookup.label.as_deref(),
             Self::Named(named) => named.label.as_deref(),
             Self::Similar(similar) => similar.label.as_deref(),
+            Self::GeoNearest(nearest) => nearest.label.as_deref(),
         }
     }
 
@@ -939,7 +966,7 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.max_bytes,
             Self::Named(named) => named.max_bytes,
             Self::Similar(similar) => similar.max_bytes,
-            Self::Lookup(_) => None,
+            Self::Lookup(_) | Self::GeoNearest(_) => None,
         }
     }
 
@@ -951,6 +978,7 @@ impl SourceSpec {
             Self::Lookup(lookup) => lookup.depth,
             Self::Named(named) => named.depth,
             Self::Similar(similar) => similar.depth,
+            Self::GeoNearest(nearest) => nearest.depth,
         }
     }
 }
@@ -1357,6 +1385,58 @@ impl SimilarSource {
             return Err(ItzmaError::InvalidQuery("nprobe must be at least 1"));
         }
         Ok(())
+    }
+}
+
+/// A nearest-first geo source: the eligible records whose
+/// `geo_point` field `field` is nearest to `origin`, in metres, ties by id.
+/// A record without a valid point is never a candidate. There is no
+/// threshold; a radius is the `GeoRadius` filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GeoNearestSource {
+    /// The `geo_point` field.
+    pub field: String,
+    /// The point distances are measured from.
+    pub origin: crate::geo::GeoPoint,
+    /// How many of its nearest eligible records the source returns for
+    /// fusion; see [`DenseSource::depth`].
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// A name for the source; see [`DenseSource::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl GeoNearestSource {
+    /// A source of the records nearest to `origin` by `field`.
+    #[must_use]
+    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+        Self {
+            field: field.into(),
+            origin,
+            depth: None,
+            label: None,
+        }
+    }
+
+    /// Set [`depth`](Self::depth).
+    #[must_use]
+    pub fn depth(mut self, depth: Option<usize>) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Set [`label`](Self::label).
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    fn check(&self, schema: &Schema) -> Result<()> {
+        expect_geo(schema, &self.field)?;
+        valid_point(self.origin, "geo nearest: the origin is not a valid point")
     }
 }
 

@@ -1064,13 +1064,6 @@ impl<'a> RangedSegment<'a> {
     /// # Errors
     ///
     /// As [`zones`](Self::zones).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nearest-first geo search uses it in the next change"
-        )
-    )]
     pub(crate) async fn geo_zones(&self, field: &str) -> Result<Option<Arc<Vec<GeoZone>>>> {
         let AttrLayout::Columns(fields) = &self.directory.attrs else {
             return Ok(None);
