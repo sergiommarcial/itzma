@@ -7,6 +7,7 @@ pub(crate) mod cursor;
 pub(crate) mod diversity;
 pub(crate) mod eligible;
 pub(crate) mod exhaustive;
+pub(crate) mod facet;
 pub(crate) mod finish;
 pub(crate) mod fuse;
 pub(crate) mod get;
@@ -29,6 +30,7 @@ pub use diversity::{
     Bound, DEFAULT_EXPANSION_CANDIDATES, DEFAULT_EXPANSION_ROUNDS, DEFAULT_MMR_LAMBDA, Diversity,
     Expansion, Fingerprint, GroupBy, GroupCount, MissingGroup, Mmr,
 };
+pub use facet::{FacetCount, FacetResult, FacetScope, FacetSpec, MAX_FACET_LIMIT, MAX_FACETS};
 pub use get::{GetOptions, GetResult, LookupOptions, MAX_GET_IDS, MAX_LOOKUP_VALUES, Record};
 pub use request::{
     DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS,

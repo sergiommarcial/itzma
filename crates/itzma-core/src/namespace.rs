@@ -44,6 +44,7 @@ use crate::recover::{self, RecoverReport};
 use crate::retrieval::batch::{self, MAX_BATCH};
 use crate::retrieval::context::{self, Budget, ContextAssembly, ParentContext, ParentSource};
 use crate::retrieval::diversity::{self, Bound};
+use crate::retrieval::facet::{self, Counter, FacetScope, FacetSpec};
 use crate::retrieval::finish::{self, Finished, Gathered, Pinned};
 use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
 use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions, Record};
@@ -2073,6 +2074,10 @@ impl Namespace {
             .await?;
         request.stamp_labels(&mut response);
         crate::retrieval::cursor::close(request, resume, &mut response)?;
+        if !request.facets.is_empty() {
+            let counted = std::mem::take(&mut response.facets);
+            response.facets = facet::assemble(&request.facets, counted, &response.hits);
+        }
         Ok(response)
     }
 
@@ -2167,6 +2172,7 @@ impl Namespace {
             parent_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
+            facets: Vec::new(),
         })
     }
 
@@ -2410,6 +2416,7 @@ impl Namespace {
             parent_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
+            facets: Vec::new(),
         })
     }
 
@@ -2464,6 +2471,8 @@ impl Namespace {
             cut_lists,
             mut rank_trace,
         } = finished;
+        rank_trace.eligible = gathered.eligible.as_ref().map(|e| (e.live, e.in_scope));
+        let facets = facet::counted(&request.facets, gathered.eligible.take(), &cut_lists);
         rank_trace.expansions = (1..=gathered.rounds)
             .map(|round| {
                 let total = |round| {
@@ -2551,6 +2560,7 @@ impl Namespace {
             parent_snapshot,
             truncated_sources,
             next: None,
+            facets,
         })
     }
 
@@ -2578,7 +2588,7 @@ impl Namespace {
                 seq.store(state.last_seq, Ordering::Relaxed);
                 Ok(state.layer.clone())
             });
-            let outcome = if request.top_k == 0 {
+            let outcome = if request.top_k == 0 && !request.has_eligible_facets() {
                 tail.get().await.map(|_| Gathered::default())
             } else {
                 self.hybrid_rounds(request, now, &plan.manifest, &tail, &budget, tracings)
@@ -2604,12 +2614,95 @@ impl Namespace {
         }
     }
 
+    /// The attempt's rounds, and beside them the one pass over every eligible
+    /// record when a facet asks for it, on the same manifest, tail and
+    /// budget. The pass runs once per attempt, never once per round.
+    async fn hybrid_rounds<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        now: i64,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        tracings: Option<&[Tracing<'_>]>,
+    ) -> Result<Gathered>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let gather = async {
+            if request.top_k == 0 {
+                return Ok(Gathered::default());
+            }
+            self.gather_rounds(request, now, manifest, tail, budget, tracings)
+                .await
+        };
+        let (mut gathered, eligible) = futures::try_join!(
+            gather,
+            self.eligible_facets(request, manifest, tail, budget)
+        )?;
+        gathered.eligible = eligible;
+        Ok(gathered)
+    }
+
+    /// Count every live record that passes the request's filter into each
+    /// `Eligible` facet: the scan merge at the attempt's snapshot, reading no
+    /// vector, charged to the request's one budget. The read cost grows with
+    /// the namespace, since there is no attribute-index shortcut.
+    async fn eligible_facets<F, Fut>(
+        &self,
+        request: &SearchRequest,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+    ) -> Result<Option<facet::Eligible>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        let specs: Vec<&FacetSpec> = request
+            .facets
+            .iter()
+            .filter(|facet| facet.scope == FacetScope::Eligible)
+            .collect();
+        if specs.is_empty() {
+            return Ok(None);
+        }
+        let everything = Predicate::And(Vec::new());
+        let fields: Vec<String> = specs.iter().map(|spec| spec.field.clone()).collect();
+        let decoded = self.decoded();
+        let scan = filter::Scan {
+            store: &*self.query_store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            predicate: request.filter.as_ref().unwrap_or(&everything),
+            limit: usize::MAX,
+            after: None,
+            budget,
+            policy: &self.read_policy,
+            attr_indexes: &manifest.attr_indexes,
+            attrs: &self.schema.attrs,
+            decoded: decoded.as_ref(),
+            project: Some(&fields),
+        };
+        let mut counters: Vec<Counter<'_>> = specs.into_iter().map(Counter::new).collect();
+        let counted = filter::count(&scan, manifest, tail.get(), |attrs| {
+            counters.iter_mut().for_each(|counter| counter.add(attrs));
+        })
+        .await?;
+        Ok(Some(facet::Eligible {
+            results: counters.into_iter().map(Counter::finish).collect(),
+            live: counted.live,
+            in_scope: counted.eligible,
+        }))
+    }
+
     /// The attempt's rounds: the sources and pins once, and when the
     /// diversity stage leaves the page short and a source could say more, again
     /// at twice the depth, on the same manifest, tail and budget. The lists
     /// come back from the last round, so the result is the request at that
     /// depth.
-    async fn hybrid_rounds<F, Fut>(
+    async fn gather_rounds<F, Fut>(
         &self,
         request: &SearchRequest,
         now: i64,

@@ -184,13 +184,6 @@ pub(crate) struct Counted {
 /// # Errors
 ///
 /// As [`run`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the facets of a search count with it in the next change"
-    )
-)]
 pub(crate) async fn count<'a>(
     scan: &Scan<'a>,
     manifest: &'a Manifest,

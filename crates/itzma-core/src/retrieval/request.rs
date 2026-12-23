@@ -6,6 +6,7 @@ use super::boost::{BaseScore, Boost, Explanation, MAX_BOOSTS, Pin};
 use super::context::{ContextAssembly, MAX_CONTEXT_WINDOW, ParentContext, ParentSource};
 use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
+use super::facet::{FacetResult, FacetSpec};
 use crate::document::{Schema, SparseVector, validate_id};
 use crate::error::{ItzmaError, Result};
 use crate::predicate::{self, Predicate};
@@ -186,6 +187,10 @@ pub struct SearchRequest {
     /// that response; otherwise the search fails with `CursorExpired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
+    /// Counts of attribute values to return beside the hits, each stating
+    /// what it counts. At most [`MAX_FACETS`](super::MAX_FACETS).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<FacetSpec>,
     /// How many leading hits a cursor's page drops: the request a cursor
     /// expands to runs `positions + top_k` deep, and the first `positions` hits
     /// were returned already. Set only when a cursor is opened.
@@ -254,6 +259,7 @@ impl SearchRequest {
             diversity: None,
             assembly: None,
             cursor: None,
+            facets: Vec::new(),
             skip: 0,
         }
     }
@@ -447,6 +453,13 @@ impl SearchRequest {
         self
     }
 
+    /// Set [`facets`](Self::facets).
+    #[must_use]
+    pub fn facets(mut self, facets: Vec<FacetSpec>) -> Self {
+        self.facets = facets;
+        self
+    }
+
     /// Set [`cursor`](Self::cursor).
     #[must_use]
     pub fn cursor(mut self, cursor: Option<Cursor>) -> Self {
@@ -485,6 +498,7 @@ impl SearchRequest {
         self.scored()
             || self.is_diverse()
             || self.assembly.is_some()
+            || !self.facets.is_empty()
             || !self.pins.is_empty()
             || self.explain
             || self
@@ -576,11 +590,7 @@ impl SearchRequest {
         self.check_ranking(schema)?;
         self.check_diversity(schema)?;
         self.check_assembly(schema)?;
-        if let Some(cursor) = &self.cursor {
-            if cursor.as_str().len() > super::cursor::MAX_CURSOR_BYTES {
-                return Err(ItzmaError::InvalidQuery("the cursor is too long"));
-            }
-        }
+        self.check_navigation(schema)?;
         if let TraceLevel::Ids { max_per_stage: 0 } = self.trace {
             return Err(ItzmaError::InvalidQuery("max_per_stage must be at least 1"));
         }
@@ -589,6 +599,61 @@ impl SearchRequest {
 }
 
 impl SearchRequest {
+    /// The cursor and the facets, before any read.
+    fn check_navigation(&self, schema: &Schema) -> Result<()> {
+        if let Some(cursor) = &self.cursor {
+            if cursor.as_str().len() > super::cursor::MAX_CURSOR_BYTES {
+                return Err(ItzmaError::InvalidQuery("the cursor is too long"));
+            }
+        }
+        if self.facets.len() > super::MAX_FACETS {
+            return Err(ItzmaError::InvalidQuery("search takes at most 8 facets"));
+        }
+        for facet in &self.facets {
+            if facet.limit == 0 || facet.limit > super::MAX_FACET_LIMIT {
+                return Err(ItzmaError::InvalidQuery("a facet limit must be 1 to 1,000"));
+            }
+            let ty = schema
+                .attrs
+                .get(&facet.field)
+                .ok_or_else(|| ItzmaError::UnknownAttr {
+                    field: facet.field.clone(),
+                })?;
+            if ty == crate::attrs::AttrType::GeoPoint {
+                return Err(ItzmaError::InvalidQuery(
+                    "a geo point cannot be counted as a facet",
+                ));
+            }
+            if let Some(ranges) = &facet.ranges {
+                if !matches!(
+                    ty,
+                    crate::attrs::AttrType::Number | crate::attrs::AttrType::NumberSet
+                ) {
+                    return Err(ItzmaError::InvalidQuery(
+                        "ranges apply to a number or set<number> facet",
+                    ));
+                }
+                if ranges.is_empty()
+                    || ranges.iter().any(|edge| !edge.is_finite())
+                    || ranges.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(ItzmaError::InvalidQuery(
+                        "facet ranges must be finite, ascending and not empty",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any facet counts every eligible record, which reads the
+    /// namespace and not just the sources' answers.
+    pub(crate) fn has_eligible_facets(&self) -> bool {
+        self.facets
+            .iter()
+            .any(|facet| facet.scope == super::FacetScope::Eligible)
+    }
+
     /// Boosts, pins, the base and the floors, before any read.
     fn check_ranking(&self, schema: &Schema) -> Result<()> {
         if self.boosts.len() > MAX_BOOSTS {
@@ -1523,6 +1588,10 @@ pub struct SearchResponse {
     /// request has a `top_k`. Pass it back with the same request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Cursor>,
+    /// The requested facets' counts, in request order, each stating what it
+    /// counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<FacetResult>,
 }
 
 fn is_zero(rounds: &u32) -> bool {
@@ -1737,6 +1806,7 @@ mod tests {
             parent_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
+            facets: Vec::new(),
         };
         let mut request = SearchRequest::dense(vec![1.0, 0.0], 1);
         request.stamp_labels(&mut response);
@@ -1942,6 +2012,7 @@ mod tests {
             rounds: 0,
             truncated_sources: Vec::new(),
             next: None,
+            facets: Vec::new(),
         };
         let back: SearchResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();

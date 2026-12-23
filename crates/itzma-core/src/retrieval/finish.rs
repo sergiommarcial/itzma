@@ -28,6 +28,9 @@ pub(crate) struct Gathered {
     pub(crate) finished: Option<Finished>,
     /// The context built from the page, when the request asked for one
     pub(crate) context: Option<super::context::Built>,
+    /// What the pass over every eligible record counted, when a facet asked
+    /// for it.
+    pub(crate) eligible: Option<super::facet::Eligible>,
 }
 
 /// What a request's pins resolved to on the attempt's snapshot.
@@ -99,6 +102,7 @@ pub(crate) fn finish(
         diversity_dropped: Vec::new(),
         expansions: Vec::new(),
         context: None,
+        eligible: None,
     };
     let (hits, group_counts, dropped) = match &request.diversity {
         None => {
