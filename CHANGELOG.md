@@ -10,6 +10,8 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
 ### Added
 
 - Graph retrieval. `SourceSpec::Graph` (`Graph(...)` in Python) walks one or
