@@ -10,6 +10,36 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Added
+
+- Graph retrieval. `SourceSpec::Graph` (`Graph(...)` in Python) walks one or
+  two hops over edge records kept in a namespace of their own, then ranks the
+  chunks that name an entity the walk reached, under the request's filter. An
+  edge record has indexed `src` and `dst`, a `rel`, a `weight` and a one-number
+  vector; a chunk has an indexed `set<string>` field naming the entities it
+  mentions. Seeds are entity ids, the entities nearest a vector
+  (`NearestSeeds`), or those named by another source's best hits
+  (`SeedsFromSource`), up to 64. A walk follows out, in or both edges, can be
+  limited to up to 16 relations, and keeps at most `fan_out` edges per hop
+  (50 by default, 200 at most), heaviest first and then by id. A cut is
+  reported in `truncated_sources` and never stops diversity expansion. An
+  `EdgeSpec` filter runs on a hop's edges before the cut, so a record that
+  keeps every version of a fact can be walked as of a time.
+- A graph source fuses with dense, sparse and lookup sources, works as a batch
+  member and pages by cursor. An exhaustive request scans the edges instead of
+  using the index, and answers the same. The response carries `graph_snapshot`,
+  and a trace has a `GraphTrace` with counts only, so no hidden id is named.
+- The `graph-walk` dataset in `scripts/synthetic.py`, the charted example
+  `graph_cost` and a `graph/` bench group.
+
+### Compatibility
+
+- No format change: the WAL gate stays at level 14 and the segment formats are
+  unchanged, so a namespace written by this version opens in 0.7.0.
+- A graph cursor works only while the edges are unchanged. Any write or merge
+  on the edge namespace ends it with `CursorExpired`.
+- There is no purge cascade. Delete a record's edges as records.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
