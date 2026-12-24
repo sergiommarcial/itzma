@@ -12,8 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -2514,10 +2514,21 @@ impl Namespace {
             None => (Vec::new(), None),
         };
         let Gathered { lists, .. } = gathered;
+        let walks: Vec<(usize, trace::GraphTrace)> = lists
+            .iter()
+            .enumerate()
+            .filter_map(|(at, list)| list.graph.map(|walk| (at, walk)))
+            .collect();
+        let graph_snapshot = walks.first().map(|(_, walk)| walk.snapshot);
         let truncated_sources: Vec<usize> = lists
             .iter()
             .enumerate()
-            .filter_map(|(at, list)| list.truncated.then_some(at))
+            .filter_map(|(at, list)| {
+                // A cut walk is reported, but it does not stop the engine's
+                // own search of the chunks going deeper.
+                let cut = list.graph.is_some_and(|walk| walk.cut > 0);
+                (list.truncated || cut).then_some(at)
+            })
             .collect();
         // The request as its last round ran it, for the trace's replay.
         let deeper = request.at_round(rounds);
@@ -2549,7 +2560,7 @@ impl Namespace {
                 request.trace,
                 parts,
                 &cut_lists,
-                &[],
+                &walks,
                 &hits,
                 &rank_trace,
                 (snapshot, attempts),
@@ -2565,7 +2576,7 @@ impl Namespace {
             rounds,
             context,
             parent_snapshot,
-            graph_snapshot: None,
+            graph_snapshot,
             truncated_sources,
             next: None,
             facets,
@@ -2731,6 +2742,13 @@ impl Namespace {
             .iter()
             .map(|source| source.max_bytes().map(|cap| budget.scoped(cap)))
             .collect();
+        // A graph source's seeds and walk depend on the attempt's state only,
+        // so a later round reuses the first one's.
+        let walks: Vec<WalkMemo> = request
+            .sources
+            .iter()
+            .map(|_| WalkMemo::default())
+            .collect();
         let mut round = 0u32;
         loop {
             if round > 0 {
@@ -2738,7 +2756,7 @@ impl Namespace {
             }
             let deeper = request.at_round(round);
             let mut gathered = self
-                .hybrid_once(&deeper, manifest, tail, budget, &scopes, tracings)
+                .hybrid_once(&deeper, manifest, tail, budget, (&scopes, &walks), tracings)
                 .await?;
             gathered.rounds = round;
             let Some(diversity) = &request.diversity else {
@@ -2798,7 +2816,7 @@ impl Namespace {
         manifest: &Manifest,
         tail: &SharedTail<F>,
         budget: &ReadBudget,
-        scopes: &[Option<ReadBudget>],
+        (scopes, walks): (&[Option<ReadBudget>], &[WalkMemo]),
         tracings: Option<&[Tracing<'_>]>,
     ) -> Result<Gathered>
     where
@@ -2819,6 +2837,8 @@ impl Namespace {
                     tail.get(),
                     scopes[at].as_ref().unwrap_or(budget),
                     tracings.map(|t| &t[at]),
+                    &walks[at],
+                    None,
                 )
             }))
             .await
@@ -3368,6 +3388,7 @@ impl Namespace {
 
     /// Source `at` of `request`: its best `source_depth` eligible records,
     /// ranked by exact score.
+    #[allow(clippy::too_many_arguments)]
     async fn source_once(
         &self,
         request: &SearchRequest,
@@ -3376,6 +3397,8 @@ impl Namespace {
         tail: impl Future<Output = Result<Arc<Layer>>>,
         budget: &ReadBudget,
         tracing: Option<&Tracing<'_>>,
+        walk: &WalkMemo,
+        seeds: Option<&[String]>,
     ) -> Result<SourceList> {
         let read = SearchRead {
             manifest,
@@ -3384,9 +3407,10 @@ impl Namespace {
             recorder: tracing.map(|trace| trace.recorder),
         };
         match &request.sources[at] {
-            SourceSpec::Graph(_) => Err(ItzmaError::InvalidQuery(
-                "a graph source is not wired into search yet",
-            )),
+            SourceSpec::Graph(graph) => {
+                self.graph_once(request, at, graph, &read, tail, tracing, (walk, seeds))
+                    .await
+            }
             SourceSpec::Dense(dense) => {
                 let depth = request.depth_of(at);
                 let options = QueryOptions::default()
@@ -3602,6 +3626,306 @@ impl Namespace {
                 })
                 .collect(),
         })
+    }
+
+    /// A graph source's records against `read`'s manifest and `tail`: the
+    /// seeds, a walk over the edges namespace on one state of its own, and
+    /// then the one dense engine over the records that name what the walk
+    /// reached, under the request's own filter.
+    #[allow(clippy::too_many_arguments)]
+    async fn graph_once(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        graph: &crate::retrieval::GraphSource,
+        read: &SearchRead<'_>,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+        tracing: Option<&Tracing<'_>>,
+        (memo, given): (&WalkMemo, Option<&[String]>),
+    ) -> Result<SourceList> {
+        let depth = request.depth_of(at);
+        let kept = memo
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // A later round reuses the walk unless another source's deeper list
+        // changed the seeds.
+        let (walked, run) = match kept {
+            Some((seeds, walked, run)) if seeds.as_deref() == given => (walked, run),
+            _ => {
+                let done = self
+                    .graph_walk(graph, read.budget, tracing.is_some(), given)
+                    .await?;
+                *memo.0.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((given.map(<[String]>::to_vec), done.0.clone(), done.1));
+                done
+            }
+        };
+        let run = Some(run);
+        if walked.visited.is_empty() {
+            return Ok(SourceList {
+                kind: SourceKind::Dense,
+                truncated: false,
+                graph: run,
+                hits: Vec::new(),
+            });
+        }
+        let options = QueryOptions::default()
+            .rerank(graph.rerank)
+            .nprobe(graph.nprobe)
+            .filter(Some(reached_filter(request, graph, &walked)));
+        let hits = self
+            .query_once(None, &graph.vector, depth, &options, read, tail)
+            .await?;
+        Ok(SourceList {
+            kind: SourceKind::Dense,
+            truncated: read.budget.truncated(),
+            graph: run,
+            hits: hits
+                .into_iter()
+                .map(|hit| ListedHit {
+                    id: hit.id,
+                    raw: Some(hit.distance),
+                    attrs: hit.attrs,
+                })
+                .collect(),
+        })
+    }
+
+    /// A graph source's seeds and walk: the seeds as the request names them
+    /// or as the entities namespace ranks them, then the walk over the edges
+    /// on one state of their own.
+    async fn graph_walk(
+        &self,
+        graph: &crate::retrieval::GraphSource,
+        budget: &ReadBudget,
+        traced: bool,
+        given: Option<&[String]>,
+    ) -> Result<(
+        crate::retrieval::graph::Walked,
+        crate::retrieval::GraphTrace,
+    )> {
+        use crate::retrieval::Seeds;
+        let Some(edges) = graph.edges.namespace.as_ref() else {
+            return Err(ItzmaError::InvalidQuery(
+                "a graph source needs an edges namespace handle",
+            ));
+        };
+        let seeds: Vec<String> = match &graph.seeds {
+            Seeds::Ids(ids) => ids.clone(),
+            Seeds::FromSource { .. } => {
+                given
+                    .map(<[String]>::to_vec)
+                    .ok_or(ItzmaError::InvalidQuery(
+                        "a graph source's seeds wait for another source",
+                    ))?
+            }
+            Seeds::Nearest { k } => {
+                let Some(entities) = graph.entities.as_ref() else {
+                    return Err(ItzmaError::InvalidQuery(
+                        "nearest seeds need an entities namespace handle",
+                    ));
+                };
+                entities
+                    .0
+                    .query_with(&graph.vector, *k, &QueryOptions::default())
+                    .await?
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect()
+            }
+        };
+        // The walk reads the edges namespace's store, not the chunks', so a
+        // traced request counts it on a store of its own.
+        let counted = traced.then(|| Counted::over(&edges.0.query_store));
+        let walked = edges
+            .0
+            .walk_edges(graph, &seeds, budget, counted.as_ref())
+            .await?;
+        let (requests, bytes) = counted
+            .as_ref()
+            .map_or((0, 0), |counted| counted.paths.under(""));
+        let run = crate::retrieval::GraphTrace {
+            hops: walked.hops,
+            edges_read: walked.edges_read as u64,
+            cut: walked.cut as u64,
+            snapshot: walked.snapshot,
+            requests,
+            bytes,
+        };
+        Ok((walked, run))
+    }
+
+    /// The entities `graph`'s walk reaches from `seeds` over this namespace's
+    /// edge records, on one state of it. A stale read replans this walk alone;
+    /// the state it ended on is in the answer. A cursor page that finds the
+    /// edges at another state than its first page did is
+    /// [`CursorExpired`](ItzmaError::CursorExpired): there is no history to
+    /// read the old state back from.
+    async fn walk_edges(
+        &self,
+        graph: &crate::retrieval::GraphSource,
+        seeds: &[String],
+        budget: &ReadBudget,
+        counted: Option<&Counted>,
+    ) -> Result<crate::retrieval::graph::Walked> {
+        let store: &dyn ObjectStore = counted.map_or(&*self.query_store, |c| &*c.store);
+        let mut plan = self.views.plan(&self.reader(budget)).await?;
+        let mut attempts = 1;
+        loop {
+            if let Some(counted) = counted {
+                counted.paths.reset();
+            }
+            let mut reader = self.reader(budget);
+            reader.query_store = store;
+            let seq = AtomicU64::new(0);
+            let tail = SharedTail::new(|| async {
+                let state = self.views.tail_state(&reader, &plan).await?;
+                seq.store(state.last_seq, Ordering::Relaxed);
+                Ok::<_, ItzmaError>(state.layer.clone())
+            });
+            match self
+                .walk_state(graph, seeds, &plan.manifest, &tail, budget, store)
+                .await
+            {
+                Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
+                    plan = self.views.replan(&self.reader(budget), &plan, err).await?;
+                    attempts += 1;
+                }
+                Ok(mut walked) => {
+                    walked.snapshot = Snapshot {
+                        generation: plan.manifest.generation,
+                        seq: seq.load(Ordering::Relaxed),
+                    };
+                    if let Some(first) = graph.edges_at
+                        && first != walked.snapshot
+                    {
+                        return Err(ItzmaError::CursorExpired {
+                            generation: first.generation,
+                        });
+                    }
+                    return Ok(walked);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// One pass of [`walk_edges`](Self::walk_edges) against one manifest and
+    /// tail: each hop is a `lookup` on `src` and one on `dst` (one of them
+    /// for a direction), run together. Never a `filter`, which reads every id
+    /// block of the namespace.
+    async fn walk_state<F, Fut>(
+        &self,
+        graph: &crate::retrieval::GraphSource,
+        seeds: &[String],
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        budget: &ReadBudget,
+        store: &dyn ObjectStore,
+    ) -> Result<crate::retrieval::graph::Walked>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        use crate::retrieval::Direction;
+        use crate::retrieval::graph::{EdgeRow, Walked, next_frontier};
+        let spec = &graph.edges;
+        let options = GetOptions::default().attrs(scan::AttrColumns::All);
+        let decoded = self.decoded();
+        let open = get::GetOpen {
+            store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            options: &options,
+        };
+        let mut visited: BTreeSet<String> = seeds.iter().cloned().collect();
+        let mut frontier: Vec<String> = visited.iter().cloned().collect();
+        let (mut edges_read, mut cut, mut hops) = (0, 0, 0);
+        for _ in 0..graph.hops {
+            if frontier.is_empty() {
+                break;
+            }
+            hops += 1;
+            let values: Vec<&str> = frontier.iter().map(String::as_str).collect();
+            let outgoing = graph.direction != Direction::In;
+            let incoming = graph.direction != Direction::Out;
+            let (out, inn) = futures::try_join!(
+                self.edge_lookup(&open, manifest, tail, &spec.src, &values, outgoing),
+                self.edge_lookup(&open, manifest, tail, &spec.dst, &values, incoming),
+            )?;
+            // An edge with both ends in the frontier comes back from both.
+            let mut rows: BTreeMap<String, EdgeRow> = BTreeMap::new();
+            for (id, attrs) in out.into_iter().chain(inn) {
+                if spec
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| !f.matches(Some(&attrs)))
+                {
+                    continue;
+                }
+                if let Some(row) = EdgeRow::from_attrs(&attrs, spec) {
+                    rows.insert(id, row);
+                }
+            }
+            edges_read += rows.len();
+            let rows: Vec<EdgeRow> = rows.into_values().collect();
+            let step = next_frontier(
+                &rows,
+                &frontier,
+                &visited,
+                graph.direction,
+                graph.rel.as_deref(),
+                graph.fan_out,
+            );
+            cut += step.cut;
+            visited.extend(step.found.iter().cloned());
+            frontier = step.found;
+        }
+        Ok(Walked {
+            visited: visited.into_iter().collect(),
+            hops,
+            edges_read,
+            cut,
+            snapshot: Snapshot::default(),
+        })
+    }
+
+    /// The live edge records holding one of `values` in `field`, as
+    /// `(id, attributes)`; none when `wanted` is false.
+    async fn edge_lookup<F, Fut>(
+        &self,
+        open: &get::GetOpen<'_>,
+        manifest: &Manifest,
+        tail: &SharedTail<F>,
+        field: &str,
+        values: &[&str],
+        wanted: bool,
+    ) -> Result<Vec<(String, serde_json::Value)>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Arc<Layer>>>,
+    {
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        get::check_lookup(&self.schema.attrs, field, values)?;
+        let found = get::run_wanted(
+            open,
+            manifest,
+            tail.get(),
+            &get::Wanted::Lookup { field, values },
+        )
+        .await?;
+        let (records, _missing) = get::lookup_answer(found, field, values, &scan::AttrColumns::All);
+        Ok(records
+            .into_iter()
+            .map(|record| (record.id, record.attrs.unwrap_or_default()))
+            .collect())
     }
 
     /// A nearest-first geo source's records against `read`'s manifest and
@@ -3845,6 +4169,8 @@ impl Namespace {
                             tail.get(),
                             budget,
                             tracings.map(|t| &t[at]),
+                            &WalkMemo::default(),
+                            None,
                         )
                         .await
                         .map(Some),
@@ -4548,6 +4874,40 @@ where
         Ok(layer)
     }
 }
+
+/// The request's own filter and the records that name a reached entity.
+fn reached_filter(
+    request: &SearchRequest,
+    graph: &crate::retrieval::GraphSource,
+    walked: &crate::retrieval::graph::Walked,
+) -> Predicate {
+    let reached = Predicate::ContainsAny {
+        field: graph.link.clone(),
+        values: walked
+            .visited
+            .iter()
+            .cloned()
+            .map(crate::predicate::AttrValue::Text)
+            .collect(),
+    };
+    match &request.filter {
+        Some(own) => Predicate::And(vec![own.clone(), reached]),
+        None => reached,
+    }
+}
+
+/// A graph source's seeds and walk for one attempt, kept so the rounds of an
+/// expanding request walk once.
+#[derive(Default)]
+struct WalkMemo(Mutex<Option<MemoWalk>>);
+
+/// The seeds another source gave a walk (none when it chose its own) and what
+/// the walk found from them.
+type MemoWalk = (
+    Option<Vec<String>>,
+    crate::retrieval::graph::Walked,
+    crate::retrieval::GraphTrace,
+);
 
 /// A store that counts every read of one traced call, and what it counted.
 struct Counted {

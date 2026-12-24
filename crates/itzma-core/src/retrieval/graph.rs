@@ -9,8 +9,6 @@
 //! There is no adjacency-set fast path. An exhaustive request walks the edges
 //! with `filter` instead, in `graph_scan`.
 
-#![allow(dead_code)] // the walk that uses these types arrives in the next steps
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -97,6 +95,7 @@ impl Seeds {
 /// The distinct entities a `link` attribute names across `hits`' attributes,
 /// first hit first, at most [`MAX_SEEDS`]. A hit with no attributes, no such
 /// attribute or a value that is not a list of strings names nothing.
+#[allow(dead_code)] // seeds taken from another source arrive in the next step
 pub(crate) fn seeds_in<'a>(
     hits: impl Iterator<Item = Option<&'a serde_json::Value>>,
     link: &str,
@@ -738,7 +737,6 @@ mod tests {
         assert_eq!(source.edges.weight, "weight");
     }
 
-    // requirement: CAL-REQ-087
     #[tokio::test]
     async fn hops_and_fan_out_are_bounded() {
         let source = valid().await;
@@ -988,7 +986,6 @@ mod tests {
         assert_eq!(hop(Direction::Both), strings(&["b", "c"]));
     }
 
-    // requirement: CAL-REQ-087
     #[test]
     fn the_cut_keeps_the_heaviest_then_the_smallest_id_and_counts_the_rest() {
         let edges = [
@@ -1159,7 +1156,6 @@ mod tests {
         )
     }
 
-    // requirement: CAL-REQ-087
     #[test]
     fn next_frontier_agrees_with_a_naive_reference_on_random_graphs() {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
