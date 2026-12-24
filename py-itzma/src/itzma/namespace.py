@@ -49,6 +49,7 @@ from itzma.search import (
     _request_json,
     batch_json,
     batch_results,
+    graph_handles,
 )
 from itzma.store import Cache, FetchPolicy, Store
 
@@ -557,7 +558,10 @@ class Namespace(_Handle):
         )
         return SearchResponse._from_json(
             self._handle().search(
-                request, parents=_parent_handle(assembly), reranker=_rerank_handle(rerank, None)
+                request,
+                parents=_parent_handle(assembly),
+                reranker=_rerank_handle(rerank, None),
+                graph=graph_handles(sources),
             )
         )
 
@@ -584,8 +588,8 @@ class Namespace(_Handle):
         256 queries raises ``InvalidQuery``. Each query is charged for what it reads, so
         sharing saves requests, not budget.
         """
-        built, handles, errors = batch_json(queries)
-        text = self._handle().search_batch(built, handles) if built else ""
+        built, handles, graphs, errors = batch_json(queries)
+        text = self._handle().search_batch(built, handles, graphs) if built else ""
         return batch_results(text, len(queries), errors)
 
     def filter(self, where: Expr, *, limit: int = 100, after: str | None = None) -> FilterPage:
@@ -910,6 +914,7 @@ class AsyncNamespace(_Handle):
                 request,
                 parents=_parent_handle(assembly),
                 reranker=_rerank_handle(rerank, asyncio.get_running_loop()),
+                graph=graph_handles(sources),
             )
         )
 
@@ -926,8 +931,8 @@ class AsyncNamespace(_Handle):
         self, queries: Sequence[SearchQuery]
     ) -> list[SearchResponse | ItzmaError]:
         """Several searches on one snapshot; see ``Namespace.search_batch``."""
-        built, handles, errors = batch_json(queries, asyncio.get_running_loop())
-        text = await self._handle().search_batch_async(built, handles) if built else ""
+        built, handles, graphs, errors = batch_json(queries, asyncio.get_running_loop())
+        text = await self._handle().search_batch_async(built, handles, graphs) if built else ""
         return batch_results(text, len(queries), errors)
 
     async def filter(

@@ -85,19 +85,26 @@ impl PyNamespace {
         py: Python<'_>,
         requests: &[String],
         rerankers: Option<Vec<Option<Bound<'_, PyAny>>>>,
+        graphs: Option<Vec<Option<GraphHandles<'_>>>>,
     ) -> PyResult<Vec<Parsed>> {
         let rerankers = rerankers.unwrap_or_else(|| requests.iter().map(|_| None).collect());
-        if rerankers.len() != requests.len() {
+        let graphs = graphs.unwrap_or_else(|| requests.iter().map(|_| None).collect());
+        if rerankers.len() != requests.len() || graphs.len() != requests.len() {
             return Err(error::input(
-                "search_batch: one reranker slot per request".into(),
+                "search_batch: one reranker and one graph slot per request".into(),
             ));
         }
         Ok(requests
             .iter()
             .zip(&rerankers)
-            .map(|(request, reranker)| {
-                let request = parse_search(request)
+            .zip(&graphs)
+            .map(|((request, reranker), graph)| {
+                let mut request = parse_search(request)
                     .map_err(|e| ("InvalidInput".to_string(), e.value(py).to_string()))?;
+                if let Some((edges, entities)) = graph {
+                    attach_graph(&mut request, edges, entities.as_ref())
+                        .map_err(|e| ("InvalidInput".to_string(), e.value(py).to_string()))?;
+                }
                 self.with_reranker(request, reranker.as_ref()).map_err(|e| {
                     let kind = e
                         .get_type(py)
@@ -759,53 +766,57 @@ impl PyNamespace {
         self.report_async(py, |ns| lookup_call(ns, field, values, o))
     }
 
-    #[pyo3(signature = (request, parents=None, reranker=None))]
+    #[pyo3(signature = (request, parents=None, reranker=None, graph=None))]
     fn search(
         &self,
         py: Python<'_>,
         request: &str,
         parents: Option<&Bound<'_, PyNamespace>>,
         reranker: Option<&Bound<'_, PyAny>>,
+        graph: Option<GraphHandles<'_>>,
     ) -> PyResult<String> {
         let ns = self.handle()?;
-        let request = parse_search_with(request, parents)?;
+        let request = parse_search_with(request, parents, graph)?;
         let request = self.with_reranker(request, reranker)?;
         runtime::block_on(py, search_call(ns, request))
     }
 
-    #[pyo3(signature = (request, parents=None, reranker=None))]
+    #[pyo3(signature = (request, parents=None, reranker=None, graph=None))]
     fn search_async<'py>(
         &self,
         py: Python<'py>,
         request: &str,
         parents: Option<&Bound<'py, PyNamespace>>,
         reranker: Option<&Bound<'py, PyAny>>,
+        graph: Option<GraphHandles<'py>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ns = self.handle()?;
-        let request = parse_search_with(request, parents)?;
+        let request = parse_search_with(request, parents, graph)?;
         let request = self.with_reranker(request, reranker)?;
         runtime::spawn(py, search_call(ns, request))
     }
 
-    #[pyo3(signature = (requests, rerankers=None))]
+    #[pyo3(signature = (requests, rerankers=None, graphs=None))]
     fn search_batch(
         &self,
         py: Python<'_>,
         requests: Vec<String>,
         rerankers: Option<Vec<Option<Bound<'_, PyAny>>>>,
+        graphs: Option<Vec<Option<GraphHandles<'_>>>>,
     ) -> PyResult<String> {
-        let parsed = self.parse_batch(py, &requests, rerankers)?;
+        let parsed = self.parse_batch(py, &requests, rerankers, graphs)?;
         self.report(py, |ns| batch_call(ns, parsed))
     }
 
-    #[pyo3(signature = (requests, rerankers=None))]
+    #[pyo3(signature = (requests, rerankers=None, graphs=None))]
     fn search_batch_async<'py>(
         &self,
         py: Python<'py>,
         requests: Vec<String>,
         rerankers: Option<Vec<Option<Bound<'py, PyAny>>>>,
+        graphs: Option<Vec<Option<GraphHandles<'py>>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let parsed = self.parse_batch(py, &requests, rerankers)?;
+        let parsed = self.parse_batch(py, &requests, rerankers, graphs)?;
         self.report_async(py, |ns| batch_call(ns, parsed))
     }
 
@@ -992,8 +1003,12 @@ fn parse_search(request: &str) -> PyResult<SearchRequest> {
 fn parse_search_with(
     request: &str,
     parents: Option<&Bound<'_, PyNamespace>>,
+    graph: Option<GraphHandles<'_>>,
 ) -> PyResult<SearchRequest> {
     let mut request = parse_search(request)?;
+    if let Some((edges, entities)) = graph {
+        attach_graph(&mut request, &edges, entities.as_ref())?;
+    }
     if let Some(parents) = parents {
         let handle = parents.get().handle()?;
         request.assembly = Some(
@@ -1005,6 +1020,39 @@ fn parse_search_with(
         );
     }
     Ok(request)
+}
+
+/// The namespaces a graph source reads beside its JSON: the edges and, for
+/// nearest-entity seeds, the entities.
+type GraphHandles<'py> = (Bound<'py, PyNamespace>, Option<Bound<'py, PyNamespace>>);
+
+/// Give the request's one graph source its namespaces: a handle has no JSON
+/// form, so the request names the walk and these are attached here.
+fn attach_graph(
+    request: &mut SearchRequest,
+    edges: &Bound<'_, PyNamespace>,
+    entities: Option<&Bound<'_, PyNamespace>>,
+) -> PyResult<()> {
+    let edges = edges.get().handle()?;
+    let entities = entities.map(|e| e.get().handle()).transpose()?;
+    let mut found = false;
+    for source in &mut request.sources {
+        if let itzma_core::SourceSpec::Graph(graph) = source {
+            let mut walk = graph.clone().edges_in(edges.clone());
+            if let Some(entities) = &entities {
+                walk = walk.entities_in(entities.clone());
+            }
+            *graph = walk;
+            found = true;
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(error::input(
+            "search: graph namespaces were given with no graph source".into(),
+        ))
+    }
 }
 
 /// One request of a batch, parsed, or the exception class and message of the

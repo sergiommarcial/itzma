@@ -205,6 +205,11 @@ pub(crate) fn defaults() -> Value {
             "expansion_candidates": itzma_core::DEFAULT_EXPANSION_CANDIDATES,
             "mmr_lambda": itzma_core::DEFAULT_MMR_LAMBDA,
         },
+        "graph": {
+            "fan_out": itzma_core::DEFAULT_FAN_OUT,
+            "nearest_seeds": itzma_core::DEFAULT_NEAREST_SEEDS,
+            "max_hops": itzma_core::MAX_HOPS,
+        },
         "rerank": {
             "window": itzma_core::DEFAULT_RERANK_WINDOW,
             "max_window": itzma_core::MAX_RERANK_WINDOW,
