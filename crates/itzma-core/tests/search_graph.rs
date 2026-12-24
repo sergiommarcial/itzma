@@ -1700,3 +1700,241 @@ async fn an_edge_filter_adds_no_request_to_a_hop() {
         "the filter runs on the rows a lookup returns, so it costs no request"
     );
 }
+
+// Seeds taken from another source.
+
+/// The entities the best `k` chunks of a plain dense search name: the
+/// application-side recipe for seeds taken from another source.
+async fn recipe_seeds(world: &World, query: &[f32], depth: usize, k: usize) -> Vec<usize> {
+    let dense = world
+        .chunks
+        .search(&SearchRequest::dense(query.to_vec(), depth))
+        .await
+        .expect("dense");
+    let mut seeds: Vec<usize> = Vec::new();
+    for hit in dense.hits.iter().take(k) {
+        let (_, ents, _) = world
+            .fixture
+            .chunks
+            .iter()
+            .find(|(id, _, _)| id == &hit.id)
+            .expect("chunk");
+        for e in ents {
+            if !seeds.contains(e) {
+                seeds.push(*e);
+            }
+        }
+    }
+    seeds
+}
+
+fn source_of(world: &World) -> GraphSource {
+    source(world, &[0], 1, Direction::Both)
+}
+
+/// A dense source plus a graph source whose seeds are the dense source's best
+/// `k` hits, fused.
+fn from_dense_request(world: &World, query: &[f32], k: usize, top: usize) -> SearchRequest {
+    let mut graph = source(world, &[0], 2, Direction::Both).fan_out(50);
+    graph.seeds = Seeds::FromSource { source: 0, k };
+    graph.vector = query.to_vec();
+    graph.depth = Some(10);
+    let mut request = SearchRequest::dense(query.to_vec(), top)
+        .source(SourceSpec::Graph(graph))
+        .fusion(Some(itzma_core::Fusion::rrf()));
+    if let SourceSpec::Dense(d) = &mut request.sources[0] {
+        d.depth = Some(5);
+    }
+    request
+}
+
+#[tokio::test]
+async fn a_cursor_pages_a_request_whose_seeds_come_from_a_source() {
+    let backend = &cas_backends()[0];
+    let world = world(backend.store.clone(), 60, Stage::Folded).await;
+    let query = vec![0.3; DIM];
+    let whole = ids_of(
+        &world
+            .chunks
+            .search(&from_dense_request(&world, &query, 3, 9))
+            .await
+            .expect("whole"),
+    );
+    assert_eq!(whole.len(), 9);
+    let mut paged: Vec<String> = Vec::new();
+    let mut cursor = None;
+    for _ in 0..3 {
+        let page = world
+            .chunks
+            .search(&from_dense_request(&world, &query, 3, 3).cursor(cursor))
+            .await
+            .expect("page");
+        paged.extend(ids_of(&page));
+        cursor = page.next.clone();
+    }
+    assert_eq!(paged, whole);
+}
+
+#[tokio::test]
+async fn a_class_of_64_seeds_walks_and_65_is_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let store: Arc<dyn ObjectStore> = counting.clone();
+    let world = world(store, 60, Stage::Folded).await;
+    let seeds = |n: usize| {
+        let mut graph = source(&world, &[3], 2, Direction::Both).fan_out(200);
+        graph.seeds = Seeds::Ids((0..n).map(|i| format!("class-member-{i}")).collect());
+        graph
+    };
+    let mut sixty_four = seeds(64);
+    if let Seeds::Ids(ids) = &mut sixty_four.seeds {
+        ids[0] = ent(3);
+    }
+    let walked = graph_hits(&world, sixty_four, None).await;
+    assert!(!walked.is_empty(), "the seed that has edges still walks");
+    let mut nearest = source(&world, &[3], 1, Direction::Out);
+    nearest.seeds = Seeds::Nearest { k: 64 };
+    nearest = nearest.entities_in(world.entities.clone());
+    graph_hits(&world, nearest.clone(), None).await;
+    for refused in [seeds(65), {
+        nearest.seeds = Seeds::Nearest { k: 65 };
+        nearest
+    }] {
+        counting.reset();
+        let err = world
+            .chunks
+            .search(&SearchRequest::graph(refused, TOP))
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, ItzmaError::InvalidQuery(_)), "{err:?}");
+        assert_eq!(counting.requests(), 0, "refused before any read");
+    }
+}
+
+#[tokio::test]
+async fn seeds_from_a_source_hold_through_expansion_rounds() {
+    let backend = &cas_backends()[0];
+    let world = world(backend.store.clone(), 60, Stage::Folded).await;
+    let query = vec![0.3; DIM];
+    let request = from_dense_request(&world, &query, 3, 4)
+        .diversity(Some(Diversity::new().group_by(GroupBy::new("group", 1))));
+    let got = world.chunks.search(&request).await.expect("search");
+    assert!(got.rounds > 0, "the group cap must force a deeper round");
+    assert_eq!(got.hits.len(), 3, "one hit per group, three groups");
+    let mut groups: Vec<usize> = got
+        .hits
+        .iter()
+        .map(|hit| {
+            let at = world
+                .fixture
+                .chunks
+                .iter()
+                .position(|(c, _, _)| *c == hit.id)
+                .unwrap();
+            world.fixture.chunks[at].1[0] % 3
+        })
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(groups.len(), 3, "every hit is from its own group");
+}
+
+#[tokio::test]
+async fn seeds_that_wait_for_a_source_that_is_not_there_are_refused_before_any_read() {
+    let counting = Arc::new(CountingStore::default());
+    let store: Arc<dyn ObjectStore> = counting.clone();
+    let world = world(store, 30, Stage::Folded).await;
+    let graph = |source: usize, k: usize| {
+        let mut g = source_of(&world);
+        g.seeds = Seeds::FromSource { source, k };
+        g
+    };
+    let dense = || SearchRequest::dense(vec![0.3; DIM], TOP).sources[0].clone();
+    let two = |g: GraphSource, at: usize| {
+        let mut sources = vec![dense()];
+        sources.insert(at, SourceSpec::Graph(g));
+        let mut request = SearchRequest::dense(vec![0.3; DIM], TOP);
+        request.sources = sources;
+        request.fusion(Some(itzma_core::Fusion::rrf()))
+    };
+    for (what, request) in [
+        ("itself", two(graph(0, 3), 0)),
+        ("a source that is not there", two(graph(5, 3), 1)),
+        ("no hits", two(graph(0, 0), 1)),
+        ("65 hits", two(graph(0, 65), 1)),
+        ("a graph source", {
+            let mut request = two(graph(0, 3), 1);
+            let mut second = source_of(&world);
+            second.seeds = Seeds::FromSource { source: 1, k: 3 };
+            request.sources.push(SourceSpec::Graph(second));
+            request
+        }),
+    ] {
+        counting.reset();
+        let err = world.chunks.search(&request).await.expect_err(what);
+        assert!(
+            matches!(err, ItzmaError::InvalidQuery(_)),
+            "{what}: {err:?}"
+        );
+        assert_eq!(counting.requests(), 0, "{what}: refused before any read");
+    }
+}
+
+#[tokio::test]
+async fn seeds_taken_from_another_source_are_the_entities_its_best_hits_name() {
+    for backend in cas_backends() {
+        for stage in [Stage::Tail, Stage::Folded, Stage::Shadowed] {
+            let world = world(backend.store.clone(), 60, stage).await;
+            let query = vec![0.3; DIM];
+            let depth = 20;
+            // The dense list is short, so the walk has chunks it lacks.
+            let dense_depth = 5;
+            for (hops, direction, k) in [
+                (1u8, Direction::Out, 2usize),
+                (2, Direction::Both, 3),
+                (1, Direction::Both, 5),
+            ] {
+                let seeds = recipe_seeds(&world, &query, dense_depth, k).await;
+                // The oracle: the walk from those seeds by plain calls, the
+                // two lists fused by hand.
+                let mut by_ids = source(&world, &seeds, hops, direction).fan_out(50);
+                by_ids.vector = query.clone();
+                let walked = recipe_hits_top(&world, &by_ids, depth).await;
+                let dense: Vec<String> = ids_of(
+                    &world
+                        .chunks
+                        .search(&SearchRequest::dense(query.clone(), dense_depth))
+                        .await
+                        .expect("dense"),
+                );
+                assert!(
+                    walked.iter().any(|id| !dense.contains(id)),
+                    "the walk must add chunks the dense list lacks, or the seeds prove nothing"
+                );
+                let mut score: BTreeMap<String, f64> = BTreeMap::new();
+                for list in [&dense, &walked] {
+                    for (rank, id) in list.iter().enumerate() {
+                        *score.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64 + 1.0);
+                    }
+                }
+                let mut want: Vec<(String, f64)> = score.into_iter().collect();
+                want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let want: Vec<String> = want.into_iter().take(8).map(|(id, _)| id).collect();
+
+                let mut from_source = source(&world, &[0], hops, direction).fan_out(50);
+                from_source.seeds = Seeds::FromSource { source: 0, k };
+                from_source.vector = query.clone();
+                from_source.depth = Some(depth);
+                let mut request = SearchRequest::dense(query.clone(), 8)
+                    .source(SourceSpec::Graph(from_source))
+                    .fusion(Some(itzma_core::Fusion::rrf()));
+                if let SourceSpec::Dense(d) = &mut request.sources[0] {
+                    d.depth = Some(dense_depth);
+                }
+                let got = world.chunks.search(&request).await.expect("search");
+                assert_eq!(ids_of(&got), want, "{stage:?} hops {hops} k {k}");
+            }
+            drop(world);
+            wipe(&backend.store).await;
+        }
+    }
+}

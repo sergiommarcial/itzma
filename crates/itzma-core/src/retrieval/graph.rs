@@ -95,7 +95,6 @@ impl Seeds {
 /// The distinct entities a `link` attribute names across `hits`' attributes,
 /// first hit first, at most [`MAX_SEEDS`]. A hit with no attributes, no such
 /// attribute or a value that is not a list of strings names nothing.
-#[allow(dead_code)] // seeds taken from another source arrive in the next step
 pub(crate) fn seeds_in<'a>(
     hits: impl Iterator<Item = Option<&'a serde_json::Value>>,
     link: &str,

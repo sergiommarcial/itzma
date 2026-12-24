@@ -2829,19 +2829,48 @@ impl Namespace {
                     .exhaustive_lists(request, manifest, tail, budget, tracings)
                     .await;
             }
-            futures::future::try_join_all((0..request.sources.len()).map(|at| {
-                self.source_once(
-                    request,
-                    at,
-                    manifest,
-                    tail.get(),
-                    scopes[at].as_ref().unwrap_or(budget),
-                    tracings.map(|t| &t[at]),
-                    &walks[at],
-                    None,
-                )
-            }))
-            .await
+            // Sources run together, except a graph source whose seeds come
+            // from another: it waits for that source's list.
+            let waits = |at: usize| request.waits_on(at).is_some();
+            let ready =
+                futures::future::try_join_all((0..request.sources.len()).map(|at| async move {
+                    if waits(at) {
+                        return Ok::<_, ItzmaError>(None);
+                    }
+                    self.source_once(
+                        request,
+                        at,
+                        manifest,
+                        tail.get(),
+                        scopes[at].as_ref().unwrap_or(budget),
+                        tracings.map(|t| &t[at]),
+                        &walks[at],
+                        None,
+                    )
+                    .await
+                    .map(Some)
+                }))
+                .await?;
+            let mut lists = ready;
+            for at in 0..request.sources.len() {
+                if let Some(from) = request.waits_on(at) {
+                    let seeds = seeds_from_list(request, at, lists[from].as_ref());
+                    lists[at] = Some(
+                        self.source_once(
+                            request,
+                            at,
+                            manifest,
+                            tail.get(),
+                            scopes[at].as_ref().unwrap_or(budget),
+                            tracings.map(|t| &t[at]),
+                            &walks[at],
+                            Some(&seeds),
+                        )
+                        .await?,
+                    );
+                }
+            }
+            Ok(lists.into_iter().flatten().collect())
         };
         let pins = self.pins_once(
             request,
@@ -4873,6 +4902,22 @@ where
         *held = Some(Arc::clone(&layer));
         Ok(layer)
     }
+}
+
+/// The seeds the graph source at `at` takes from the list of the source it
+/// waits for: the entities its best hits name in the source's `link`
+/// attribute.
+fn seeds_from_list(request: &SearchRequest, at: usize, list: Option<&SourceList>) -> Vec<String> {
+    let (SourceSpec::Graph(graph), Some(list)) = (&request.sources[at], list) else {
+        return Vec::new();
+    };
+    let crate::retrieval::Seeds::FromSource { k, .. } = &graph.seeds else {
+        return Vec::new();
+    };
+    crate::retrieval::graph::seeds_in(
+        list.hits.iter().take(*k).map(|hit| hit.attrs.as_ref()),
+        &graph.link,
+    )
 }
 
 /// The request's own filter and the records that name a reached entity.

@@ -574,6 +574,15 @@ impl SearchRequest {
             })
     }
 
+    /// The position of the source the graph source at `at` takes its seeds
+    /// from, if it does.
+    pub(crate) fn waits_on(&self, at: usize) -> Option<usize> {
+        match self.sources.get(at)? {
+            SourceSpec::Graph(graph) => graph.seeds.depends_on(),
+            _ => None,
+        }
+    }
+
     /// A graph source whose seeds come from another source needs that source
     /// to exist and to be a plain one: a graph source cannot wait for another.
     fn check_seed_sources(&self) -> Result<()> {
