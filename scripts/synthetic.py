@@ -22,6 +22,7 @@ benchmarks.
 import argparse
 import hashlib
 import json
+import math
 import random
 import sys
 from collections.abc import Callable
@@ -1241,6 +1242,163 @@ def build_geo_nearest(directory: Path, size: str, rng: random.Random) -> Built:
     return Built(files=(*files, "origins.json", "schema.json"), rows=rows * len(GEO_SCHEMES))
 
 
+GRAPH_DIM = 16
+GRAPH_ENTITIES = {"small": 400, "full": 4_000}
+GRAPH_QUERIES = {"small": 8, "full": 20}
+GRAPH_HUB_EDGES = {"small": 300, "full": 1_200}
+GRAPH_PER_COMMUNITY = 50
+GRAPH_CHUNKS_PER_ENTITY = 5
+GRAPH_RELATIONS = ("works_with", "part_of", "cites", "located_in", "owned_by")
+GRAPH_SCHEMA = {
+    "edges": {
+        "src": {"type": "string", "indexed": True},
+        "dst": {"type": "string", "indexed": True},
+        "rel": "string",
+        "weight": "number",
+    },
+    "chunks": {"link": {"type": "set<string>", "indexed": True}, "community": "string"},
+}
+
+
+def _graph_unit(rng: random.Random, dim: int) -> list[float]:
+    return _graph_normal([rng.random() - 0.5 for _ in range(dim)])
+
+
+def _graph_normal(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in vector))
+    return [x / norm for x in vector] if norm > 0 else vector
+
+
+def _graph_noisy(rng: random.Random, base: list[float], amplitude: float) -> list[float]:
+    return _graph_normal([x + (rng.random() - 0.5) * amplitude for x in base])
+
+
+def _graph_round(vector: list[float]) -> list[float]:
+    return [round(x, 6) for x in vector]
+
+
+def build_graph_walk(directory: Path, size: str, rng: random.Random) -> Built:
+    """Entities in communities, edge records between them and chunks that name entities.
+
+    An edge is a record with a one-dimensional vector and indexed `src` and `dst`;
+    a chunk lists the entities it mentions in the indexed `link` set and the community
+    of the entity it is about in `community`, the field a group cap counts. Most edges stay
+    inside a community, a few cross it, and two hubs have more edges than a walk's
+    fan-out keeps. A query asks for what is connected to one entity: a chunk that
+    mentions it has grade 2, a chunk that mentions one of its neighbours grade 1, and
+    `bridge` lists the grade 1 chunks that reach across a community. Similarity to the
+    entity's own vector finds the grade 2 chunks and buries most of the others.
+    """
+    entities = GRAPH_ENTITIES[size]
+    communities = max(entities // GRAPH_PER_COMMUNITY, 2)
+    per = entities // communities
+
+    def community_of(entity: int) -> int:
+        return min(entity // per, communities - 1)
+
+    def members(community: int) -> tuple[int, int]:
+        low = community * per
+        return low, (entities - low if community == communities - 1 else per)
+
+    centroids = [_graph_unit(rng, GRAPH_DIM) for _ in range(communities)]
+    comm = [community_of(entity) for entity in range(entities)]
+    vectors = [_graph_noisy(rng, centroids[c], 0.5) for c in comm]
+
+    edges: dict[tuple[int, int, str], float] = {}
+
+    def add(src: int, dst: int, rel: str) -> bool:
+        if src == dst or (src, dst, rel) in edges:
+            return False
+        edges[(src, dst, rel)] = round(0.1 + 0.9 * rng.random(), 3)
+        return True
+
+    for src in range(entities):
+        low, count = members(comm[src])
+        for _ in range(3):
+            add(src, low + rng.randrange(count), GRAPH_RELATIONS[rng.randrange(len(GRAPH_RELATIONS))])
+    for _ in range(entities * 3 // 20):
+        a, b = rng.randrange(entities), rng.randrange(entities)
+        if comm[a] != comm[b]:
+            add(a, b, "bridges_to")
+    hubs = [0, min(per, entities - 1)]
+    for hub in hubs:
+        added = 0
+        while added < min(GRAPH_HUB_EDGES[size], entities - 1):
+            added += add(hub, rng.randrange(entities), "hub_link")
+
+    neighbours: list[set[int]] = [set() for _ in range(entities)]
+    for src, dst, _ in edges:
+        neighbours[src].add(dst)
+        neighbours[dst].add(src)
+
+    chunks: list[tuple[str, list[int], list[float]]] = []
+    for anchor in range(entities):
+        low, count = members(comm[anchor])
+        for k in range(GRAPH_CHUNKS_PER_ENTITY):
+            linked = [anchor]
+            for _ in range(1 + rng.randrange(3)):
+                other = low + rng.randrange(count)
+                if other not in linked:
+                    linked.append(other)
+            mean = [sum(vectors[e][axis] for e in linked) / len(linked) for axis in range(GRAPH_DIM)]
+            chunks.append((f"c{anchor:05d}_{k}", linked, _graph_noisy(rng, mean, 0.1)))
+
+    eligible = [
+        e
+        for e in range(entities)
+        if 1 <= len(neighbours[e]) <= 40 and any(comm[o] != comm[e] for o in neighbours[e])
+    ]
+    queries = []
+    for _ in range(GRAPH_QUERIES[size]):
+        seed = eligible[rng.randrange(len(eligible))]
+        grades, bridge = {}, []
+        for identifier, linked, _ in chunks:
+            if seed in linked:
+                grades[identifier] = 2
+            elif any(e in neighbours[seed] for e in linked):
+                grades[identifier] = 1
+                if any(e in neighbours[seed] and comm[e] != comm[seed] for e in linked):
+                    bridge.append(identifier)
+        queries.append(
+            {
+                "seed": f"e{seed:05d}",
+                "vector": _graph_round(_graph_noisy(rng, vectors[seed], 0.1)),
+                "grades": grades,
+                "bridge": sorted(bridge),
+            }
+        )
+
+    write_jsonl(
+        directory / "edges.jsonl",
+        [
+            {
+                "id": f"e{src:05d}|{rel}|e{dst:05d}",
+                "vector": [0.0],
+                "attrs": {"src": f"e{src:05d}", "dst": f"e{dst:05d}", "rel": rel, "weight": weight},
+            }
+            for (src, dst, rel), weight in edges.items()
+        ],
+    )
+    write_jsonl(
+        directory / "chunks.jsonl",
+        [
+            {
+                "id": identifier,
+                "vector": _graph_round(vector),
+                "attrs": {"link": [f"e{e:05d}" for e in linked], "community": f"k{comm[linked[0]]}"},
+            }
+            for identifier, linked, vector in chunks
+        ],
+    )
+    (directory / "queries.json").write_text(json.dumps(queries, indent=2, sort_keys=True) + "\n")
+    (directory / "hubs.json").write_text(json.dumps([f"e{hub:05d}" for hub in hubs]) + "\n")
+    (directory / "schema.json").write_text(json.dumps(GRAPH_SCHEMA, indent=2, sort_keys=True) + "\n")
+    return Built(
+        files=("edges.jsonl", "chunks.jsonl", "queries.json", "hubs.json", "schema.json"),
+        rows=len(edges) + len(chunks),
+    )
+
+
 REGISTRY: tuple[Dataset, ...] = (
     Dataset(
         name="filters",
@@ -1527,6 +1685,14 @@ REGISTRY: tuple[Dataset, ...] = (
         build=build_rerank_grades,
         shown_by="crates/itzma-core/examples/rerank_cost.rs",
         readme="Reranking",
+    ),
+    Dataset(
+        name="graph-walk",
+        since="0.8.0",
+        summary="Entities in communities, edge records between them and chunks that name entities, with each query's graded answers and the two hubs whose edges outnumber a walk's fan-out, to see what a graph walk finds that similarity buries and what it reads",
+        build=build_graph_walk,
+        shown_by="crates/itzma-core/examples/graph_cost.rs",
+        readme="Graph retrieval",
     ),
 )
 
