@@ -12,6 +12,7 @@ pub(crate) mod finish;
 pub(crate) mod fuse;
 pub(crate) mod get;
 pub(crate) mod graph;
+mod graph_scan;
 pub(crate) mod linear;
 pub(crate) mod nearest;
 pub(crate) mod rank;

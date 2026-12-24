@@ -424,6 +424,16 @@ async fn the_engine_walk_equals_the_filter_recipe_at_every_stage() {
                                      rel {rel:?} fan_out {fan_out}",
                                     backend.name
                                 );
+                                // The exhaustive reference scans the edges with `filter`
+                                // and the chunks with no index.
+                                let exact = world
+                                    .chunks
+                                    .search(
+                                        &SearchRequest::graph(graph.clone(), TOP).exhaustive(true),
+                                    )
+                                    .await
+                                    .expect("exhaustive");
+                                assert_eq!(ids_of(&exact), got, "exhaustive: {stage:?}");
                                 nonempty += usize::from(!got.is_empty());
                                 answers.push(got);
                             }
@@ -1819,6 +1829,12 @@ async fn seeds_from_a_source_hold_through_expansion_rounds() {
         .diversity(Some(Diversity::new().group_by(GroupBy::new("group", 1))));
     let got = world.chunks.search(&request).await.expect("search");
     assert!(got.rounds > 0, "the group cap must force a deeper round");
+    let exact = world
+        .chunks
+        .search(&request.clone().exhaustive(true))
+        .await
+        .expect("exhaustive");
+    assert_eq!(ids_of(&got), ids_of(&exact));
     assert_eq!(got.hits.len(), 3, "one hit per group, three groups");
     let mut groups: Vec<usize> = got
         .hits
@@ -1932,9 +1948,142 @@ async fn seeds_taken_from_another_source_are_the_entities_its_best_hits_name() {
                 }
                 let got = world.chunks.search(&request).await.expect("search");
                 assert_eq!(ids_of(&got), want, "{stage:?} hops {hops} k {k}");
+                let exact = world
+                    .chunks
+                    .search(&request.clone().exhaustive(true))
+                    .await
+                    .expect("exhaustive");
+                assert_eq!(
+                    ids_of(&exact),
+                    want,
+                    "exhaustive {stage:?} hops {hops} k {k}"
+                );
             }
             drop(world);
             wipe(&backend.store).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn an_exhaustive_graph_search_pages_batches_and_traces_as_the_engine_does() {
+    let backend = &cas_backends()[0];
+    let world = world(backend.store.clone(), 60, Stage::Folded).await;
+    let graph = source(&world, &[3, 10], 2, Direction::Both).fan_out(50);
+    let engine_whole = ids_of(
+        &world
+            .chunks
+            .search(&SearchRequest::graph(graph.clone(), 9))
+            .await
+            .expect("engine"),
+    );
+    assert_eq!(engine_whole.len(), 9);
+
+    // A cursor over the exhaustive walk pages the same list.
+    let page = |cursor| {
+        SearchRequest::graph(graph.clone(), 3)
+            .exhaustive(true)
+            .cursor(cursor)
+    };
+    let mut paged: Vec<String> = Vec::new();
+    let mut cursor = None;
+    for _ in 0..3 {
+        let got = world.chunks.search(&page(cursor)).await.expect("page");
+        paged.extend(ids_of(&got));
+        cursor = got.next.clone();
+    }
+    assert_eq!(paged, engine_whole);
+
+    // A batch of exhaustive members answers each as it does alone.
+    let a = SearchRequest::graph(graph.clone(), 6).exhaustive(true);
+    let b = SearchRequest::graph(source(&world, &[10], 1, Direction::Out), 6).exhaustive(true);
+    let batch = world
+        .chunks
+        .search_batch(&[a.clone(), b.clone()])
+        .await
+        .expect("batch");
+    for (got, request) in batch.into_iter().zip([a, b]) {
+        let got = got.expect("member");
+        let alone = world.chunks.search(&request).await.expect("alone");
+        assert_eq!(ids_of(&got), ids_of(&alone));
+        assert_eq!(got.graph_snapshot, alone.graph_snapshot);
+    }
+
+    // A trace changes nothing about the answer and names a walk of its own.
+    let plain = world
+        .chunks
+        .search(&SearchRequest::graph(graph.clone(), 9).exhaustive(true))
+        .await
+        .expect("plain");
+    let traced = world
+        .chunks
+        .search(
+            &SearchRequest::graph(graph.clone(), 9)
+                .exhaustive(true)
+                .trace(TraceLevel::Counts),
+        )
+        .await
+        .expect("traced");
+    assert_eq!(ids_of(&traced), ids_of(&plain));
+    let walks: Vec<_> = traced
+        .trace
+        .as_ref()
+        .expect("trace")
+        .sources
+        .iter()
+        .filter_map(|s| s.graph)
+        .collect();
+    assert_eq!(walks.len(), 1);
+    assert!(
+        walks[0].edges_read > 0 && walks[0].requests > 0,
+        "{:?}",
+        walks[0]
+    );
+    let text = serde_json::to_string(&walks[0]).expect("json");
+    assert!(!text.contains("e0"), "{text}");
+}
+
+#[tokio::test]
+async fn an_exhaustive_graph_search_equals_the_engine_with_nearest_seeds_an_edge_filter_and_fusion()
+{
+    let backend = &cas_backends()[0];
+    let world = world(backend.store.clone(), 60, Stage::Shadowed).await;
+    let picks = probes(&world, 3);
+    world
+        .edges
+        .upsert(vec![
+            timed_edge(picks[0].0, 0.5, Some(10.0), Some(20.0)),
+            timed_edge(picks[1].0, 0.5, Some(30.0), None),
+            timed_edge(picks[2].0, 0.5, None, None),
+        ])
+        .await
+        .expect("write");
+    let mut nearest = source(&world, &[3], 2, Direction::Both).fan_out(8);
+    nearest.seeds = Seeds::Nearest { k: 5 };
+    nearest = nearest.entities_in(world.entities.clone());
+    let mut timed = source(&world, &[3], 1, Direction::Out).fan_out(200);
+    timed.edges = timed.edges.clone().filter(Some(valid_at(15.0)));
+    let fused = |graph: GraphSource| {
+        SearchRequest::dense(vec![0.3; DIM], TOP)
+            .source(SourceSpec::Graph(graph))
+            .fusion(Some(itzma_core::Fusion::rrf()))
+    };
+    for (what, request) in [
+        ("nearest seeds", SearchRequest::graph(nearest.clone(), TOP)),
+        ("an edge filter", SearchRequest::graph(timed.clone(), TOP)),
+        ("fused with a dense source", fused(timed)),
+    ] {
+        let engine = world.chunks.search(&request).await.expect("engine");
+        let exact = world
+            .chunks
+            .search(&request.clone().exhaustive(true))
+            .await
+            .expect("exhaustive");
+        assert!(!engine.hits.is_empty(), "{what}: nothing to compare");
+        assert_eq!(ids_of(&exact), ids_of(&engine), "{what}");
+        assert!(
+            exact.graph_snapshot.is_some(),
+            "{what}: names the edges' state"
+        );
     }
 }

@@ -3684,7 +3684,7 @@ impl Namespace {
             Some((seeds, walked, run)) if seeds.as_deref() == given => (walked, run),
             _ => {
                 let done = self
-                    .graph_walk(graph, read.budget, tracing.is_some(), given)
+                    .graph_walk(graph, read.budget, (tracing.is_some(), false), given)
                     .await?;
                 *memo.0.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some((given.map(<[String]>::to_vec), done.0.clone(), done.1));
@@ -3729,7 +3729,7 @@ impl Namespace {
         &self,
         graph: &crate::retrieval::GraphSource,
         budget: &ReadBudget,
-        traced: bool,
+        (traced, scan): (bool, bool),
         given: Option<&[String]>,
     ) -> Result<(
         crate::retrieval::graph::Walked,
@@ -3758,7 +3758,7 @@ impl Namespace {
                 };
                 entities
                     .0
-                    .query_with(&graph.vector, *k, &QueryOptions::default())
+                    .query_with(&graph.vector, *k, &QueryOptions::default().exact(scan))
                     .await?
                     .into_iter()
                     .map(|hit| hit.id)
@@ -3770,7 +3770,7 @@ impl Namespace {
         let counted = traced.then(|| Counted::over(&edges.0.query_store));
         let walked = edges
             .0
-            .walk_edges(graph, &seeds, budget, counted.as_ref())
+            .walk_edges(graph, &seeds, budget, counted.as_ref(), scan)
             .await?;
         let (requests, bytes) = counted
             .as_ref()
@@ -3798,6 +3798,7 @@ impl Namespace {
         seeds: &[String],
         budget: &ReadBudget,
         counted: Option<&Counted>,
+        scan: bool,
     ) -> Result<crate::retrieval::graph::Walked> {
         let store: &dyn ObjectStore = counted.map_or(&*self.query_store, |c| &*c.store);
         let mut plan = self.views.plan(&self.reader(budget)).await?;
@@ -3815,7 +3816,7 @@ impl Namespace {
                 Ok::<_, ItzmaError>(state.layer.clone())
             });
             match self
-                .walk_state(graph, seeds, &plan.manifest, &tail, budget, store)
+                .walk_state(graph, seeds, &plan.manifest, &tail, budget, (store, scan))
                 .await
             {
                 Err(err) if is_stale_read(&err) && attempts < MAX_READ_ATTEMPTS => {
@@ -3844,7 +3845,8 @@ impl Namespace {
     /// One pass of [`walk_edges`](Self::walk_edges) against one manifest and
     /// tail: each hop is a `lookup` on `src` and one on `dst` (one of them
     /// for a direction), run together. Never a `filter`, which reads every id
-    /// block of the namespace.
+    /// block of the namespace, except for the exhaustive reference, which
+    /// scans on purpose (`scan`).
     async fn walk_state<F, Fut>(
         &self,
         graph: &crate::retrieval::GraphSource,
@@ -3852,12 +3854,17 @@ impl Namespace {
         manifest: &Manifest,
         tail: &SharedTail<F>,
         budget: &ReadBudget,
-        store: &dyn ObjectStore,
+        (store, scan): (&dyn ObjectStore, bool),
     ) -> Result<crate::retrieval::graph::Walked>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Arc<Layer>>>,
     {
+        if scan {
+            return self
+                .scan_walk(graph, seeds, manifest, tail, budget, store)
+                .await;
+        }
         use crate::retrieval::Direction;
         use crate::retrieval::graph::{EdgeRow, Walked, next_frontier};
         let spec = &graph.edges;
@@ -4128,11 +4135,8 @@ impl Namespace {
                 SourceSpec::Lookup(_) => (None, 0),
                 SourceSpec::Named(_) | SourceSpec::Similar(_) => (Some(self.scorer_of(source)?), 0),
                 SourceSpec::GeoNearest(_) => (Some(self.scorer_of(source)?), request.depth_of(at)),
-                SourceSpec::Graph(_) => {
-                    return Err(ItzmaError::InvalidQuery(
-                        "a graph source is not wired into search yet",
-                    ));
-                }
+                // A graph source scans on its own, in `graph_exhaustive`.
+                SourceSpec::Graph(_) => (None, 0),
             };
             if let Some(scorer) = scorer {
                 scorers.push(scorer);
@@ -4148,30 +4152,10 @@ impl Namespace {
             request
                 .sources
                 .iter()
-                .position(|source| !matches!(source, SourceSpec::Lookup(_)))
+                .position(|source| !matches!(source, SourceSpec::Lookup(_) | SourceSpec::Graph(_)))
                 .map(|at| &t[at])
         });
-        let open = scan::merge::Open {
-            store: pass_tracing.map_or(&*self.query_store, |t| t.store),
-            namespace: &self.id,
-            dim: self.schema.dim,
-            budget,
-            policy: &self.read_policy,
-            attr_indexes: &manifest.attr_indexes,
-            attrs: &self.schema.attrs,
-            decoded: None,
-            predicate: None,
-            after: None,
-            until: None,
-            project: None,
-            mode: scan::merge::Mode::Forward {
-                window_bytes: scan::merge::window_bytes(
-                    self.read_budget,
-                    manifest.live_segments.len() + 1,
-                ),
-            },
-            with_sparse,
-        };
+        let open = self.exhaustive_open(manifest, budget, with_sparse, pass_tracing);
         let passes = async {
             if scorers.is_empty() {
                 return Ok(Vec::new());
@@ -4203,6 +4187,19 @@ impl Namespace {
                         )
                         .await
                         .map(Some),
+                    SourceSpec::Graph(graph) if request.waits_on(at).is_none() => self
+                        .graph_exhaustive(
+                            request,
+                            at,
+                            graph,
+                            manifest,
+                            tail.get(),
+                            budget,
+                            tracings.map(|t| &t[at]),
+                            None,
+                        )
+                        .await
+                        .map(Some),
                     _ => Ok(None),
                 }
             },
@@ -4213,6 +4210,13 @@ impl Namespace {
         for (source, lookup) in request.sources.iter().zip(lookups) {
             lists.push(match (source, lookup) {
                 (_, Some(list)) => list,
+                // Answered below, once the source it waits for has its list.
+                (SourceSpec::Graph(_), None) => SourceList {
+                    kind: SourceKind::Dense,
+                    truncated: false,
+                    graph: None,
+                    hits: Vec::new(),
+                },
                 (source, None) => {
                     let hits = ranked.pop().unwrap_or_default();
                     let sparse = matches!(source, SourceSpec::Sparse(_));
@@ -4237,7 +4241,114 @@ impl Namespace {
                 }
             });
         }
+        for at in 0..request.sources.len() {
+            let (Some(from), SourceSpec::Graph(graph)) =
+                (request.waits_on(at), &request.sources[at])
+            else {
+                continue;
+            };
+            let seeds = seeds_from_list(request, at, lists.get(from));
+            lists[at] = self
+                .graph_exhaustive(
+                    request,
+                    at,
+                    graph,
+                    manifest,
+                    tail.get(),
+                    budget,
+                    tracings.map(|t| &t[at]),
+                    Some(&seeds),
+                )
+                .await?;
+        }
         Ok(lists)
+    }
+
+    /// What an exhaustive pass reads: every live segment and the tail
+    /// through one forward merge, no index and no cache.
+    fn exhaustive_open<'a>(
+        &'a self,
+        manifest: &'a Manifest,
+        budget: &'a ReadBudget,
+        with_sparse: bool,
+        tracing: Option<&'a Tracing<'a>>,
+    ) -> scan::merge::Open<'a> {
+        scan::merge::Open {
+            store: tracing.map_or(&*self.query_store, |t| t.store),
+            namespace: &self.id,
+            dim: self.schema.dim,
+            budget,
+            policy: &self.read_policy,
+            attr_indexes: &manifest.attr_indexes,
+            attrs: &self.schema.attrs,
+            decoded: None,
+            predicate: None,
+            after: None,
+            until: None,
+            project: None,
+            mode: scan::merge::Mode::Forward {
+                window_bytes: scan::merge::window_bytes(
+                    self.read_budget,
+                    manifest.live_segments.len() + 1,
+                ),
+            },
+            with_sparse,
+        }
+    }
+
+    /// A graph source as an exhaustive search answers it: the seeds by an
+    /// exact scan, the walk by `filter` scans of the edges with arithmetic of
+    /// its own (`retrieval::graph_scan`), and every record naming a reached
+    /// entity scored with no index. The reference the engine is checked
+    /// against.
+    #[allow(clippy::too_many_arguments)]
+    async fn graph_exhaustive(
+        &self,
+        request: &SearchRequest,
+        at: usize,
+        graph: &crate::retrieval::GraphSource,
+        manifest: &Manifest,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+        budget: &ReadBudget,
+        tracing: Option<&Tracing<'_>>,
+        given: Option<&[String]>,
+    ) -> Result<SourceList> {
+        let (walked, run) = self
+            .graph_walk(graph, budget, (tracing.is_some(), true), given)
+            .await?;
+        let run = Some(run);
+        let mut hits = Vec::new();
+        if !walked.visited.is_empty() {
+            let scorer = Arc::new(exhaustive::Scorer::Dense {
+                metric: self.schema.metric,
+                vector: graph.vector.as_slice().into(),
+            });
+            let open = self.exhaustive_open(manifest, budget, false, tracing);
+            let mut lists = exhaustive::run(
+                &open,
+                manifest,
+                tail,
+                Some(reached_filter(request, graph, &walked)),
+                std::slice::from_ref(&scorer),
+                &[request.depth_of(at)],
+                tracing.map(|t| t.recorder),
+            )
+            .await?;
+            hits = lists.pop().unwrap_or_default();
+        }
+        Ok(SourceList {
+            kind: SourceKind::Dense,
+            truncated: false,
+            graph: run,
+            hits: hits
+                .into_iter()
+                .map(|hit| ListedHit {
+                    id: hit.id,
+                    raw: Some(hit.distance),
+                    attrs: hit.attrs,
+                })
+                .collect(),
+        })
     }
 
     /// The declared named vector field `name`.
@@ -4282,7 +4393,7 @@ impl Namespace {
             },
             SourceSpec::Graph(_) => {
                 return Err(ItzmaError::InvalidQuery(
-                    "a graph source is not wired into search yet",
+                    "a graph source has no exhaustive scan",
                 ));
             }
         }))
@@ -4324,7 +4435,7 @@ impl Namespace {
                 }
                 SourceSpec::Graph(_) => {
                     return Err(ItzmaError::InvalidQuery(
-                        "a graph source is not wired into search yet",
+                        "this source runs through a hybrid search",
                     ));
                 }
             });
@@ -4664,6 +4775,35 @@ impl Namespace {
         }
     }
 
+    /// One attempt at a filter page against `manifest` and `tail`, read
+    /// through `store`.
+    pub(crate) async fn filter_once(
+        &self,
+        store: &dyn ObjectStore,
+        predicate: &Predicate,
+        options: &FilterOptions,
+        manifest: &Manifest,
+        tail: impl Future<Output = Result<Arc<Layer>>>,
+        budget: &ReadBudget,
+    ) -> Result<FilterPage> {
+        let decoded = self.decoded();
+        let scan = filter::Scan {
+            store,
+            namespace: &self.id,
+            dim: self.schema.dim,
+            predicate,
+            limit: options.limit,
+            after: options.after.as_deref(),
+            budget,
+            policy: &self.read_policy,
+            decoded: decoded.as_ref(),
+            attr_indexes: &manifest.attr_indexes,
+            attrs: &self.schema.attrs,
+            project: None,
+        };
+        filter::run(&scan, manifest, tail).await
+    }
+
     /// Read the whole namespace in id order, as a stream of batches of ids
     /// and, as `options.columns` asks, attributes.
     ///
@@ -4848,8 +4988,12 @@ fn trace_slots(request: &SearchRequest) -> Vec<Vec<usize>> {
     if !request.exhaustive {
         return (0..request.sources.len()).map(|at| vec![at]).collect();
     }
-    let (lookups, scored): (Vec<usize>, Vec<usize>) = (0..request.sources.len())
-        .partition(|&at| matches!(request.sources[at], SourceSpec::Lookup(_)));
+    let (lookups, scored): (Vec<usize>, Vec<usize>) = (0..request.sources.len()).partition(|&at| {
+        matches!(
+            request.sources[at],
+            SourceSpec::Lookup(_) | SourceSpec::Graph(_)
+        )
+    });
     std::iter::once(scored)
         .chain(lookups.into_iter().map(|at| vec![at]))
         .collect()
@@ -4876,7 +5020,7 @@ fn engine_hits(list: &SourceList) -> Vec<Hit> {
 /// reads it, concurrently with its own opening of segments, and the others
 /// wait for that read and share its layer. A failed read is not kept: the next
 /// source asks again, and each source reports its own error.
-struct SharedTail<F> {
+pub(crate) struct SharedTail<F> {
     held: futures::lock::Mutex<Option<Arc<Layer>>>,
     load: F,
 }
@@ -4893,7 +5037,7 @@ where
         }
     }
 
-    async fn get(&self) -> Result<Arc<Layer>> {
+    pub(crate) async fn get(&self) -> Result<Arc<Layer>> {
         let mut held = self.held.lock().await;
         if let Some(layer) = &*held {
             return Ok(Arc::clone(layer));
