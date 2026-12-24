@@ -3828,14 +3828,14 @@ impl Namespace {
                         generation: plan.manifest.generation,
                         seq: seq.load(Ordering::Relaxed),
                     };
-                    if let Some(first) = graph.edges_at
-                        && first != walked.snapshot
-                    {
-                        return Err(ItzmaError::CursorExpired {
-                            generation: first.generation,
-                        });
+                    match graph.edges_at {
+                        Some(first) if first != walked.snapshot => {
+                            return Err(ItzmaError::CursorExpired {
+                                generation: first.generation,
+                            });
+                        }
+                        _ => return Ok(walked),
                     }
-                    return Ok(walked);
                 }
                 Err(err) => return Err(err),
             }
