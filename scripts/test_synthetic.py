@@ -144,3 +144,50 @@ def test_the_index_lists_test_only_entries_beside_the_built_ones(tmp_path: Path)
     for entry in (d for d in synthetic.REGISTRY if d.test_only):
         row = next(line for line in lines if line.startswith(f"| {entry.name} |"))
         assert "test only" in row and entry.since in row
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_graph_walk_grades_match_an_independent_walk_of_the_edges(tmp_path: Path) -> None:
+    synthetic.build(["graph-walk"], "small", tmp_path)
+    directory = tmp_path / "graph-walk"
+    edges = _jsonl(directory / "edges.jsonl")
+    chunks = _jsonl(directory / "chunks.jsonl")
+    queries = json.loads((directory / "queries.json").read_text())
+    assert len(queries) == synthetic.GRAPH_QUERIES["small"]
+
+    neighbours: dict[str, set[str]] = {}
+    for edge in edges:
+        src, dst = edge["attrs"]["src"], edge["attrs"]["dst"]
+        neighbours.setdefault(src, set()).add(dst)
+        neighbours.setdefault(dst, set()).add(src)
+    community = {chunk["attrs"]["link"][0]: chunk["attrs"]["community"] for chunk in chunks}
+    for query in queries:
+        seed, near = query["seed"], neighbours[query["seed"]]
+        want, bridge = {}, set()
+        for chunk in chunks:
+            linked = set(chunk["attrs"]["link"])
+            if seed in linked:
+                want[chunk["id"]] = 2
+            elif linked & near:
+                want[chunk["id"]] = 1
+                if any(community[e] != community[seed] for e in linked & near):
+                    bridge.add(chunk["id"])
+        assert query["grades"] == want
+        assert set(query["bridge"]) == bridge
+        assert bridge, "a query with no bridge chunk tests nothing"
+
+
+def test_graph_walk_hubs_have_more_edges_than_a_walk_keeps(tmp_path: Path) -> None:
+    synthetic.build(["graph-walk"], "small", tmp_path)
+    directory = tmp_path / "graph-walk"
+    degree: dict[str, int] = {}
+    for edge in _jsonl(directory / "edges.jsonl"):
+        for end in (edge["attrs"]["src"], edge["attrs"]["dst"]):
+            degree[end] = degree.get(end, 0) + 1
+    hubs = json.loads((directory / "hubs.json").read_text())
+    assert len(hubs) == 2
+    assert all(degree[hub] > 200 for hub in hubs)
+    assert all(degree[seed] <= 40 for seed in (q["seed"] for q in json.loads((directory / "queries.json").read_text())))

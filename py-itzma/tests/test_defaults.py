@@ -139,6 +139,15 @@ def test_fusion_defaults_match_the_core() -> None:
     assert policy.factor == D["fusion"]["source_depth_factor"]
 
 
+def test_graph_defaults_match_the_core() -> None:
+    graph = itzma.Graph(seeds=[], edges=itzma.EdgeSpec(None), vector=[0.0])  # type: ignore[arg-type]
+    assert graph.fan_out == D["graph"]["fan_out"]
+    assert graph.rerank == D["query"]["rerank"]
+    assert graph.hops == 1
+    assert itzma.NearestSeeds(None).k == D["graph"]["nearest_seeds"]  # type: ignore[arg-type]
+    assert itzma.SeedsFromSource(0).k == D["graph"]["nearest_seeds"]
+
+
 def test_diversity_defaults_match_the_core() -> None:
     expansion = itzma.Expansion()
     assert expansion.max_rounds == D["diversity"]["expansion_rounds"]

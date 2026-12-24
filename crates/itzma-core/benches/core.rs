@@ -821,6 +821,161 @@ fn context(c: &mut Criterion, rt: &Runtime) {
     group.finish();
 }
 
+/// Graph retrieval: chunks that name entities and edge records in a namespace
+/// of their own. `dense` is the same chunk namespace with no walk, so what a hop
+/// costs is on record; `capped` adds the request's group cap, `filtered` an edge
+/// filter, which runs on the rows `lookup` returns and should cost what a hop
+/// without one does. 5,000 chunks under the once-each `cargo test --benches`,
+/// 100,000 under `cargo bench`; one entity per ten chunks, three edges per entity.
+fn graph(c: &mut Criterion, rt: &Runtime) {
+    use itzma_core::{Diversity, EdgeSpec, GraphSource, GroupBy, Seeds};
+    let mut group = c.benchmark_group("graph");
+    group.sample_size(20);
+    let world = OnceCell::new();
+    let probe = Rng(11).vector();
+    let seeds: Vec<String> = (0..3).map(|n| format!("e{n:06}")).collect();
+    let open_at_50 = Predicate::And(vec![
+        Predicate::number("since", Compare::Le, 50.0),
+        Predicate::Or(vec![
+            Predicate::IsNull("until".into()),
+            Predicate::number("until", Compare::Gt, 50.0),
+        ]),
+    ]);
+    for hops in [1u8, 2] {
+        for (capped, filtered) in [(false, false), (true, false), (false, true)] {
+            let label = format!(
+                "hops_{hops}{}{}",
+                if capped { "_capped" } else { "" },
+                if filtered { "_filtered" } else { "" }
+            );
+            group.throughput(Throughput::Elements(graph_rows() as u64));
+            group.bench_function(&label, |b| {
+                let (chunks, edges) = world.get_or_init(|| rt.block_on(graph_world()));
+                let mut source = GraphSource::new(
+                    Seeds::Ids(seeds.clone()),
+                    EdgeSpec::in_namespace(edges.clone()),
+                    probe.clone(),
+                    "entities",
+                )
+                .hops(hops);
+                if filtered {
+                    source.edges = source.edges.clone().filter(Some(open_at_50.clone()));
+                }
+                let mut request = SearchRequest::graph(source, 10);
+                if capped {
+                    request = request.diversity(Some(
+                        Diversity::new().group_by(GroupBy::new("community", 10)),
+                    ));
+                }
+                b.to_async(rt)
+                    .iter(|| async { black_box(chunks.search(&request).await.expect("search")) });
+            });
+        }
+    }
+    group.bench_function("dense", |b| {
+        let (chunks, _) = world.get_or_init(|| rt.block_on(graph_world()));
+        let request = SearchRequest::dense(probe.clone(), 10);
+        b.to_async(rt)
+            .iter(|| async { black_box(chunks.search(&request).await.expect("search")) });
+    });
+    group.finish();
+}
+
+/// The `graph/` group's chunks: 100,000 under `cargo bench`, 5,000 under the
+/// once-each `cargo test --benches`.
+fn graph_rows() -> usize {
+    if std::env::args().any(|a| a == "--bench") {
+        100_000
+    } else {
+        5_000
+    }
+}
+
+/// The `graph/` group's namespaces: see [`graph`].
+async fn graph_world() -> (Namespace, Arc<Namespace>) {
+    use itzma_core::IndexAttrsOptions;
+    let rows = graph_rows();
+    let entities = rows / 10;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let chunk_schema = Schema::new(DIM, Metric::L2).with_attrs(
+        AttrSchema::new()
+            .indexed_field("entities", AttrType::TextSet)
+            .field("community", AttrType::Text),
+    );
+    let edge_schema = Schema::new(1, Metric::L2).with_attrs(
+        AttrSchema::new()
+            .indexed_field("src", AttrType::Text)
+            .indexed_field("dst", AttrType::Text)
+            .field("rel", AttrType::Text)
+            .field("weight", AttrType::Number)
+            .field("since", AttrType::Number)
+            .field("until", AttrType::Number),
+    );
+    let chunks = Namespace::create(store.clone(), "chunks", chunk_schema)
+        .await
+        .expect("create");
+    let edges = Namespace::create(store, "edges", edge_schema)
+        .await
+        .expect("create");
+    let mut rng = Rng(0x6a47_5ee0_0068);
+    let entity = |n: usize| format!("e{n:06}");
+    for start in (0..rows).step_by(BATCH) {
+        let docs = (start..(start + BATCH).min(rows))
+            .map(|n| Document {
+                id: format!("c{n:08}"),
+                vector: rng.vector(),
+                attrs: Some(serde_json::json!({
+                    "entities": [entity(n % entities), entity((n * 7 + 1) % entities)],
+                    "community": format!("g{}", (n % entities) % 12),
+                })),
+                sparse: None,
+                payload: None,
+                named: Default::default(),
+            })
+            .collect();
+        chunks.upsert(docs).await.expect("upsert");
+    }
+    let mut docs = Vec::new();
+    for src in 0..entities {
+        for k in 0..3 {
+            let dst = (src * 13 + k * 101 + 1) % entities;
+            docs.push(Document {
+                id: format!("{}|{}|{k}", entity(src), entity(dst)),
+                vector: vec![0.0],
+                attrs: Some(serde_json::json!({
+                    "src": entity(src), "dst": entity(dst), "rel": "cites",
+                    "weight": f64::from(rng.next_f32().abs()),
+                    "since": (src % 100) as f64,
+                    // Every fifth fact was closed at 40, before the question's time.
+                    "until": if k == 0 && src % 5 == 0 { serde_json::json!(40.0) } else { serde_json::Value::Null },
+                })),
+                sparse: None,
+                payload: None,
+                named: Default::default(),
+            });
+        }
+    }
+    for batch in docs.chunks(BATCH) {
+        edges.upsert(batch.to_vec()).await.expect("upsert");
+    }
+    for ns in [&chunks, &edges] {
+        ns.compact(&CompactionOptions {
+            max_segments: 1,
+            max_segment_bytes: u64::MAX,
+        })
+        .await
+        .expect("compact");
+        ns.index_attrs(&IndexAttrsOptions::default())
+            .await
+            .expect("index attrs");
+    }
+    chunks
+        .index(&IndexOptions::default().kind(IndexKind::Sq8))
+        .await
+        .expect("index");
+    (chunks, Arc::new(edges))
+}
+
 /// The `context/` group's documents: 100,000 under `cargo bench`, 5,000 under
 /// the once-each `cargo test --benches`.
 fn context_rows() -> usize {
@@ -1500,6 +1655,7 @@ fn benches(c: &mut Criterion) {
     sparse(c, &rt);
     filter(c, &rt);
     filtered(c, &rt);
+    graph(c, &rt);
     context(c, &rt);
     columnar(c, &rt);
     decoded(c, &rt);

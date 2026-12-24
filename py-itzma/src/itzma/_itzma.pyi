@@ -214,22 +214,26 @@ class Namespace:
         request: str,
         parents: Namespace | None = None,
         reranker: tuple[Any, list[str], str] | None = None,
+        graph: tuple[Namespace, Namespace | None] | None = None,
     ) -> str: ...
     def search_async(
         self,
         request: str,
         parents: Namespace | None = None,
         reranker: tuple[Any, list[str], str] | None = None,
+        graph: tuple[Namespace, Namespace | None] | None = None,
     ) -> Awaitable[str]: ...
     def search_batch(
         self,
         requests: list[str],
         rerankers: list[tuple[Any, list[str], str] | None] | None = None,
+        graphs: list[tuple[Namespace, Namespace | None] | None] | None = None,
     ) -> str: ...
     def search_batch_async(
         self,
         requests: list[str],
         rerankers: list[tuple[Any, list[str], str] | None] | None = None,
+        graphs: list[tuple[Namespace, Namespace | None] | None] | None = None,
     ) -> Awaitable[str]: ...
     def query(self, vector: Any, top_k: int, options: str) -> Hits: ...
     def query_async(self, vector: Any, top_k: int, options: str) -> Awaitable[Hits]: ...

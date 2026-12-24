@@ -493,3 +493,249 @@ async fn rerank_answers_have_stable_order_scores_and_reports() {
         "digest {digest:#018x}, answers {answers:?}"
     );
 }
+
+/// The digest of the graph answers below, over a catalogue of their own.
+const EXPECTED_GRAPH: u64 = 0x4a23ce706a909523;
+
+#[tokio::test]
+async fn graph_answers_have_stable_ids_scores_and_cuts() {
+    use itzma_core::{Direction, EdgeSpec, GraphSource, Seeds};
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let chunks = Arc::new(
+        Namespace::create(
+            store.clone(),
+            "chunks",
+            Schema::new(2, Metric::L2).with_attrs(
+                AttrSchema::new()
+                    .indexed_field("link", AttrType::TextSet)
+                    .field("group", AttrType::Text),
+            ),
+        )
+        .await
+        .unwrap(),
+    );
+    let edges = Arc::new(
+        Namespace::create(
+            store,
+            "edges",
+            Schema::new(1, Metric::L2).with_attrs(
+                AttrSchema::new()
+                    .indexed_field("src", AttrType::Text)
+                    .indexed_field("dst", AttrType::Text)
+                    .field("rel", AttrType::Text)
+                    .field("weight", AttrType::Number),
+            ),
+        )
+        .await
+        .unwrap(),
+    );
+    // a -cites-> b, a -owns-> c, b -cites-> d, x -cites-> a; e touches nothing.
+    let edge_docs: Vec<Document> = [
+        ("a", "cites", "b", 0.9),
+        ("a", "owns", "c", 0.5),
+        ("b", "cites", "d", 0.8),
+        ("x", "cites", "a", 0.7),
+    ]
+    .into_iter()
+    .map(|(src, rel, dst, weight)| Document {
+        id: format!("{src}|{rel}|{dst}"),
+        vector: vec![0.0],
+        attrs: Some(serde_json::json!({
+            "src": src, "dst": dst, "rel": rel, "weight": weight,
+        })),
+        sparse: None,
+        payload: None,
+        named: Default::default(),
+    })
+    .collect();
+    edges.upsert(edge_docs[..3].to_vec()).await.unwrap();
+    edges.compact(&Default::default()).await.unwrap();
+    edges.upsert(edge_docs[3..].to_vec()).await.unwrap();
+
+    // Squared distance from the origin: k-a .25, k-e .0625, k-b 1, k-x 1,
+    // k-bd 4, k-c 4, k-d 9. The two ties fall to the id.
+    let chunk_docs: Vec<Document> = [
+        ("k-a", [0.5, 0.0], vec!["a"], "g1"),
+        ("k-b", [1.0, 0.0], vec!["b"], "g2"),
+        ("k-c", [0.0, 2.0], vec!["c"], "g3"),
+        ("k-d", [3.0, 0.0], vec!["d"], "g3"),
+        ("k-x", [0.0, 1.0], vec!["x"], "g1"),
+        ("k-e", [0.25, 0.0], vec!["e"], "g1"),
+        ("k-bd", [2.0, 0.0], vec!["b", "d"], "g2"),
+    ]
+    .into_iter()
+    .map(|(id, vector, link, group)| Document {
+        id: id.into(),
+        vector: vector.into(),
+        attrs: Some(serde_json::json!({ "link": link, "group": group })),
+        sparse: None,
+        payload: None,
+        named: Default::default(),
+    })
+    .collect();
+    chunks.upsert(chunk_docs[..4].to_vec()).await.unwrap();
+    chunks.compact(&Default::default()).await.unwrap();
+    chunks.upsert(chunk_docs[4..].to_vec()).await.unwrap();
+
+    let walk = |query: [f32; 2], hops: u8, direction: Direction| {
+        GraphSource::new(
+            Seeds::Ids(vec!["a".into()]),
+            EdgeSpec::in_namespace(edges.clone()),
+            query.into(),
+            "link",
+        )
+        .hops(hops)
+        .direction(direction)
+    };
+    let origin = [0.0, 0.0];
+    let ids = |response: &itzma_core::SearchResponse| -> Vec<String> {
+        response.hits.iter().map(|hit| hit.id.clone()).collect()
+    };
+    type Summary = (&'static str, (Vec<(String, Option<u32>)>, Vec<usize>));
+    async fn ask(
+        chunks: &Namespace,
+        label: &'static str,
+        request: SearchRequest,
+        want: &[&str],
+        cut: &[usize],
+    ) -> Summary {
+        let response = chunks.search(&request).await.unwrap();
+        let got: Vec<String> = response.hits.iter().map(|hit| hit.id.clone()).collect();
+        assert_eq!(got, want, "{label}");
+        assert_eq!(response.truncated_sources, cut, "{label}");
+        let scored = response
+            .hits
+            .iter()
+            .map(|hit| (hit.id.clone(), hit.score.map(f32::to_bits)))
+            .collect();
+        (label, (scored, response.truncated_sources))
+    }
+    let mut answers: Vec<Summary> = Vec::new();
+
+    // One hop either way reaches b, c and x; k-e names an entity nothing joins.
+    answers.push(
+        ask(
+            &chunks,
+            "both-1",
+            SearchRequest::graph(walk(origin, 1, Direction::Both), 8),
+            &["k-a", "k-b", "k-x", "k-bd", "k-c"],
+            &[],
+        )
+        .await,
+    );
+    answers.push(
+        ask(
+            &chunks,
+            "out-1",
+            SearchRequest::graph(walk(origin, 1, Direction::Out), 8),
+            &["k-a", "k-b", "k-bd", "k-c"],
+            &[],
+        )
+        .await,
+    );
+    answers.push(
+        ask(
+            &chunks,
+            "out-2",
+            SearchRequest::graph(walk(origin, 2, Direction::Out), 8),
+            &["k-a", "k-b", "k-bd", "k-c", "k-d"],
+            &[],
+        )
+        .await,
+    );
+    answers.push(
+        ask(
+            &chunks,
+            "both-2",
+            SearchRequest::graph(walk(origin, 2, Direction::Both), 8),
+            &["k-a", "k-b", "k-x", "k-bd", "k-c", "k-d"],
+            &[],
+        )
+        .await,
+    );
+    answers.push(
+        ask(
+            &chunks,
+            "cites-2",
+            SearchRequest::graph(walk(origin, 2, Direction::Out).rel(&["cites"]), 8),
+            &["k-a", "k-b", "k-bd", "k-d"],
+            &[],
+        )
+        .await,
+    );
+    // Fan-out 2 keeps b (0.9) and x (0.7) and drops c (0.5).
+    answers.push(
+        ask(
+            &chunks,
+            "cut",
+            SearchRequest::graph(walk(origin, 1, Direction::Both).fan_out(2), 8),
+            &["k-a", "k-b", "k-x", "k-bd"],
+            &[0],
+        )
+        .await,
+    );
+    // One chunk of each group: k-x and k-bd repeat a group.
+    answers.push(
+        ask(
+            &chunks,
+            "capped",
+            SearchRequest::graph(walk(origin, 1, Direction::Both), 8)
+                .diversity(Some(Diversity::new().group_by(GroupBy::new("group", 1)))),
+            &["k-a", "k-b", "k-c"],
+            &[],
+        )
+        .await,
+    );
+    // Fused with the dense list, k-e (nearest, but not connected) comes last.
+    answers.push(
+        ask(
+            &chunks,
+            "fused",
+            SearchRequest::dense(origin.into(), 6)
+                .source(SourceSpec::Graph(walk(origin, 1, Direction::Both)))
+                .fusion(Some(Fusion::rrf())),
+            &["k-a", "k-b", "k-x", "k-bd", "k-c", "k-e"],
+            &[],
+        )
+        .await,
+    );
+    // The dense source's best chunk names the seed, so no seed is given.
+    let near = [0.5, 0.0];
+    let mut from = walk(near, 1, Direction::Both);
+    from.seeds = Seeds::FromSource { source: 0, k: 1 };
+    answers.push(
+        ask(
+            &chunks,
+            "from-dense",
+            SearchRequest::dense(near.into(), 6)
+                .source(SourceSpec::Graph(from))
+                .fusion(Some(Fusion::rrf())),
+            &["k-a", "k-b", "k-x", "k-bd", "k-c", "k-e"],
+            &[],
+        )
+        .await,
+    );
+    // Pages of two follow the one-hop answer.
+    let base = SearchRequest::graph(walk(origin, 1, Direction::Both), 2);
+    let mut request = base.clone();
+    let mut pages = Vec::new();
+    loop {
+        let page = chunks.search(&request).await.unwrap();
+        pages.push(ids(&page));
+        match page.next {
+            Some(next) => request = base.clone().cursor(Some(next)),
+            None => break,
+        }
+    }
+    assert_eq!(
+        pages,
+        [vec!["k-a", "k-b"], vec!["k-x", "k-bd"], vec!["k-c"]]
+    );
+
+    let digest = digest_of(&(&answers, &pages));
+    assert_eq!(
+        digest, EXPECTED_GRAPH,
+        "digest {digest:#018x}, answers {answers:?}"
+    );
+}

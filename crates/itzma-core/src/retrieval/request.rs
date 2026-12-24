@@ -232,6 +232,13 @@ impl SearchRequest {
         Self::with_source(SourceSpec::Dense(DenseSource::new(vector)), top_k)
     }
 
+    /// A search for the `top_k` records that mention what a bounded walk over
+    /// edge records reaches, ranked against the source's vector.
+    #[must_use]
+    pub fn graph(source: super::graph::GraphSource, top_k: usize) -> Self {
+        Self::with_source(SourceSpec::Graph(source), top_k)
+    }
+
     /// A search for the `top_k` eligible records whose `geo_point` `field`
     /// is nearest `origin`.
     #[must_use]
@@ -379,6 +386,7 @@ impl SearchRequest {
                 SourceSpec::Named(source) => source.depth = depth,
                 SourceSpec::Similar(source) => source.depth = depth,
                 SourceSpec::GeoNearest(source) => source.depth = depth,
+                SourceSpec::Graph(source) => source.depth = depth,
             }
         }
         std::borrow::Cow::Owned(deeper)
@@ -551,15 +559,52 @@ impl SearchRequest {
                 .iter()
                 .any(|source| matches!(
                     source,
-                    SourceSpec::Named(_) | SourceSpec::Similar(_) | SourceSpec::GeoNearest(_)
+                    SourceSpec::Named(_)
+                        | SourceSpec::Similar(_)
+                        | SourceSpec::GeoNearest(_)
+                        | SourceSpec::Graph(_)
                 ))
             || self.sources.iter().any(|source| match source {
                 SourceSpec::Dense(dense) => dense.max_distance.is_some(),
                 SourceSpec::Sparse(sparse) => sparse.min_score.is_some(),
                 SourceSpec::Named(named) => named.max_distance.is_some(),
                 SourceSpec::Similar(similar) => similar.max_distance.is_some(),
+                SourceSpec::Graph(graph) => graph.max_distance.is_some(),
                 SourceSpec::Lookup(_) | SourceSpec::GeoNearest(_) => false,
             })
+    }
+
+    /// The position of the source the graph source at `at` takes its seeds
+    /// from, if it does.
+    pub(crate) fn waits_on(&self, at: usize) -> Option<usize> {
+        match self.sources.get(at)? {
+            SourceSpec::Graph(graph) => graph.seeds.depends_on(),
+            _ => None,
+        }
+    }
+
+    /// A graph source whose seeds come from another source needs that source
+    /// to exist and to be a plain one: a graph source cannot wait for another.
+    fn check_seed_sources(&self) -> Result<()> {
+        for (at, source) in self.sources.iter().enumerate() {
+            let SourceSpec::Graph(graph) = source else {
+                continue;
+            };
+            let Some(from) = graph.seeds.depends_on() else {
+                continue;
+            };
+            if from == at || from >= self.sources.len() {
+                return Err(ItzmaError::InvalidQuery(
+                    "a graph source's seeds come from another source of the request",
+                ));
+            }
+            if matches!(self.sources[from], SourceSpec::Graph(_)) {
+                return Err(ItzmaError::InvalidQuery(
+                    "a graph source's seeds cannot come from a graph source",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check everything that can be checked without a read, in the order
@@ -572,6 +617,7 @@ impl SearchRequest {
             return Err(ItzmaError::InvalidQuery("search takes at most 8 sources"));
         }
         check_labels(&self.sources)?;
+        self.check_seed_sources()?;
         for source in &self.sources {
             check_max_bytes(source.max_bytes())?;
             if self.exhaustive && source.max_bytes().is_some() {
@@ -615,6 +661,24 @@ impl SearchRequest {
                 SourceSpec::GeoNearest(nearest) => {
                     nearest.check(schema)?;
                     check_depth(nearest.depth)?;
+                }
+                SourceSpec::Graph(graph) => {
+                    if self
+                        .sources
+                        .iter()
+                        .filter(|s| matches!(s, SourceSpec::Graph(_)))
+                        .count()
+                        > 1
+                    {
+                        return Err(ItzmaError::InvalidQuery(
+                            "a request has at most one graph source",
+                        ));
+                    }
+                    graph.check()?;
+                    graph.check_schemas(&schema.attrs)?;
+                    schema.validate(&graph.vector)?;
+                    check_depth(graph.depth)?;
+                    check_threshold(graph.max_distance)?;
                 }
                 SourceSpec::Lookup(lookup) => {
                     let values: Vec<&str> = lookup.values.iter().map(String::as_str).collect();
@@ -1057,6 +1121,9 @@ pub enum SourceSpec {
     /// distance, exact. Block statistics of a format 3 segment skip what
     /// cannot beat the best found so far.
     GeoNearest(GeoNearestSource),
+    /// Records that mention what a bounded walk over edge records reaches,
+    /// ranked like a dense source.
+    Graph(super::graph::GraphSource),
 }
 
 impl SourceSpec {
@@ -1071,6 +1138,7 @@ impl SourceSpec {
             (Self::Similar(similar), Some(raw)) => {
                 similar.max_distance.is_some_and(|max| raw > max)
             }
+            (Self::Graph(graph), Some(raw)) => graph.max_distance.is_some_and(|max| raw > max),
             (Self::Sparse(sparse), Some(raw)) => sparse.min_score.is_some_and(|min| raw < min),
             _ => false,
         }
@@ -1085,6 +1153,7 @@ impl SourceSpec {
             Self::Named(named) => named.label.as_deref(),
             Self::Similar(similar) => similar.label.as_deref(),
             Self::GeoNearest(nearest) => nearest.label.as_deref(),
+            Self::Graph(graph) => graph.label.as_deref(),
         }
     }
 
@@ -1096,6 +1165,7 @@ impl SourceSpec {
             Self::Sparse(sparse) => sparse.max_bytes,
             Self::Named(named) => named.max_bytes,
             Self::Similar(similar) => similar.max_bytes,
+            Self::Graph(graph) => graph.max_bytes,
             Self::Lookup(_) | Self::GeoNearest(_) => None,
         }
     }
@@ -1109,6 +1179,7 @@ impl SourceSpec {
             Self::Named(named) => named.depth,
             Self::Similar(similar) => similar.depth,
             Self::GeoNearest(nearest) => nearest.depth,
+            Self::Graph(graph) => graph.depth,
         }
     }
 }
@@ -1788,6 +1859,10 @@ pub struct SearchResponse {
     /// namespace the parent records came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_snapshot: Option<Snapshot>,
+    /// With a graph source, the state of the edges namespace its walk read. A
+    /// request with several graph sources reports the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_snapshot: Option<Snapshot>,
     /// The positions (ascending) of the sources that stopped at their
     /// [`max_bytes`](DenseSource::max_bytes) and answered with what they had.
     /// A short or different answer from such a source is not an error, so
@@ -2017,6 +2092,7 @@ mod tests {
             rounds: 0,
             context: Vec::new(),
             parent_snapshot: None,
+            graph_snapshot: None,
             truncated_sources: Vec::new(),
             next: None,
             facets: Vec::new(),
@@ -2404,6 +2480,7 @@ mod tests {
         let response = SearchResponse {
             context: Vec::new(),
             parent_snapshot: None,
+            graph_snapshot: None,
             hits: vec![SearchHit {
                 id: "a".into(),
                 score: Some(-0.5),

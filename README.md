@@ -49,6 +49,7 @@ It is a library that runs in your process. Open a namespace, and S3 (or a local 
 - Similar items: the records nearest to one already stored.
 - Nearest-first geographic search: the eligible records closest to a point, exact.
 - Reranking: hand the best candidates and a table of named features to a model of your own, which can only reorder them.
+- Graph retrieval: walk one or two hops over edge records you keep as records, then return the chunks that mention what the walk reached.
 - Upserts and deletes go in batches, and many writers can send them at once. Idempotency keys are optional.
 - S3 (and anything else `object_store` supports), local disk and in-memory stores.
 - Compaction, garbage collection and manifest recovery.
@@ -484,6 +485,40 @@ order. On 200,000 points the median search read about 0.4 MB in 21 requests when
 ids led with a Morton code, and about 8.4 MB in 1,569 requests when they were
 hashes. There is no spatial index; the example `geo_sweep` runs the comparison.
 
+## Graph retrieval
+
+Similarity finds the chunks nearest a question, which are often all about the
+same entity. When the answer sits one or two links away (what a company's
+subsidiaries released, say), `SourceSpec::Graph` (`Graph` in Python,
+`SearchRequest::graph`) walks edges and then ranks the records they lead to.
+
+Edges are ordinary records in a namespace of their own: a dimension-1 vector of
+`[0.0]` under L2, indexed `src` and `dst` string attributes, a `rel` string and a
+`weight` number (the field names are options). The searched namespace holds
+chunks with an indexed `set<string>` attribute, `link`, naming the entities each
+one mentions. The source takes seeds, an entity list, `Nearest` (the entities
+namespace's records nearest the query vector) or `FromSource` (the entities named
+by another source's best hits, so a dense search can start the walk), up to 64.
+Each hop follows `Out`, `In` or `Both` edges, optionally of some relations only,
+and keeps the `fan_out` heaviest new entities (50 by default, at most 200;
+weight first, then id). A cut is listed in the response's `truncated_sources`.
+The chunks that name a visited entity are ranked by the query vector under the
+request's filter, and the source fuses, pages and takes a `diversity` like any
+other. Ranking by similarity alone lets the seed's own chunks fill the list, so
+a group cap on `diversity` is how neighbours reach the top.
+
+`EdgeSpec::filter` limits which edges a hop may cross, before the cut. A client
+that keeps every version of a fact as its own record can ask what was true at
+one time with a predicate over `since` and `until` attributes; itzma only indexes
+the edges, and the client rechecks what comes back.
+
+A hop reads edges with `lookup`, so its cost follows the edges it matches, not
+the size of the namespace. The walk reads the edges at their own state, named in
+`graph_snapshot`, and a cursor pages on it. The response and the trace never name
+an entity the walk skipped. An `exhaustive` request scans the edges and returns
+the same answer. The example `graph_cost` (dataset `graph-walk`) runs the
+comparison and writes what each way reads.
+
 ## Filtering
 
 Attribute fields are declared at create, each with a type: `Bool`, `Number`, `Text`, `TextSet` or `NumberSet`. Writes are checked against the schema: an undeclared field is `UnknownAttr`, a wrong type `AttrTypeMismatch`. `null` is allowed for any field.
@@ -696,6 +731,7 @@ A store counts as supported when it passes the conformance suite in `crates/itzm
 - A cursor works only while the namespace is unchanged, and names at most 10,000 positions.
 - An `Eligible` facet scans every eligible record's attributes on each search.
 - An exhaustive search of a similar source is not built yet.
+- A graph walk takes at most two hops, 64 seeds, 16 relation types and a fan-out of 200 per hop. Its cursor works only while the edges are unchanged, and it has no purge cascade: delete the edges as records.
 - A rerank window holds at most 1,000 candidates and is called again for each expansion round and cursor page. A model is a callback of yours: itzma does not ship one that learns.
 - One batch is one object, at most 64 MiB.
 - A payload is at most 1 MiB.

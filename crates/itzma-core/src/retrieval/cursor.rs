@@ -58,6 +58,10 @@ struct Body {
     b: Option<u32>,
     /// Id of the last hit returned.
     i: String,
+    /// The state of the edges namespace a graph source walked, as
+    /// (generation, seq), so a later page walks the same edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    e: Option<(u64, u64)>,
 }
 
 /// A walk's place, decoded and checked against the request.
@@ -81,6 +85,18 @@ pub(crate) fn request_digest(request: &SearchRequest) -> Result<String> {
     plain.trace = TraceLevel::Off;
     let mut bytes = serde_json::to_vec(&plain)
         .map_err(|_| ItzmaError::InvalidQuery("the request cannot be digested"))?;
+    // The namespaces of a graph source are handles, not JSON: a cursor made
+    // over one edge namespace must not page over another at the same state.
+    for source in &plain.sources {
+        if let super::SourceSpec::Graph(graph) = source {
+            for handle in [graph.edges.namespace.as_ref(), graph.entities.as_ref()] {
+                bytes.push(0);
+                if let Some(handle) = handle {
+                    bytes.extend_from_slice(handle.0.id().as_bytes());
+                }
+            }
+        }
+    }
     // The model is not in the JSON; a walk must not change it.
     if let Some(model) = plain.rerank.as_ref().and_then(|spec| spec.handle()) {
         bytes.extend_from_slice(model.name().as_bytes());
@@ -152,6 +168,13 @@ pub(crate) fn open(request: &SearchRequest) -> Result<Option<(Resume, SearchRequ
     inner.cursor = None;
     inner.top_k = depth;
     inner.skip = body.p;
+    if let Some((generation, seq)) = body.e {
+        for source in &mut inner.sources {
+            if let super::SourceSpec::Graph(graph) = source {
+                graph.edges_at = Some(Snapshot { generation, seq });
+            }
+        }
+    }
     let resume = Resume {
         positions: body.p,
         last: (body.b, body.i),
@@ -215,6 +238,7 @@ pub(crate) fn close(
         p: positions + request.top_k,
         b: end.score.map(f32::to_bits),
         i: end.id.clone(),
+        e: response.graph_snapshot.map(|s| (s.generation, s.seq)),
     }));
     Ok(())
 }
@@ -278,6 +302,7 @@ mod tests {
             p: positions,
             b: Some(1.5f32.to_bits()),
             i: "d-1".into(),
+            e: None,
         })
     }
 

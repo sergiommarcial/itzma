@@ -349,7 +349,156 @@ class GeoNearest:
         }
 
 
-Source = Dense | Sparse | Lookup | Named | Similar | GeoNearest
+class _Handled(Protocol):
+    """A ``Namespace`` or ``AsyncNamespace``."""
+
+    def _handle(self) -> Any: ...
+
+
+@dataclass(frozen=True)
+class EdgeSpec:
+    """Where a ``Graph`` source reads its edges ``namespace`` holds
+    one record per edge, with ``src`` and ``dst`` indexed string attributes, a
+    string ``rel`` and a number ``weight`` (named by the other fields). The
+    namespace is read at its own state, named in
+    ``SearchResponse.graph_snapshot``. ``filter`` (an expression over the edge
+    records' attributes) limits which edges the walk may cross: it is applied
+    to each edge a hop reads and before the ``fan_out`` cut, so the cut counts
+    only edges that pass. A client that keeps time in edge attributes asks a
+    historical question this way."""
+
+    namespace: _Handled
+    src: str = "src"
+    dst: str = "dst"
+    rel: str = "rel"
+    weight: str = "weight"
+    filter: Any = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if not hasattr(self.namespace, "_handle"):
+            raise InvalidInput("edges are read from a Namespace or AsyncNamespace")
+        wire: dict[str, Any] = {
+            "src": self.src,
+            "dst": self.dst,
+            "rel": self.rel,
+            "weight": self.weight,
+        }
+        if self.filter is not None:
+            wire["filter"] = self.filter.to_dict()
+        return wire
+
+
+@dataclass(frozen=True)
+class NearestSeeds:
+    """Start a ``Graph`` walk at the ``k`` entities of ``entities`` nearest the
+    source's ``vector`` (1 to 64; the default is 3)."""
+
+    entities: _Handled
+    k: int = 3
+
+
+@dataclass(frozen=True)
+class SeedsFromSource:
+    """Start a ``Graph`` walk at the entities named by the ``link`` attribute of
+    the best ``k`` hits (1 to 64; the default is 3) of another source of the
+    same request, given by its position in ``sources``. That source runs first,
+    and cannot be a ``Graph``."""
+
+    source: int
+    k: int = 3
+
+
+@dataclass(frozen=True)
+class Graph:
+    """The records that mention what a bounded walk over edge records reaches,
+    ranked against ``vector``. The walk starts at ``seeds`` (entity
+    ids, ``NearestSeeds`` or ``SeedsFromSource``), follows up to ``hops`` (1 or 2) hops of
+    ``edges`` in ``direction`` (``"out"``, ``"in"`` or ``"both"``), optionally
+    only the relation types in ``rel``, keeps the ``fan_out`` heaviest new
+    entities per hop (weight, then id; the cut is reported in
+    ``SearchResponse.truncated_sources``), and returns the records whose
+    ``link`` set attribute (an indexed ``set<string>``) names a visited entity.
+    The request's filter applies to those records, and its ``diversity`` is the
+    one place a group cap goes. A request has at most one ``Graph`` source. A
+    cursor pages it on the edges its first page read, and expires if they are
+    written to after that.
+    ``rerank``, ``nprobe``, ``depth``, ``max_distance``, ``label`` and
+    ``max_bytes`` are as for ``Dense``."""
+
+    seeds: Sequence[str] | NearestSeeds | SeedsFromSource
+    edges: EdgeSpec
+    vector: Any
+    link: str = "entities"
+    hops: int = 1
+    direction: Literal["out", "in", "both"] = "both"
+    rel: Sequence[str] | None = None
+    fan_out: int = 50
+    rerank: int | None = 4
+    nprobe: int | None = None
+    depth: int | None = None
+    max_distance: float | None = None
+    label: str | None = None
+    max_bytes: int | None = None
+
+    def _to_wire(self) -> dict[str, Any]:
+        if not isinstance(self.edges, EdgeSpec):
+            raise InvalidInput(f"edges is an EdgeSpec, got {type(self.edges).__name__}")
+        if isinstance(self.seeds, NearestSeeds):
+            seeds: dict[str, Any] = {"nearest": {"k": _index(self.seeds.k, "k")}}
+        elif isinstance(self.seeds, SeedsFromSource):
+            seeds = {
+                "from_source": {
+                    "source": _index(self.seeds.source, "source"),
+                    "k": _index(self.seeds.k, "k"),
+                }
+            }
+        elif isinstance(self.seeds, (str, bytes)) or not isinstance(self.seeds, Sequence):
+            raise InvalidInput("seeds is a list of entity ids, NearestSeeds or SeedsFromSource")
+        else:
+            seeds = {"ids": [str(seed) for seed in self.seeds]}
+        if self.direction not in ("out", "in", "both"):
+            raise InvalidInput('direction is "out", "in" or "both"')
+        wire: dict[str, Any] = {
+            "seeds": seeds,
+            "edges": self.edges._to_wire(),
+            "vector": _vector(self.vector),
+            "link": self.link,
+            "hops": _index(self.hops, "hops"),
+            "direction": self.direction,
+            "fan_out": _index(self.fan_out, "fan_out"),
+            "rerank": _int(self.rerank, "rerank"),
+            "nprobe": _int(self.nprobe, "nprobe"),
+            "depth": _int(self.depth, "depth"),
+            "max_distance": _optional_finite(self.max_distance, "max_distance"),
+            **_named(self.label, self.max_bytes),
+        }
+        if self.rel is not None:
+            if isinstance(self.rel, str):
+                raise InvalidInput("rel takes a list of relation types, not one string")
+            wire["rel"] = [str(rel) for rel in self.rel]
+        return {"graph": wire}
+
+    def _handles(self) -> tuple[Any, Any | None]:
+        """The bridge handles of the edges and, for nearest seeds, the entities."""
+        entities = self.seeds.entities if isinstance(self.seeds, NearestSeeds) else None
+        if entities is not None and not hasattr(entities, "_handle"):
+            raise InvalidInput("nearest seeds read a Namespace or AsyncNamespace")
+        return (
+            self.edges.namespace._handle(),
+            None if entities is None else entities._handle(),
+        )
+
+
+Source = Dense | Sparse | Lookup | Named | Similar | GeoNearest | Graph
+_SOURCES = (Dense, Sparse, Lookup, Named, Similar, GeoNearest, Graph)
+
+
+def graph_handles(sources: Source | Sequence[Source]) -> tuple[Any, Any | None] | None:
+    """The namespaces the request's graph source reads, for the bridge call."""
+    graphs = [source for source in _sources(sources) if isinstance(source, Graph)]
+    if len(graphs) > 1:
+        raise InvalidInput("a request has at most one Graph source")
+    return graphs[0]._handles() if graphs else None
 
 
 @dataclass(frozen=True)
@@ -909,7 +1058,8 @@ class RerankReport:
 @dataclass(frozen=True)
 class SearchResponse:
     """The hits, their snapshot and, when asked for, the ``trace`` as the core
-    reports it."""
+    reports it. A ``Graph`` source also gives ``graph_snapshot``, the state of
+    the edges namespace its walk read."""
 
     hits: list[SearchHit]
     snapshot: Snapshot
@@ -924,6 +1074,7 @@ class SearchResponse:
     next: str | None = None
     facets: list[FacetResult] = field(default_factory=list)
     rerank: RerankReport | None = None
+    graph_snapshot: Snapshot | None = None
 
     @staticmethod
     def _from_json(text: str) -> SearchResponse:
@@ -970,24 +1121,29 @@ class SearchResponse:
             next=raw.get("next"),
             facets=[FacetResult._from(facet) for facet in raw.get("facets", [])],
             rerank=None if raw.get("rerank") is None else RerankReport(**raw["rerank"]),
+            graph_snapshot=(
+                None
+                if raw.get("graph_snapshot") is None
+                else Snapshot(raw["graph_snapshot"]["generation"], raw["graph_snapshot"]["seq"])
+            ),
         )
 
 
 def _sources(sources: Source | Sequence[Source]) -> list[Source]:
-    if isinstance(sources, (Dense, Sparse, Lookup, Named, Similar, GeoNearest)):
+    if isinstance(sources, _SOURCES):
         return [sources]
     if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
         raise InvalidInput(
-            "search takes a Dense, Sparse, Lookup, Named, Similar or GeoNearest source, "
+            "search takes a Dense, Sparse, Lookup, Named, Similar, GeoNearest or Graph source, "
             "or a list of them"
         )
     listed = list(sources)
     if not listed:
         raise InvalidInput("search needs at least one source")
     for source in listed:
-        if not isinstance(source, (Dense, Sparse, Lookup, Named, Similar, GeoNearest)):
+        if not isinstance(source, _SOURCES):
             raise InvalidInput(
-                "a source is a Dense, Sparse, Lookup, Named, Similar or GeoNearest, "
+                "a source is a Dense, Sparse, Lookup, Named, Similar, GeoNearest or Graph, "
                 f"got {type(source).__name__}"
             )
     return listed
@@ -1189,10 +1345,11 @@ MAX_BATCH = 256
 
 def batch_json(
     queries: Sequence[SearchQuery], loop: asyncio.AbstractEventLoop | None = None
-) -> tuple[list[str], list[Any] | None, dict[int, ItzmaError]]:
+) -> tuple[list[str], list[Any] | None, list[Any] | None, dict[int, ItzmaError]]:
     """The request JSON of each query that can be built, the model handle of each
     (``None`` for one that does not rerank, the whole list ``None`` when no
-    member does; ``loop`` runs an ``async def rerank``) and the error of each
+    member does; ``loop`` runs an ``async def rerank``), the graph namespaces of
+    each (the same, for members with a ``Graph`` source) and the error of each
     query that cannot be built, by position. A query that fails its own checks is
     that slot's answer; the others still run. An empty or oversized batch, or a
     member that is not a ``SearchQuery``, raises."""
@@ -1207,16 +1364,24 @@ def batch_json(
             raise InvalidInput(f"a batch member is a SearchQuery, got {type(query).__name__}")
     built: list[str] = []
     handles: list[Any] = []
+    graphs: list[Any] = []
     errors: dict[int, ItzmaError] = {}
     for at, query in enumerate(queries):
         try:
             text, handle = query._to_json(), _rerank_handle(query.rerank, loop)
+            graph = graph_handles(query.sources)
         except ItzmaError as error:
             errors[at] = error
         else:
             built.append(text)
             handles.append(handle)
-    return built, (handles if any(h is not None for h in handles) else None), errors
+            graphs.append(graph)
+    return (
+        built,
+        (handles if any(h is not None for h in handles) else None),
+        (graphs if any(g is not None for g in graphs) else None),
+        errors,
+    )
 
 
 def batch_results(
