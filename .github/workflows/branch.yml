@@ -1,9 +1,9 @@
 name: Branch
 
-# A quick check on every push to a work branch: formatting, then the
-# workspace's tests minus the Python bridge (its test binary needs libpython;
-# the full CI on the pull request covers it). Tests that need a storage
-# emulator skip themselves here, since no endpoint is set.
+# A quick check on every push to a work branch: formatting, then the default
+# members' tests. The Python bridge and the store adapters are left to the full
+# CI on the pull request. Tests that need a storage emulator skip themselves
+# here, since no endpoint is set.
 #
 # The lock is resolved first and the tests run on it, so a branch that adds a
 # dependency gets a full run and the resolved Cargo.lock as an artifact to
@@ -48,11 +48,13 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt
-      # Restores main's cache; a work branch never writes one, so it cannot
-      # push main's out of the repository's 10 GB cache budget.
+      # Restores the cache CI's test job saves on main (hence its shared-key);
+      # a work branch never writes one, so it cannot push main's out of the
+      # repository's 10 GB cache budget.
       - if: steps.pr.outputs.open == '0'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: tests
           save-if: false
       - if: steps.pr.outputs.open == '0'
         name: resolve Cargo.lock
@@ -60,7 +62,7 @@ jobs:
       - if: steps.pr.outputs.open == '0'
         run: cargo fmt --all --check
       - if: steps.pr.outputs.open == '0'
-        run: cargo test --workspace --exclude itzma-python
+        run: cargo test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.pr.outputs.open == '0'
         with:

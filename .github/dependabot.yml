@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       cargo:
         update-types: [minor, patch]
@@ -11,7 +11,7 @@ updates:
   - package-ecosystem: uv
     directory: /py-itzma
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       python:
         update-types: [minor, patch]
@@ -19,7 +19,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]
