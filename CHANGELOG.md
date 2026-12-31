@@ -12,6 +12,10 @@ that section into the version's notes.
 
 ## [0.8.0] - 2026-12-24
 
+### Changed
+
+- The crates, the Python package and their READMEs link to https://itzma.dev.
+
 ### Added
 
 - Graph retrieval. `SourceSpec::Graph` (`Graph(...)` in Python) walks one or

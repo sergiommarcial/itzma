@@ -2,6 +2,8 @@
 
 An [`object_store::ObjectStore`](https://docs.rs/object_store) over Amazon's official S3 SDK, for [itzma](https://github.com/sergiommarcial/itzma) or anything else that takes an `ObjectStore`.
 
+Documentation and guides are at [itzma.dev](https://itzma.dev).
+
 ```rust,ignore
 use itzma_store_aws::{S3Options, S3Store};
 

@@ -24,6 +24,7 @@ default-members = [
 version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+homepage = "https://itzma.dev"
 repository = "https://github.com/sergiommarcial/itzma"
 # 1.87, not object_store's declared 1.85: yoke-derive (via url and icu) uses
 # str::from_utf8, stable in 1.87, but declares no rust-version of its own.

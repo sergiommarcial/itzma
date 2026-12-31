@@ -17,6 +17,8 @@ Itzma is vector retrieval on top of object storage, written in Rust, with Python
 
 It is a library that runs in your process. Open a namespace, and S3 (or a local directory, or memory) holds the data.
 
+Documentation and guides are at [itzma.dev](https://itzma.dev).
+
 - [What it does](#what-it-does)
 - [Quick start](#quick-start)
 - [Concepts](#concepts)

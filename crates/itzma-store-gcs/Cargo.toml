@@ -7,6 +7,7 @@ edition.workspace = true
 rust-version = "1.91"
 description = "An object_store::ObjectStore over Google's official Cloud Storage SDK"
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["object-storage", "gcs", "google-cloud", "object-store", "itzma"]

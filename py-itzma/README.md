@@ -2,6 +2,8 @@
 
 Python bindings for [Itzma](https://github.com/sergiommarcial/itzma#readme), vector search with an object store as the only durable state. Itzma runs inside your process: open a namespace once and keep the handle warm in memory, while S3, GCS, Azure or a local directory holds the data.
 
+Documentation and guides are at [itzma.dev](https://itzma.dev).
+
 ## Install
 
 ```sh

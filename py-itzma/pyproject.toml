@@ -26,6 +26,8 @@ classifiers = [
 ]
 
 [project.urls]
+Homepage = "https://itzma.dev"
+Documentation = "https://itzma.dev/docs/"
 Repository = "https://github.com/sergiommarcial/itzma"
 Changelog = "https://github.com/sergiommarcial/itzma/blob/main/CHANGELOG.md"
 
