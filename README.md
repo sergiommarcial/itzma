@@ -717,7 +717,7 @@ Three crates in this repository wrap the vendors' own Rust SDKs as an `ObjectSto
 Without options, GCS uses Google's default credentials (Workload Identity on GKE and Cloud Run), Azure a managed identity, and S3 the AWS SDK's default chain. Put-if-absent and the manifest's conditional update map to each service's own condition (GCS generations, Azure and S3 ETags), so a lost race is always reported as one. They are released with `itzma-core`, at the same version:
 
 ```toml
-itzma-store-gcs = "0.2"
+itzma-store-gcs = "0.8"
 ```
 
 Every write through the S3 and Azure adapters carries a checksum of its body, so the service refuses one that was damaged on the way. S3 gets a SHA-256 with each PUT and each multipart part (and `complete` lists them); Azure gets a Content-MD5 with each Put Blob and each staged block. The check costs one hash of the body on your side and no request. With a custom endpoint the S3 SDK sends checksums only when an operation requires one, which is why the adapter computes it itself.

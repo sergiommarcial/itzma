@@ -8,7 +8,7 @@ Turn on the `conformance` feature in a dev-dependency and expand the macro once 
 
 ```toml
 [dev-dependencies]
-itzma-store = { version = "0.1", features = ["conformance"] }
+itzma-store = { version = "0.8", features = ["conformance"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
