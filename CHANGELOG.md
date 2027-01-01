@@ -10,6 +10,24 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Changed
+
+- The source of `itzma-core` is laid out by domain: `domain/`, one directory
+  per context, `application/` and `infrastructure/`. Diagrams of the contexts,
+  recurring patterns and a glossary are in [docs/](docs/diagrams/README.md).
+
+### Added
+
+- A few items can now also be reached through the module that owns them:
+  `retrieval::filter`, `retrieval::scan`, `document::columns`,
+  `document::layer`, and `IndexSparseOptions`, `IndexSparseReport` and
+  `SparseQueryOptions` under `sparse`.
+
+### Compatibility
+
+- Every earlier public path still works. On-disk formats and the Python API
+  are unchanged.
+
 ## [0.8.0] - 2026-12-24
 
 ### Changed
