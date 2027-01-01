@@ -1,5 +1,13 @@
 //! The data model: documents, WAL operations, and the per-namespace schema.
 
+pub mod attrs;
+pub(crate) mod columnar;
+pub mod columns;
+pub mod geo;
+pub mod layer;
+pub mod payload;
+pub mod predicate;
+
 use std::collections::BTreeMap;
 
 use bytes::Bytes;

@@ -9,9 +9,9 @@ use std::ops::Range;
 
 use serde_json::Value;
 
-use super::trace::{BatchRecord, DropReason, Recorder, RowRecord, SourceStop};
 use crate::error::Result;
 use crate::predicate::Predicate;
+use crate::retrieval::trace::{BatchRecord, DropReason, Recorder, RowRecord, SourceStop};
 use crate::segment::RangedSegment;
 
 /// One resolved row with its exact distance (lower is closer).

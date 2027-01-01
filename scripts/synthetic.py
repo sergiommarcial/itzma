@@ -1620,7 +1620,7 @@ REGISTRY: tuple[Dataset, ...] = (
         name="hnsw-resume",
         since="0.3.1",
         summary="A widening HNSW query resumes its walk instead of starting a fresh search",
-        test_only="same rows as a fresh search, speedup not measured; unit tests in `src/index/hnsw.rs`",
+        test_only="same rows as a fresh search, speedup not measured; unit tests in `src/domain/dense/index/hnsw.rs`",
     ),
     Dataset(
         name="attr-indexes",

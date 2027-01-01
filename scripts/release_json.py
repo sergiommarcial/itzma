@@ -20,11 +20,11 @@ import synthetic
 
 # Where each format level lives, and the constant that holds it.
 FORMATS = {
-    "manifest": ("crates/itzma-core/src/manifest.rs", "FORMAT_VERSION"),
-    "schema": ("crates/itzma-core/src/schema_object.rs", "FORMAT_VERSION"),
-    "wal": ("crates/itzma-core/src/wal.rs", "FORMAT_VERSION"),
-    "segment": ("crates/itzma-core/src/segment.rs", "FORMAT_VERSION"),
-    "segment_default": ("crates/itzma-core/src/segment.rs", "DEFAULT_FORMAT"),
+    "manifest": ("crates/itzma-core/src/domain/durability/manifest.rs", "FORMAT_VERSION"),
+    "schema": ("crates/itzma-core/src/domain/durability/schema_object.rs", "FORMAT_VERSION"),
+    "wal": ("crates/itzma-core/src/domain/durability/wal.rs", "FORMAT_VERSION"),
+    "segment": ("crates/itzma-core/src/domain/storage/segment.rs", "FORMAT_VERSION"),
+    "segment_default": ("crates/itzma-core/src/domain/storage/segment.rs", "DEFAULT_FORMAT"),
 }
 
 

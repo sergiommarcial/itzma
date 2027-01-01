@@ -160,7 +160,7 @@ pub(crate) struct GetOpen<'a> {
 /// Live segments already opened by this attempt.
 type OpenedMap<'a> = BTreeMap<String, RangedSegment<'a>>;
 
-pub(super) async fn open_one<'a>(
+pub(crate) async fn open_one<'a>(
     open: &GetOpen<'a>,
     segment: String,
 ) -> Result<(String, RangedSegment<'a>)> {

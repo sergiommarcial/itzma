@@ -1,7 +1,7 @@
 //! The exhaustive reference for a graph walk.
 //!
 //! The engine reads a hop with two `lookup` calls and cuts it with
-//! [`next_frontier`](super::graph::next_frontier). This walk reads the same
+//! [`next_frontier`](super::next_frontier). This walk reads the same
 //! hop with a paged `filter` over the edge namespace (every row that touches
 //! the frontier, the scan merge and no attribute shortcut a bug could share)
 //! and cuts it with arithmetic of its own, so a disagreement between the two
@@ -16,11 +16,11 @@ use object_store::ObjectStore;
 use crate::budget::ReadBudget;
 use crate::error::Result;
 use crate::filter::FilterOptions;
+use crate::graph::Walked;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::namespace::{Namespace, SharedTail};
 use crate::predicate::Predicate;
-use crate::retrieval::graph::Walked;
 use crate::retrieval::{Direction, GraphSource, Snapshot};
 
 /// Rows a page of the scan asks for.

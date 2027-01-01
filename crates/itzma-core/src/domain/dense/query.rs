@@ -39,6 +39,7 @@ use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::attr_index;
+use crate::attribute::eligible::{self, Ranked, Walk};
 use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
@@ -51,7 +52,6 @@ use crate::index::{self, Algorithm, Candidate, Probe};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::predicate::Predicate;
-use crate::retrieval::eligible::{self, Ranked, Walk};
 use crate::retrieval::trace::{
     BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
 };

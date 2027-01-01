@@ -9,6 +9,8 @@
 //! There is no adjacency-set fast path. An exhaustive request walks the edges
 //! with `filter` instead, in `graph_scan`.
 
+pub(crate) mod graph_scan;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -257,7 +259,7 @@ pub struct GraphSource {
     #[serde(skip)]
     pub entities: Option<GraphHandle>,
     /// The vector the returned records are ranked against, as for
-    /// [`DenseSource::vector`](super::DenseSource::vector). Also what
+    /// [`DenseSource::vector`](crate::retrieval::DenseSource::vector). Also what
     /// [`Seeds::Nearest`] searches by.
     pub vector: Vec<f32>,
     /// The `set<string>` attribute of the searched records that names the
@@ -277,22 +279,22 @@ pub struct GraphSource {
     /// response's `truncated_sources`.
     #[serde(default = "default_fan_out")]
     pub fan_out: usize,
-    /// As [`DenseSource::rerank`](super::DenseSource::rerank).
+    /// As [`DenseSource::rerank`](crate::retrieval::DenseSource::rerank).
     #[serde(default = "default_rerank")]
     pub rerank: Option<usize>,
-    /// As [`DenseSource::nprobe`](super::DenseSource::nprobe).
+    /// As [`DenseSource::nprobe`](crate::retrieval::DenseSource::nprobe).
     #[serde(default)]
     pub nprobe: Option<usize>,
-    /// As [`DenseSource::depth`](super::DenseSource::depth).
+    /// As [`DenseSource::depth`](crate::retrieval::DenseSource::depth).
     #[serde(default)]
     pub depth: Option<usize>,
-    /// As [`DenseSource::max_distance`](super::DenseSource::max_distance).
+    /// As [`DenseSource::max_distance`](crate::retrieval::DenseSource::max_distance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_distance: Option<f32>,
-    /// As [`DenseSource::label`](super::DenseSource::label).
+    /// As [`DenseSource::label`](crate::retrieval::DenseSource::label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// As [`DenseSource::max_bytes`](super::DenseSource::max_bytes).
+    /// As [`DenseSource::max_bytes`](crate::retrieval::DenseSource::max_bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
     /// The state of the edges namespace to walk, set only by a cursor page so
@@ -523,7 +525,7 @@ impl GraphSource {
         if let Some(handle) = &self.edges.namespace {
             let attrs = &handle.0.schema().attrs;
             for field in [&self.edges.src, &self.edges.dst] {
-                super::get::check_lookup(attrs, field, &[])?;
+                crate::retrieval::get::check_lookup(attrs, field, &[])?;
             }
             match attrs.get(&self.edges.rel) {
                 Some(AttrType::Text) => {}

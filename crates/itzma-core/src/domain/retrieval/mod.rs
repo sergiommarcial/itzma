@@ -5,22 +5,25 @@ mod boost;
 pub(crate) mod context;
 pub(crate) mod cursor;
 pub(crate) mod diversity;
-pub(crate) mod eligible;
 pub(crate) mod exhaustive;
 pub(crate) mod facet;
+pub mod filter;
 pub(crate) mod finish;
 pub(crate) mod fuse;
 pub(crate) mod get;
-pub(crate) mod graph;
-mod graph_scan;
 pub(crate) mod linear;
-pub(crate) mod nearest;
 pub(crate) mod rank;
 mod request;
 pub(crate) mod rerank;
+pub mod scan;
 pub(crate) mod tally_store;
 pub(crate) mod trace;
+pub(crate) mod view;
 
+pub use crate::graph::{
+    DEFAULT_FAN_OUT, DEFAULT_NEAREST_SEEDS, Direction, EdgeSpec, GraphHandle, GraphSource,
+    MAX_FAN_OUT, MAX_HOPS, MAX_RELATIONS, MAX_SEEDS, Seeds,
+};
 pub use batch::MAX_BATCH;
 pub use boost::{
     BaseExplain, BaseScore, Boost, Contribution, ContributionInput, Decay, Explanation, MAX_BOOSTS,
@@ -37,10 +40,6 @@ pub use diversity::{
 };
 pub use facet::{FacetCount, FacetResult, FacetScope, FacetSpec, MAX_FACET_LIMIT, MAX_FACETS};
 pub use get::{GetOptions, GetResult, LookupOptions, MAX_GET_IDS, MAX_LOOKUP_VALUES, Record};
-pub use graph::{
-    DEFAULT_FAN_OUT, DEFAULT_NEAREST_SEEDS, Direction, EdgeSpec, GraphHandle, GraphSource,
-    MAX_FAN_OUT, MAX_HOPS, MAX_RELATIONS, MAX_SEEDS, Seeds,
-};
 pub use linear::{LinearReranker, MissingRule};
 pub use request::{
     DEFAULT_RRF_K, DEFAULT_SOURCE_DEPTH_FACTOR, DEFAULT_SOURCE_DEPTH_MIN, DEFAULT_TRACE_IDS,

@@ -1855,7 +1855,7 @@ mod tests {
 
     /// `compressible()` as a build with `zstd` 0.13.3 wrote it. Buckets hold WAL
     /// objects like this, so every later `zstd` must still read them.
-    const ZSTD_0_13_WAL: &[u8] = include_bytes!("../tests/fixtures/wal_zstd_0_13.bin");
+    const ZSTD_0_13_WAL: &[u8] = include_bytes!("../../../tests/fixtures/wal_zstd_0_13.bin");
 
     #[test]
     fn a_wal_object_from_zstd_0_13_still_decodes() {

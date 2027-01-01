@@ -18,6 +18,10 @@
 //! id order [`crate::layer::Layer::sorted_docs`] both objects are built from.
 //! A row with no sparse vector has `term_count` 0 and no bytes of its own.
 
+pub(crate) mod index;
+pub mod indexer;
+pub(crate) mod query;
+
 use bytes::Bytes;
 #[cfg(test)]
 use bytes::BytesMut;

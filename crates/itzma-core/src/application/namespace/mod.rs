@@ -3731,10 +3731,7 @@ impl Namespace {
         budget: &ReadBudget,
         (traced, scan): (bool, bool),
         given: Option<&[String]>,
-    ) -> Result<(
-        crate::retrieval::graph::Walked,
-        crate::retrieval::GraphTrace,
-    )> {
+    ) -> Result<(crate::graph::Walked, crate::retrieval::GraphTrace)> {
         use crate::retrieval::Seeds;
         let Some(edges) = graph.edges.namespace.as_ref() else {
             return Err(ItzmaError::InvalidQuery(
@@ -3799,7 +3796,7 @@ impl Namespace {
         budget: &ReadBudget,
         counted: Option<&Counted>,
         scan: bool,
-    ) -> Result<crate::retrieval::graph::Walked> {
+    ) -> Result<crate::graph::Walked> {
         let store: &dyn ObjectStore = counted.map_or(&*self.query_store, |c| &*c.store);
         let mut plan = self.views.plan(&self.reader(budget)).await?;
         let mut attempts = 1;
@@ -3855,7 +3852,7 @@ impl Namespace {
         tail: &SharedTail<F>,
         budget: &ReadBudget,
         (store, scan): (&dyn ObjectStore, bool),
-    ) -> Result<crate::retrieval::graph::Walked>
+    ) -> Result<crate::graph::Walked>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Arc<Layer>>>,
@@ -3865,8 +3862,8 @@ impl Namespace {
                 .scan_walk(graph, seeds, manifest, tail, budget, store)
                 .await;
         }
+        use crate::graph::{EdgeRow, Walked, next_frontier};
         use crate::retrieval::Direction;
-        use crate::retrieval::graph::{EdgeRow, Walked, next_frontier};
         let spec = &graph.edges;
         let options = GetOptions::default().attrs(scan::AttrColumns::All);
         let decoded = self.decoded();
@@ -3987,13 +3984,13 @@ impl Namespace {
             decoded: decoded.as_ref(),
             options: &options,
         };
-        let query = crate::retrieval::nearest::Query {
+        let query = crate::attribute::nearest::Query {
             field: &nearest.field,
             origin: nearest.origin,
             depth,
             filter: request.filter.as_ref(),
         };
-        let outcome = crate::retrieval::nearest::run(&open, read.manifest, tail, &query).await?;
+        let outcome = crate::attribute::nearest::run(&open, read.manifest, tail, &query).await?;
         if let Some(recorder) = read.recorder {
             recorder.begin(
                 vec![crate::retrieval::SourceLabel::Nearest {
@@ -4298,7 +4295,7 @@ impl Namespace {
 
     /// A graph source as an exhaustive search answers it: the seeds by an
     /// exact scan, the walk by `filter` scans of the edges with arithmetic of
-    /// its own (`retrieval::graph_scan`), and every record naming a reached
+    /// its own (`graph::graph_scan`), and every record naming a reached
     /// entity scored with no index. The reference the engine is checked
     /// against.
     #[allow(clippy::too_many_arguments)]
@@ -5058,7 +5055,7 @@ fn seeds_from_list(request: &SearchRequest, at: usize, list: Option<&SourceList>
     let crate::retrieval::Seeds::FromSource { k, .. } = &graph.seeds else {
         return Vec::new();
     };
-    crate::retrieval::graph::seeds_in(
+    crate::graph::seeds_in(
         list.hits.iter().take(*k).map(|hit| hit.attrs.as_ref()),
         &graph.link,
     )
@@ -5068,7 +5065,7 @@ fn seeds_from_list(request: &SearchRequest, at: usize, list: Option<&SourceList>
 fn reached_filter(
     request: &SearchRequest,
     graph: &crate::retrieval::GraphSource,
-    walked: &crate::retrieval::graph::Walked,
+    walked: &crate::graph::Walked,
 ) -> Predicate {
     let reached = Predicate::ContainsAny {
         field: graph.link.clone(),
@@ -5094,7 +5091,7 @@ struct WalkMemo(Mutex<Option<MemoWalk>>);
 /// the walk found from them.
 type MemoWalk = (
     Option<Vec<String>>,
-    crate::retrieval::graph::Walked,
+    crate::graph::Walked,
     crate::retrieval::GraphTrace,
 );
 

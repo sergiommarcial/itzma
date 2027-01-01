@@ -26,13 +26,13 @@ CHANGELOG = """# Changelog
 """
 
 SOURCES = {
-    "crates/itzma-core/src/manifest.rs": "pub const FORMAT_VERSION: u32 = 1;\n",
-    "crates/itzma-core/src/schema_object.rs": "pub const FORMAT_VERSION: u32 = 2;\n",
-    "crates/itzma-core/src/wal.rs": (
+    "crates/itzma-core/src/domain/durability/manifest.rs": "pub const FORMAT_VERSION: u32 = 1;\n",
+    "crates/itzma-core/src/domain/durability/schema_object.rs": "pub const FORMAT_VERSION: u32 = 2;\n",
+    "crates/itzma-core/src/domain/durability/wal.rs": (
         "pub const FORMAT_VERSION: u32 = SPARSE_FORMAT_VERSION;\n"
         "pub const SPARSE_FORMAT_VERSION: u32 = 5;\n"
     ),
-    "crates/itzma-core/src/segment.rs": (
+    "crates/itzma-core/src/domain/storage/segment.rs": (
         "pub const FORMAT_VERSION: u32 = 3;\npub const DEFAULT_FORMAT: u32 = 2;\n"
     ),
 }
@@ -58,7 +58,7 @@ def test_formats_are_read_from_the_sources_and_aliases_resolve(repo: Path) -> No
 
 
 def test_a_missing_constant_is_refused(repo: Path) -> None:
-    (repo / "crates/itzma-core/src/manifest.rs").write_text("")
+    (repo / "crates/itzma-core/src/domain/durability/manifest.rs").write_text("")
     with pytest.raises(release_json.ReleaseJsonError, match="manifest"):
         release_json.formats(repo)
 

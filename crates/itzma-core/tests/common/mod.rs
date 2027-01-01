@@ -399,7 +399,7 @@ pub async fn assert_consistent(
 }
 
 /// Check every index the manifest names against its segment. The prefix is read
-/// by hand here (see `src/index.rs` for the layout), so this is a second reading
+/// by hand here (see `src/domain/dense/index.rs` for the layout), so this is a second reading
 /// of the format and not the decoder checking itself.
 async fn check_indexes(store: &Arc<dyn ObjectStore>, dim: usize, manifest: &itzma_core::Manifest) {
     for (id, entry) in &manifest.indexes {

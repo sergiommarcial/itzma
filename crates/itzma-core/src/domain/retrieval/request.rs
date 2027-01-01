@@ -235,7 +235,7 @@ impl SearchRequest {
     /// A search for the `top_k` records that mention what a bounded walk over
     /// edge records reaches, ranked against the source's vector.
     #[must_use]
-    pub fn graph(source: super::graph::GraphSource, top_k: usize) -> Self {
+    pub fn graph(source: crate::graph::GraphSource, top_k: usize) -> Self {
         Self::with_source(SourceSpec::Graph(source), top_k)
     }
 
@@ -1123,7 +1123,7 @@ pub enum SourceSpec {
     GeoNearest(GeoNearestSource),
     /// Records that mention what a bounded walk over edge records reaches,
     /// ranked like a dense source.
-    Graph(super::graph::GraphSource),
+    Graph(crate::graph::GraphSource),
 }
 
 impl SourceSpec {
