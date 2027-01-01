@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::geo::GeoPoint;
-use crate::predicate::Predicate;
+use crate::document::geo_point::GeoPoint;
+use crate::document::predicate::Predicate;
 
 /// The most boosts one search takes.
 pub const MAX_BOOSTS: usize = 16;

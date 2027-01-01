@@ -13,8 +13,8 @@ use super::{AttrColumns, ScanBatch};
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::document::SparseVector;
+use crate::document::predicate::Predicate;
 use crate::error::{ItzmaError, Result};
-use crate::predicate::Predicate;
 use crate::segment::Matrix;
 
 /// The most winners drawn from the merge between two renewals of the read

@@ -7,8 +7,8 @@
 
 use std::sync::Mutex;
 
-use super::Predicate;
 use crate::columnar::Bitmap;
+use crate::document::predicate::Predicate;
 use crate::segment::ColumnBlock;
 
 /// What one conjunct has done so far.
@@ -134,7 +134,7 @@ mod tests {
 
     use super::super::block::tests::{Rng, predicate, row, schema, words};
     use super::*;
-    use crate::predicate::Compare;
+    use crate::document::predicate::Compare;
     use crate::segment::fields_of;
 
     fn permutations(n: usize) -> Vec<Vec<usize>> {

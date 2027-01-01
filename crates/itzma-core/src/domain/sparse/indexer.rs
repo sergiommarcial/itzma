@@ -9,13 +9,13 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
+use super::index as sparse_index;
 use crate::budget::ReadBudget;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
 use crate::manifest::{self, SparseIndexEntry};
 use crate::segment;
 use crate::sparse;
-use crate::sparse_index;
 
 /// Settings for [`Namespace::index_sparse`](crate::Namespace::index_sparse).
 ///

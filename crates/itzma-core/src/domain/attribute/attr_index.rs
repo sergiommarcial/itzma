@@ -30,8 +30,8 @@ use bytes::{Bytes, BytesMut};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 
-use crate::attrs::AttrType;
 use crate::budget::ReadBudget;
+use crate::document::attrs::AttrType;
 use crate::error::{ItzmaError, Result};
 
 const MAGIC: [u8; 4] = *b"ITZT";
@@ -70,7 +70,7 @@ pub(crate) fn attr_index_path(namespace: &str, id: &str, generation: u32) -> Pat
 }
 
 /// The generation in an `attr-idx-<n>.bin` name, or `None` for anything else
-/// (mirrors `crate::sparse_index::generation_of`).
+/// (mirrors the sparse index's `generation_of`).
 pub(crate) fn generation_of(file_name: &str) -> Option<u32> {
     let digits = file_name
         .strip_prefix(OBJECT_PREFIX)?
@@ -232,7 +232,7 @@ pub(crate) fn build(rows: u32, fields: &BTreeMap<String, FieldBuild>) -> Bytes {
 }
 
 /// A cursor over the object's bytes, bounds-checked, raising
-/// `CorruptAttrIndex` (mirrors `sparse_index::Reader`).
+/// `CorruptAttrIndex` (mirrors `the sparse index's `Reader``).
 struct Reader<'a> {
     path: &'a str,
     buf: &'a [u8],
@@ -461,7 +461,7 @@ pub(crate) fn open_bytes_for_check(path: &str, bytes: &[u8], rows: u64) -> Resul
 }
 
 /// How many bytes the first request asks for — enough for most segments'
-/// whole object in one round trip (mirrors `sparse_index::HEAD_GUESS`).
+/// whole object in one round trip (mirrors `the sparse index's `HEAD_GUESS``).
 const HEAD_GUESS: u64 = 64 * 1024;
 
 /// One charged `GET` of `range`.
@@ -522,7 +522,7 @@ pub(crate) async fn open(
 
 use std::collections::BTreeSet;
 
-use crate::predicate::{AttrValue, Compare, Predicate, TextCompare};
+use crate::document::predicate::{AttrValue, Compare, Predicate, TextCompare};
 
 fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     let a: BTreeSet<u32> = a.iter().copied().collect();
@@ -964,7 +964,7 @@ mod tests {
         );
     }
 
-    use crate::predicate::{AttrValue, Compare, Predicate, TextCompare};
+    use crate::document::predicate::{AttrValue, Compare, Predicate, TextCompare};
 
     fn index_with(fields: BTreeMap<String, FieldBuild>) -> AttrIndex {
         let bytes = build(10, &fields);

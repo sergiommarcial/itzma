@@ -6,6 +6,7 @@
 //! The bytes are the ones `encode_as` always wrote: the equality
 //! test below compares them with the encoders this one replaced.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,148 +16,14 @@ use super::columns::{ColumnBlock, Fields, fields_of, tag};
 use super::v2::{BLOCK_ROWS, END_MAGIC, HEADER_LEN};
 use super::zone::{encode_empty_zone, encode_zone};
 use super::{MAGIC, too_long};
-use crate::attrs::AttrSchema;
 use crate::bloom::Bloom;
-use crate::document::SparseVector;
+use crate::buffer::{Body, Chunks, Spill};
+use crate::document::attrs::AttrSchema;
+#[cfg(test)]
+use crate::document::section::Slot;
+use crate::document::section::{RowExtras, Section, SectionWriter};
+use crate::document::{SparseVector, VectorField};
 use crate::error::{ItzmaError, Result};
-use crate::named::NamedWriter;
-use crate::payload::PayloadWriter;
-use crate::put::{Body, Spill, SpillFile};
-use crate::sparse::SparseWriter;
-
-/// Most bytes one chunk of a section holds before the next one starts. A
-/// chunk can pass it by the one row or block that crossed it.
-pub(crate) const SECTION_CHUNK: usize = 8 * 1024 * 1024;
-
-/// One section of an object being written: sealed chunks and an open tail.
-/// Given a [`Spill`], sealed chunks go to a spill file instead of staying in
-/// memory; a failed spill write is kept and returned by
-/// [`into_body`](Self::into_body).
-#[derive(Default)]
-pub(crate) struct Chunks {
-    done: Vec<Sealed>,
-    open: Vec<u8>,
-    len: u64,
-    spill: Option<Spill>,
-    file: Option<Arc<SpillFile>>,
-    failed: Option<ItzmaError>,
-}
-
-enum Sealed {
-    Memory(Bytes),
-    Spilled { offset: u64, len: u64 },
-}
-
-impl Chunks {
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
-        self.open.extend_from_slice(bytes);
-        self.len += bytes.len() as u64;
-        if self.open.len() >= SECTION_CHUNK {
-            self.seal();
-        }
-    }
-
-    /// Little-endian `f32`s, written straight into the open chunk.
-    fn push_f32s(&mut self, values: &[f32]) {
-        self.open.reserve(values.len() * 4);
-        for x in values {
-            self.open.extend_from_slice(&x.to_le_bytes());
-        }
-        self.len += values.len() as u64 * 4;
-        if self.open.len() >= SECTION_CHUNK {
-            self.seal();
-        }
-    }
-
-    /// Bytes pushed so far.
-    pub(crate) fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Send sealed chunks to a file under `spill` from now on, and the ones
-    /// sealed already.
-    pub(crate) fn spill_to(&mut self, spill: &Spill) {
-        self.spill = Some(spill.clone());
-        let earlier = std::mem::take(&mut self.done);
-        for sealed in earlier {
-            match sealed {
-                Sealed::Memory(bytes) => self.spill_bytes(&bytes),
-                spilled => self.done.push(spilled),
-            }
-        }
-    }
-
-    fn seal(&mut self) {
-        if self.open.is_empty() {
-            return;
-        }
-        let open = std::mem::take(&mut self.open);
-        if self.spill.is_some() {
-            self.spill_bytes(&open);
-        } else {
-            self.done.push(Sealed::Memory(Bytes::from(open)));
-        }
-    }
-
-    fn spill_bytes(&mut self, bytes: &[u8]) {
-        if self.failed.is_some() {
-            return;
-        }
-        let written = (|| {
-            let file = match &self.file {
-                Some(file) => file.clone(),
-                None => {
-                    let spill = self
-                        .spill
-                        .as_ref()
-                        .expect("spill_bytes runs with a spill set");
-                    let file = spill.file()?;
-                    self.file = Some(file.clone());
-                    file
-                }
-            };
-            file.append(bytes)
-        })();
-        match written {
-            Ok(offset) => self.done.push(Sealed::Spilled {
-                offset,
-                len: bytes.len() as u64,
-            }),
-            Err(e) => self.failed = Some(e),
-        }
-    }
-
-    /// The section's chunks appended to `body`, in order.
-    pub(crate) fn into_body(mut self, body: &mut Body) -> Result<()> {
-        self.seal();
-        if let Some(e) = self.failed {
-            return Err(e);
-        }
-        for sealed in self.done {
-            match sealed {
-                Sealed::Memory(bytes) => body.push(bytes),
-                Sealed::Spilled { offset, len } => {
-                    let file = self.file.as_ref().expect("a spilled chunk has its file");
-                    body.push_spilled(file, offset, len);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The section's chunks in memory. Only for a section never given a
-    /// spill (the zone section).
-    pub(crate) fn into_bytes(mut self) -> Vec<Bytes> {
-        self.seal();
-        self.done
-            .into_iter()
-            .filter_map(|sealed| match sealed {
-                Sealed::Memory(bytes) => Some(bytes),
-                Sealed::Spilled { .. } => None,
-            })
-            .collect()
-    }
-}
 
 /// A version 2 section of rows in blocks of [`BLOCK_ROWS`]: a block is a u32
 /// row count, `count + 1` u32 end offsets starting at 0, then the rows.
@@ -433,31 +300,29 @@ enum Layout {
     },
 }
 
-/// A segment's optional sidecar objects, written beside `data.bin`: each is
-/// present only when some row has what it holds. `T` is a [`Body`] while the
-/// segment is being written and a [`PutPayload`] once it is in memory.
-pub(crate) struct Sidecars<T> {
-    /// `sparse.bin`.
-    pub(crate) sparse: Option<T>,
-    /// `payload.bin`.
-    pub(crate) payload: Option<T>,
-    /// `vec-<field>.bin` for each named field some row has a vector for
-    ///.
-    pub(crate) named: std::collections::BTreeMap<String, T>,
+/// The sidecar objects a segment turned out to have, written beside
+/// `data.bin`: each section some row had something for, in the
+/// order the writer was given them.
+pub(crate) struct Sidecars<T>(pub(crate) Vec<(Arc<dyn Section>, T)>);
+
+impl<T> Sidecars<T> {
+    /// The object of the section in `slot`, if the segment has one.
+    #[cfg(test)]
+    pub(crate) fn get(&self, slot: &Slot) -> Option<&T> {
+        let found = self.0.iter().find(|(section, _)| section.slot() == *slot);
+        found.map(|(_, object)| object)
+    }
 }
 
 impl Sidecars<Body> {
     /// Each sidecar in memory.
     fn into_memory(self) -> Result<Sidecars<PutPayload>> {
-        Ok(Sidecars {
-            sparse: self.sparse.map(Body::into_memory).transpose()?,
-            payload: self.payload.map(Body::into_memory).transpose()?,
-            named: self
-                .named
-                .into_iter()
-                .map(|(name, body)| Ok((name, body.into_memory()?)))
+        let sidecars = self.0.into_iter();
+        Ok(Sidecars(
+            sidecars
+                .map(|(section, body)| Ok((section, body.into_memory()?)))
                 .collect::<Result<_>>()?,
-        })
+        ))
     }
 }
 
@@ -474,21 +339,30 @@ pub(crate) struct SegmentWriter {
     /// The last id written, kept in one reused buffer, once there is one.
     last: String,
     any: bool,
-    sparse: SparseWriter,
-    payload: PayloadWriter,
-    /// One writer per declared named field, in name order.
-    named: std::collections::BTreeMap<String, NamedWriter>,
+    /// The named vector fields the schema declares.
+    fields: BTreeMap<String, VectorField>,
+    /// One writer per section, in the order given.
+    sections: Vec<(Arc<dyn Section>, Box<dyn SectionWriter>)>,
 }
 
 impl SegmentWriter {
     /// A writer for `version` 2 or 3 with vectors of length `dim`. At
     /// version 3 a typed `attrs` schema stores attributes as columns;
     /// version 2, and a free-form schema, store JSON.
+    /// A document may give a vector only for a field in `fields`, and only
+    /// the `sections` given are built: a required argument, so that no writer
+    /// drops a sidecar by leaving it out.
     ///
     /// # Errors
     ///
     /// [`ItzmaError::UnsupportedFormat`] for any other version.
-    pub(crate) fn new(dim: usize, version: u32, attrs: &AttrSchema) -> Result<Self> {
+    pub(crate) fn new(
+        dim: usize,
+        version: u32,
+        attrs: &AttrSchema,
+        fields: &BTreeMap<String, VectorField>,
+        sections: &[Arc<dyn Section>],
+    ) -> Result<Self> {
         let layout = match version {
             2 | 3 => Layout::Blocked {
                 ids: Blocks::with_firsts(),
@@ -522,25 +396,12 @@ impl SegmentWriter {
             tombstones: 0,
             last: String::new(),
             any: false,
-            sparse: SparseWriter::new(),
-            payload: PayloadWriter::new(),
-            named: std::collections::BTreeMap::new(),
+            fields: fields.clone(),
+            sections: sections
+                .iter()
+                .map(|section| (section.clone(), section.writer()))
+                .collect(),
         })
-    }
-
-    /// This writer with a sidecar for each of the schema's named vector
-    /// fields: every document then gives the vector it has for each
-    /// one, or none.
-    #[must_use]
-    pub(crate) fn with_named_fields(
-        mut self,
-        fields: &std::collections::BTreeMap<String, crate::document::VectorField>,
-    ) -> Self {
-        self.named = fields
-            .iter()
-            .map(|(name, field)| (name.clone(), NamedWriter::new(field.dim)))
-            .collect();
-        self
     }
 
     /// Ids across documents and tombstones must rise strictly.
@@ -596,15 +457,23 @@ impl SegmentWriter {
             }
         }
         self.vectors.push_f32s(vector);
-        self.sparse.row(sparse)?;
-        self.payload.row(payload)?;
-        if let Some(unknown) = named.keys().find(|name| !self.named.contains_key(*name)) {
-            return Err(refuse(&format!(
-                "a document has a vector for the undeclared field {unknown}"
-            )));
+        for (name, vector) in named {
+            let Some(field) = self.fields.get(name) else {
+                return Err(refuse(&format!(
+                    "a document has a vector for the undeclared field {name}"
+                )));
+            };
+            if vector.len() != field.dim {
+                return Err(refuse("a named vector is not the field's length"));
+            }
         }
-        for (name, writer) in &mut self.named {
-            writer.row(named.get(name).map(Vec::as_slice))?;
+        let row = RowExtras {
+            sparse,
+            payload,
+            named,
+        };
+        for (_, writer) in &mut self.sections {
+            writer.push(&row)?;
         }
         self.docs += 1;
         Ok(())
@@ -685,25 +554,8 @@ impl SegmentWriter {
     /// so a large merge holds about a chunk per section in memory.
     pub(crate) fn spill_to(&mut self, spill: &Spill) {
         self.vectors.spill_to(spill);
-        self.sparse.spill_to(spill);
-        self.payload.spill_to(spill);
-        for writer in self.named.values_mut() {
+        for (_, writer) in &mut self.sections {
             writer.spill_to(spill);
-        }
-        match &mut self.layout {
-            Layout::Blocked {
-                ids,
-                attrs,
-                tombstones,
-                ..
-            } => {
-                ids.section.spill_to(spill);
-                tombstones.section.spill_to(spill);
-                match attrs {
-                    AttrSink::Json(blocks) => blocks.section.spill_to(spill),
-                    AttrSink::Columns { section, .. } => section.spill_to(spill),
-                }
-            }
         }
     }
 
@@ -714,13 +566,11 @@ impl SegmentWriter {
     ///
     /// Those of `finish`, and a failed spill write.
     pub(crate) fn finish_body(self) -> Result<(Body, Sidecars<Body>)> {
-        let (sparse, any) = self.sparse.finish_body()?;
-        let (payload, any_payload) = self.payload.finish_body()?;
-        let mut named = std::collections::BTreeMap::new();
-        for (name, writer) in self.named {
-            let (body, any) = writer.finish_body()?;
+        let mut sidecars = Vec::new();
+        for (section, writer) in self.sections {
+            let (body, any) = writer.finish()?;
             if any {
-                named.insert(name, body);
+                sidecars.push((section, body));
             }
         }
         let mut header = Vec::with_capacity(HEADER_LEN);
@@ -824,14 +674,7 @@ impl SegmentWriter {
                 parts.push(Bytes::from(tail));
             }
         }
-        Ok((
-            parts,
-            Sidecars {
-                sparse: any.then_some(sparse),
-                payload: any_payload.then_some(payload),
-                named,
-            },
-        ))
+        Ok((parts, Sidecars(sidecars)))
     }
 }
 
@@ -870,6 +713,7 @@ pub(crate) fn attr_json(attrs: Option<&serde_json::Value>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::SECTION_CHUNK;
     use crate::document::{Document, WalOp};
     use crate::layer::Layer;
     use crate::segment::encode_parts;
@@ -983,6 +827,7 @@ mod tests {
                 2,
                 &AttrSchema::free_form(),
                 &Default::default(),
+                &crate::sections(&Default::default()),
             )
             .unwrap();
             same(
@@ -991,20 +836,28 @@ mod tests {
                 &format!("data, case {case}"),
             );
             let want_sparse = layer.sorted_docs().iter().any(|d| d.sparse.is_some());
-            assert_eq!(sidecars.sparse.is_some(), want_sparse, "case {case}");
-            if let Some(s) = sidecars.sparse {
+            assert_eq!(
+                sidecars.get(&Slot::Sparse).is_some(),
+                want_sparse,
+                "case {case}"
+            );
+            if let Some(s) = sidecars.get(&Slot::Sparse) {
                 same(
-                    &join(&s),
+                    &join(s),
                     &crate::sparse::reference_encode(&layer).unwrap(),
                     &format!("sparse, case {case}"),
                 );
             }
             let want_payload = layer.sorted_docs().iter().any(|d| d.payload.is_some());
-            assert_eq!(sidecars.payload.is_some(), want_payload, "case {case}");
-            if let Some(p) = sidecars.payload {
+            assert_eq!(
+                sidecars.get(&Slot::Payload).is_some(),
+                want_payload,
+                "case {case}"
+            );
+            if let Some(p) = sidecars.get(&Slot::Payload) {
                 same(
-                    &join(&p),
-                    &crate::payload::reference_encode(&layer).unwrap(),
+                    &join(p),
+                    &crate::document::payload::reference_encode(&layer).unwrap(),
                     &format!("payload, case {case}"),
                 );
             }
@@ -1013,18 +866,21 @@ mod tests {
 
     #[test]
     fn an_empty_writer_is_an_empty_layer() {
-        let (data, sidecars) = SegmentWriter::new(3, 2, &AttrSchema::free_form())
-            .unwrap()
-            .finish()
-            .unwrap();
+        let (data, sidecars) =
+            SegmentWriter::new(3, 2, &AttrSchema::free_form(), &Default::default(), &[])
+                .unwrap()
+                .finish()
+                .unwrap();
         assert_eq!(join(&data), reference(&Layer::new(), 3));
-        assert!(sidecars.sparse.is_none() && sidecars.payload.is_none());
+        assert!(sidecars.0.is_empty());
     }
 
     #[test]
     fn ids_out_of_order_are_refused() {
         {
-            let mut w = SegmentWriter::new(1, 2, &AttrSchema::free_form()).unwrap();
+            let mut w =
+                SegmentWriter::new(1, 2, &AttrSchema::free_form(), &Default::default(), &[])
+                    .unwrap();
             w.doc(
                 "b",
                 &[0.0],
@@ -1066,7 +922,8 @@ mod tests {
 
     #[test]
     fn a_vector_of_another_length_is_refused() {
-        let mut w = SegmentWriter::new(2, 2, &AttrSchema::free_form()).unwrap();
+        let mut w =
+            SegmentWriter::new(2, 2, &AttrSchema::free_form(), &Default::default(), &[]).unwrap();
         assert!(matches!(
             w.doc(
                 "a",
@@ -1087,7 +944,13 @@ mod tests {
     fn an_unknown_version_is_refused() {
         for version in [0, 4] {
             assert!(matches!(
-                SegmentWriter::new(2, version, &AttrSchema::free_form()),
+                SegmentWriter::new(
+                    2,
+                    version,
+                    &AttrSchema::free_form(),
+                    &Default::default(),
+                    &[]
+                ),
                 Err(ItzmaError::UnsupportedFormat { .. })
             ));
         }
@@ -1096,7 +959,8 @@ mod tests {
     #[test]
     fn a_section_is_split_into_chunks_of_bounded_size() {
         let dim = 1024;
-        let mut w = SegmentWriter::new(dim, 2, &AttrSchema::free_form()).unwrap();
+        let mut w =
+            SegmentWriter::new(dim, 2, &AttrSchema::free_form(), &Default::default(), &[]).unwrap();
         let rows = 2 * SECTION_CHUNK / (dim * 4) + 10;
         for n in 0..rows {
             w.doc(
@@ -1114,8 +978,8 @@ mod tests {
         assert!(data.iter().all(|c| c.len() <= SECTION_CHUNK + dim * 4));
     }
 
-    use crate::attrs::{AttrSchema, AttrType};
     use crate::document::Schema;
+    use crate::document::attrs::{AttrSchema, AttrType};
     use crate::segment::{decode, encode_with_schema};
     /// A writer given a spill writes the very bytes it writes in memory,
     /// with its sealed chunks in files under the spill directory, which go
@@ -1132,7 +996,9 @@ mod tests {
                 .collect::<Vec<u8>>(),
         );
         let write = |spill: Option<&Spill>| {
-            let mut w = SegmentWriter::new(dim, 2, &AttrSchema::free_form()).unwrap();
+            let mut w =
+                SegmentWriter::new(dim, 2, &AttrSchema::free_form(), &Default::default(), &[])
+                    .unwrap();
             if let Some(spill) = spill {
                 w.spill_to(spill);
             }
@@ -1163,34 +1029,16 @@ mod tests {
             as_bytes(spilled.into_payload().await.unwrap()),
             as_bytes(plain.into_payload().await.unwrap())
         );
+        let bytes_of = |sidecars: Sidecars<Body>| async move {
+            let mut out = Vec::new();
+            for (section, body) in sidecars.0 {
+                out.push((section.slot(), as_bytes(body.into_payload().await.unwrap())));
+            }
+            out
+        };
         assert_eq!(
-            as_bytes(
-                spilled_sidecars
-                    .sparse
-                    .unwrap()
-                    .into_payload()
-                    .await
-                    .unwrap()
-            ),
-            as_bytes(plain_sidecars.sparse.unwrap().into_payload().await.unwrap())
-        );
-        assert_eq!(
-            as_bytes(
-                spilled_sidecars
-                    .payload
-                    .unwrap()
-                    .into_payload()
-                    .await
-                    .unwrap()
-            ),
-            as_bytes(
-                plain_sidecars
-                    .payload
-                    .unwrap()
-                    .into_payload()
-                    .await
-                    .unwrap()
-            )
+            bytes_of(spilled_sidecars).await,
+            bytes_of(plain_sidecars).await
         );
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),
@@ -1263,7 +1111,8 @@ mod tests {
         let fields = &typed().attrs;
         for version in [2, 3] {
             let write = |how: u8| {
-                let mut w = SegmentWriter::new(3, version, fields).unwrap();
+                let mut w =
+                    SegmentWriter::new(3, version, fields, &Default::default(), &[]).unwrap();
                 let mut dead = layer.sorted_tombstones().into_iter().peekable();
                 for doc in layer.sorted_docs() {
                     while let Some(t) = dead.next_if(|t| *t < doc.id.as_str()) {
@@ -1291,7 +1140,7 @@ mod tests {
         let layer = typed_layer(&mut Rng(5), 600, 10);
         let fields = &typed().attrs;
         let write = |as_json: bool| {
-            let mut w = SegmentWriter::new(3, 3, fields).unwrap();
+            let mut w = SegmentWriter::new(3, 3, fields, &Default::default(), &[]).unwrap();
             let mut dead = layer.sorted_tombstones().into_iter().peekable();
             for doc in layer.sorted_docs() {
                 while let Some(t) = dead.next_if(|t| *t < doc.id.as_str()) {
@@ -1388,7 +1237,8 @@ mod tests {
     /// Feed `layer` to a version 3 writer one value at a time, the reference
     /// the precomputed path must match byte for byte.
     fn one_at_a_time(layer: &Layer, schema: &Schema) -> Bytes {
-        let mut w = SegmentWriter::new(schema.dim, 3, &schema.attrs).unwrap();
+        let mut w =
+            SegmentWriter::new(schema.dim, 3, &schema.attrs, &Default::default(), &[]).unwrap();
         let mut dead = layer.sorted_tombstones().into_iter().peekable();
         for doc in layer.sorted_docs() {
             while let Some(t) = dead.next_if(|t| *t < doc.id.as_str()) {
@@ -1431,7 +1281,7 @@ mod tests {
             encode_attr_block(&fields, &rows).unwrap()
         };
         let feed = |blocks: Vec<EncodedAttrs>, docs: usize| -> Result<()> {
-            let mut w = SegmentWriter::new(3, 3, &schema.attrs)?;
+            let mut w = SegmentWriter::new(3, 3, &schema.attrs, &Default::default(), &[])?;
             w.attr_blocks(blocks)?;
             for i in 0..docs {
                 w.doc(
@@ -1460,7 +1310,7 @@ mod tests {
             );
         }
         // Encoded blocks are for a typed version 3 writer only.
-        let mut v2 = SegmentWriter::new(3, 2, &schema.attrs).unwrap();
+        let mut v2 = SegmentWriter::new(3, 2, &schema.attrs, &Default::default(), &[]).unwrap();
         assert!(v2.attr_blocks(vec![block(1)]).is_err());
     }
 }

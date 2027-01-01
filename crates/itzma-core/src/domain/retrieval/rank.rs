@@ -505,9 +505,9 @@ pub(crate) fn contribution(boost: &Boost, attrs: Option<&Value>, now: i64) -> (C
             label,
         } => {
             let label = label.clone().unwrap_or_else(|| field.clone());
-            match crate::geo::point_in(attrs, field) {
+            match crate::document::geo::point_in(attrs, field) {
                 Some(point) => {
-                    let metres = crate::geo::distance_m(*origin, point);
+                    let metres = crate::document::geo::distance_m(*origin, point);
                     (
                         label,
                         ContributionInput::DistanceM(metres),
@@ -541,8 +541,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::geo::GeoPoint;
-    use crate::predicate::Predicate;
+    use crate::document::geo_point::GeoPoint;
+    use crate::document::predicate::Predicate;
     use crate::retrieval::fuse::ListedHit;
 
     const KM_IN_DEGREES: f64 = 1000.0 / 111_194.926_644_558_73;

@@ -831,8 +831,8 @@ mod tests {
         use serde_json::json;
 
         use super::*;
-        use crate::geo::GeoPoint;
-        use crate::predicate::Predicate;
+        use crate::document::geo_point::GeoPoint;
+        use crate::document::predicate::Predicate;
         use crate::retrieval::boost::{BaseScore, Boost, ContributionInput, Decay};
         use crate::retrieval::fuse::{ListedHit, ResolvedFusion, SourceKind, SourceList};
         use crate::retrieval::rank::{self, RankSpec, Ranked};

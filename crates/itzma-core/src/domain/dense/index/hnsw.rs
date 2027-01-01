@@ -19,7 +19,7 @@
 //! |---|---|
 //! | `entry_point` | u32, a row number (unused, 0, when `rows` is 0) |
 //! | `max_layer` | u32, the entry point's top layer (unused, 0, when `rows` is 0) |
-//! | quantizer | per dimension, its minimum then its scale, both f32 (the same shape SQ8's head uses, [`crate::quant::Sq8Codec`]) |
+//! | quantizer | per dimension, its minimum then its scale, both f32 (the same shape SQ8's head uses, [`crate::dense::quant::Sq8Codec`]) |
 //! | node directory | per row, its top layer (u8) and the byte offset of its node record, relative to the start of this body (the bytes right after the 36-byte common prefix) |
 //! | node records | per row, in row order: its SQ8 code (`dim` bytes), then per layer `0..=top_layer`, a neighbor count (u16) and that many row numbers (u32), capped at `2 * M` for layer 0 and `M` above it |
 
@@ -33,9 +33,9 @@ use super::{
     Algorithm, Batch, Candidate, Cursor, Kind, PREFIX_LEN, Prefix, Probe, Reader, corrupt, open,
 };
 use crate::cpu::{self, Cost, Lane};
+use crate::dense::quant::{Sq8Codec, Sq8Query};
 use crate::document::Metric;
 use crate::error::Result;
-use crate::quant::{Sq8Codec, Sq8Query};
 
 /// Max neighbors per node above layer 0. Layer 0 gets `2 * M`, the standard
 /// HNSW asymmetry (denser at the base, where most of the graph's connectivity

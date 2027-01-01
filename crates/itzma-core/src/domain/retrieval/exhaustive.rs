@@ -28,7 +28,7 @@ use crate::scan::batch::{BatchPlan, next_batch};
 use crate::scan::merge::{Merge, Open};
 use crate::scan::{AttrColumns, DEFAULT_SCAN_BATCH_ROWS, ScanBatch};
 use crate::search::{self, Hit};
-use crate::sparse_query;
+use crate::sparse;
 
 /// How every live record is scored.
 pub(crate) enum Scorer {
@@ -205,8 +205,10 @@ fn score(scorer: &Scorer, batch: &ScanBatch) -> Vec<Ranked> {
                 .as_ref()
                 .map(|m| search::distance(*metric, vector, m.row(row))),
             Scorer::Geo { field, origin } => {
-                let point =
-                    geo::point_in(batch.attrs.as_ref().and_then(|a| a[row].as_ref()), field);
+                let point = crate::document::geo::point_in(
+                    batch.attrs.as_ref().and_then(|a| a[row].as_ref()),
+                    field,
+                );
                 if let Some(point) = point {
                     let metres = geo::distance_m(*origin, point);
                     out.push(Ranked {
@@ -222,7 +224,7 @@ fn score(scorer: &Scorer, batch: &ScanBatch) -> Vec<Ranked> {
                 .sparse
                 .as_ref()
                 .and_then(|rows| rows[row].as_ref())
-                .and_then(|doc| sparse_query::score(weights, doc))
+                .and_then(|doc| sparse::score(weights, doc))
                 .map(|score| -score),
         };
         if let Some(distance) = distance {

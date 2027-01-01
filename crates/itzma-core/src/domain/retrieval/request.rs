@@ -8,14 +8,12 @@ use super::cursor::Cursor;
 use super::diversity::{Bound, Diversity, Fingerprint, GroupCount};
 use super::facet::{FacetResult, FacetSpec};
 use super::rerank::{Feature, MAX_RERANK_WINDOW, RerankSpec};
+use crate::dense::DEFAULT_RERANK;
+use crate::document::predicate::{self, Predicate};
+pub use crate::document::trace::{DEFAULT_TRACE_IDS, TraceLevel};
 use crate::document::{Schema, SparseVector, validate_id};
 use crate::error::{ItzmaError, Result};
-use crate::predicate::{self, Predicate};
-use crate::query::DEFAULT_RERANK;
-use crate::sparse_query;
-
-/// How many ids [`TraceLevel::ids`] keeps per stage.
-pub const DEFAULT_TRACE_IDS: usize = 1_000;
+use crate::sparse;
 
 /// The `k` of reciprocal rank fusion when a request does not choose one
 /// (Cormack, Clarke and Buettcher, 2009).
@@ -211,13 +209,13 @@ pub struct GeoDistance {
     /// The field, a declared `geo_point`.
     pub field: String,
     /// The point to measure from.
-    pub origin: crate::geo::GeoPoint,
+    pub origin: crate::document::geo_point::GeoPoint,
 }
 
 impl GeoDistance {
     /// Measure on `field` from `origin`.
     #[must_use]
-    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+    pub fn new(field: impl Into<String>, origin: crate::document::geo_point::GeoPoint) -> Self {
         Self {
             field: field.into(),
             origin,
@@ -235,7 +233,7 @@ impl SearchRequest {
     /// A search for the `top_k` records that mention what a bounded walk over
     /// edge records reaches, ranked against the source's vector.
     #[must_use]
-    pub fn graph(source: crate::graph::GraphSource, top_k: usize) -> Self {
+    pub fn graph(source: crate::retrieval::graph_spec::GraphSource, top_k: usize) -> Self {
         Self::with_source(SourceSpec::Graph(source), top_k)
     }
 
@@ -244,7 +242,7 @@ impl SearchRequest {
     #[must_use]
     pub fn geo_nearest(
         field: impl Into<String>,
-        origin: crate::geo::GeoPoint,
+        origin: crate::document::geo_point::GeoPoint,
         top_k: usize,
     ) -> Self {
         Self::with_source(
@@ -633,7 +631,7 @@ impl SearchRequest {
                     check_threshold(dense.max_distance)?;
                 }
                 SourceSpec::Sparse(sparse) => {
-                    sparse_query::validate(&sparse.vector, self.top_k)?;
+                    sparse::validate(&sparse.vector, self.top_k)?;
                     check_depth(sparse.depth)?;
                     check_threshold(sparse.min_score)?;
                 }
@@ -918,7 +916,8 @@ impl SearchRequest {
                     })?;
                 if !matches!(
                     ty,
-                    crate::attrs::AttrType::Number | crate::attrs::AttrType::Bool
+                    crate::document::attrs::AttrType::Number
+                        | crate::document::attrs::AttrType::Bool
                 ) {
                     return Err(ItzmaError::AttrTypeMismatch {
                         field: field.clone(),
@@ -946,7 +945,11 @@ impl SearchRequest {
             .as_ref()
             .and_then(|budget| budget.max_units.as_ref())
         {
-            expect_type(schema, &units.field, crate::attrs::AttrType::Number)?;
+            expect_type(
+                schema,
+                &units.field,
+                crate::document::attrs::AttrType::Number,
+            )?;
         }
         crate::scan::check_projection(&assembly.hydrate.attrs, &schema.attrs)?;
         if assembly.parents == ParentSource::Namespace {
@@ -980,9 +983,9 @@ impl SearchRequest {
                 })?;
             if !matches!(
                 ty,
-                crate::attrs::AttrType::Text
-                    | crate::attrs::AttrType::Number
-                    | crate::attrs::AttrType::Bool
+                crate::document::attrs::AttrType::Text
+                    | crate::document::attrs::AttrType::Number
+                    | crate::document::attrs::AttrType::Bool
             ) {
                 return Err(ItzmaError::InvalidQuery(
                     "a group field must be a string, number or bool attribute",
@@ -991,7 +994,7 @@ impl SearchRequest {
         }
         match &diversity.fingerprint {
             Some(Fingerprint::Field(field)) => {
-                expect_type(schema, field, crate::attrs::AttrType::Text)?;
+                expect_type(schema, field, crate::document::attrs::AttrType::Text)?;
             }
             Some(Fingerprint::NearDuplicate { .. }) if schema.metric == crate::Metric::Dot => {
                 return Err(ItzmaError::InvalidQuery(
@@ -1053,7 +1056,7 @@ fn check_boost(boost: &Boost, schema: &Schema) -> Result<()> {
                 *half_life_secs,
                 "a freshness half life must be finite and above 0",
             )?;
-            expect_type(schema, field, crate::attrs::AttrType::Number)
+            expect_type(schema, field, crate::document::attrs::AttrType::Number)
         }
         Boost::Proximity {
             field,
@@ -1071,10 +1074,10 @@ fn check_boost(boost: &Boost, schema: &Schema) -> Result<()> {
 }
 
 fn expect_geo(schema: &Schema, field: &str) -> Result<()> {
-    expect_type(schema, field, crate::attrs::AttrType::GeoPoint)
+    expect_type(schema, field, crate::document::attrs::AttrType::GeoPoint)
 }
 
-fn expect_type(schema: &Schema, field: &str, want: crate::attrs::AttrType) -> Result<()> {
+fn expect_type(schema: &Schema, field: &str, want: crate::document::attrs::AttrType) -> Result<()> {
     let ty = schema
         .attrs
         .get(field)
@@ -1091,8 +1094,8 @@ fn expect_type(schema: &Schema, field: &str, want: crate::attrs::AttrType) -> Re
     Ok(())
 }
 
-fn valid_point(point: crate::geo::GeoPoint, what: &'static str) -> Result<()> {
-    crate::geo::GeoPoint::new(point.lat, point.lon)
+fn valid_point(point: crate::document::geo_point::GeoPoint, what: &'static str) -> Result<()> {
+    crate::document::geo_point::GeoPoint::new(point.lat, point.lon)
         .map(|_| ())
         .map_err(|_| ItzmaError::InvalidQuery(what))
 }
@@ -1123,7 +1126,7 @@ pub enum SourceSpec {
     GeoNearest(GeoNearestSource),
     /// Records that mention what a bounded walk over edge records reaches,
     /// ranked like a dense source.
-    Graph(crate::graph::GraphSource),
+    Graph(crate::retrieval::graph_spec::GraphSource),
 }
 
 impl SourceSpec {
@@ -1599,7 +1602,7 @@ pub struct GeoNearestSource {
     /// The `geo_point` field.
     pub field: String,
     /// The point distances are measured from.
-    pub origin: crate::geo::GeoPoint,
+    pub origin: crate::document::geo_point::GeoPoint,
     /// How many of its nearest eligible records the source returns for
     /// fusion; see [`DenseSource::depth`].
     #[serde(default)]
@@ -1612,7 +1615,7 @@ pub struct GeoNearestSource {
 impl GeoNearestSource {
     /// A source of the records nearest to `origin` by `field`.
     #[must_use]
-    pub fn new(field: impl Into<String>, origin: crate::geo::GeoPoint) -> Self {
+    pub fn new(field: impl Into<String>, origin: crate::document::geo_point::GeoPoint) -> Self {
         Self {
             field: field.into(),
             origin,
@@ -1934,7 +1937,7 @@ pub struct SourceMatch {
 impl SearchHit {
     /// The hit of one dense (`sparse` false) or sparse source's `hit`, at
     /// `rank`: both engines return the distance, which is the negated score.
-    pub(crate) fn of_engine_hit(hit: crate::search::Hit, rank: u32, sparse: bool) -> Self {
+    pub(crate) fn of_engine_hit(hit: crate::document::hit::Hit, rank: u32, sparse: bool) -> Self {
         Self {
             id: hit.id,
             score: Some(-hit.distance),
@@ -1953,8 +1956,8 @@ impl SearchHit {
 
     /// Fill in [`geo_distance_m`](Self::geo_distance_m) from `geo`.
     pub(crate) fn measure(&mut self, geo: &GeoDistance) {
-        self.geo_distance_m = crate::geo::point_in(self.attrs.as_ref(), &geo.field)
-            .map(|point| crate::geo::distance_m(geo.origin, point));
+        self.geo_distance_m = crate::document::geo::point_in(self.attrs.as_ref(), &geo.field)
+            .map(|point| crate::document::geo::distance_m(geo.origin, point));
     }
 }
 
@@ -1967,33 +1970,6 @@ pub struct Snapshot {
     pub generation: u64,
     /// The last WAL seq read.
     pub seq: u64,
-}
-
-/// What a search reports about its candidates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum TraceLevel {
-    /// Nothing, at no cost.
-    #[default]
-    Off,
-    /// Counts per source and per stage.
-    Counts,
-    /// Counts, and up to `max_per_stage` ids per source and per stage.
-    Ids {
-        /// Ids kept per source and per stage; at least 1.
-        max_per_stage: usize,
-    },
-}
-
-impl TraceLevel {
-    /// [`TraceLevel::Ids`] keeping [`DEFAULT_TRACE_IDS`] per stage.
-    #[must_use]
-    pub fn ids() -> Self {
-        Self::Ids {
-            max_per_stage: DEFAULT_TRACE_IDS,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2076,7 +2052,7 @@ mod tests {
 
         let mut response = SearchResponse {
             hits: vec![SearchHit::of_engine_hit(
-                crate::search::Hit {
+                crate::document::hit::Hit {
                     id: "a".to_owned(),
                     distance: 0.5,
                     attrs: None,
@@ -2256,7 +2232,7 @@ mod tests {
 
     #[test]
     fn geo_distance_needs_the_requests_origin() {
-        let origin = crate::geo::GeoPoint::new(10.0, 20.0).unwrap();
+        let origin = crate::document::geo_point::GeoPoint::new(10.0, 20.0).unwrap();
         assert!(matches!(
             reranked(vec![Feature::GeoDistance]).check(&rerank_schema()),
             Err(ItzmaError::InvalidQuery(_))

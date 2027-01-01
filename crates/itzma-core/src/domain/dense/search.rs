@@ -9,25 +9,9 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::dense::kernels;
+pub use crate::document::hit::Hit;
 use crate::document::{Document, Metric};
-use crate::kernels;
-
-/// One search result.
-///
-/// Results come back sorted by ascending `distance`, so the first hit is the
-/// closest.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Hit {
-    /// Id of the matching [`Document`].
-    pub id: String,
-    /// Distance from the query under the namespace's metric. Lower is closer
-    /// for every metric, and the value can be negative (see
-    /// [`Metric::Dot`]). Compare distances within one query only; the scale
-    /// differs between metrics.
-    pub distance: f32,
-    /// The document's attributes, exactly as stored.
-    pub attrs: Option<serde_json::Value>,
-}
 
 /// Distance between `a` and `b` under `metric`. Lower is closer.
 ///

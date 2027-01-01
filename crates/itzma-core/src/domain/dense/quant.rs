@@ -7,20 +7,20 @@
 //! per dimension and reconstructed as `min + code * scale`, off by at most
 //! half a step per dimension. [`Sq8Codec::distance`] is asymmetric: the query
 //! stays `f32`, only the stored side is dequantized, matching
-//! [`search::distance`](crate::search::distance) for the reconstructed
+//! [`search::distance`](crate::dense::search::distance) for the reconstructed
 //! vector. [`Sq8Codec::prepare`] does the per-query work once, for
 //! a caller comparing one query with many codes.
 //!
 //! `encode`, `decode`, `distance` and [`Sq8Codec::prepare`] follow the same
 //! length convention as
-//! [`search::distance`](crate::search::distance): they never panic on a
+//! [`search::distance`](crate::dense::search::distance): they never panic on a
 //! length mismatch, they just work over the shortest of the lengths involved
 //! (`dim`, and whichever slice arguments are given), on the assumption a
 //! caller validates shapes against its own schema first.
 
+use crate::dense::kernels;
 use crate::document::Metric;
 use crate::error::{ItzmaError, Result};
-use crate::kernels;
 
 /// Codes are 0 to 255.
 const STEPS: f32 = 255.0;
@@ -146,7 +146,7 @@ impl Sq8Codec {
 
     /// Approximate distance from a raw `query` to a stored `code`, under
     /// `metric`. Lower is closer, matching
-    /// [`search::distance`](crate::search::distance), whose value this
+    /// [`search::distance`](crate::dense::search::distance), whose value this
     /// approximates for the reconstructed vector. Stops at the shortest of
     /// `self.dim()`, `query.len()` and `code.len()`.
     ///
@@ -233,7 +233,7 @@ impl Sq8Query {
     /// shorter than the query is compared over its own length. A result the
     /// `f32` sums cannot hold (not finite; under cosine, a norm too small or
     /// too large, or a distance below `1e-4`) is recomputed with `f64` sums, as
-    /// [`search::distance`](crate::search::distance) does.
+    /// [`search::distance`](crate::dense::search::distance) does.
     pub fn distance(&self, code: &[u8]) -> f32 {
         let Some(code) = code.get(..self.query.len()) else {
             return self.reference(code);
@@ -371,7 +371,7 @@ mod tests {
             for row in matrix.chunks_exact(dim) {
                 let code = codec.encode(row);
                 let reconstructed = codec.decode(&code);
-                let want = crate::search::distance(metric, &query, &reconstructed);
+                let want = crate::dense::search::distance(metric, &query, &reconstructed);
                 let got = codec.distance(metric, &query, &code);
                 assert!((want - got).abs() < 1e-3, "{metric:?}: {want} vs {got}");
             }
@@ -401,7 +401,7 @@ mod tests {
     fn reference(codec: &Sq8Codec, metric: Metric, query: &[f32], code: &[u8]) -> f32 {
         let n = codec.dim().min(query.len()).min(code.len());
         let x: Vec<f32> = codec.decode(&code[..n]);
-        crate::search::distance(metric, &query[..n], &x)
+        crate::dense::search::distance(metric, &query[..n], &x)
     }
 
     fn lcg_matrix(seed: u64, rows: usize, dim: usize) -> Vec<f32> {
@@ -518,7 +518,7 @@ mod tests {
             for row in matrix.chunks_exact(dim) {
                 let code = codec.encode(row);
                 let reconstructed = codec.decode(&code);
-                let exact = crate::search::distance(Metric::L2, &query, &reconstructed);
+                let exact = crate::dense::search::distance(Metric::L2, &query, &reconstructed);
                 let approx = codec.prepare(Metric::L2, &query).distance(&code);
                 let lower = (approx.sqrt() - eps).max(0.0).powi(2);
                 assert!(
@@ -540,7 +540,7 @@ mod tests {
             for row in matrix.chunks_exact(dim) {
                 let code = codec.encode(row);
                 let reconstructed = codec.decode(&code);
-                let exact = crate::search::distance(Metric::Dot, &query, &reconstructed);
+                let exact = crate::dense::search::distance(Metric::Dot, &query, &reconstructed);
                 let approx = prepared.distance(&code);
                 let lower = approx - eps_q;
                 assert!(

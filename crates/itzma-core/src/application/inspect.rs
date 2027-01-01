@@ -264,7 +264,7 @@ pub async fn report(store: &dyn ObjectStore, namespace: &str) -> Result<Report> 
 
     let prefix = Path::from(format!("{namespace}/segments"));
     let listing: Vec<ObjectMeta> = store.list(Some(&prefix)).try_collect().await?;
-    let found = gc::group(&prefix, listing);
+    let found = gc::group(&prefix, listing, crate::INDEX_NAMES);
     let wal_objects = gc::list_wal(store, namespace).await?;
 
     let folded = manifest.as_ref().map_or(0, |m| m.wal_folded_through);

@@ -17,7 +17,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::AttrSchema;
+use crate::document::attrs::AttrSchema;
 use crate::document::{ChunkIds, Metric, Schema, VectorField};
 use crate::error::{ItzmaError, Result};
 
@@ -184,7 +184,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
-    use crate::attrs::AttrType;
+    use crate::document::attrs::AttrType;
 
     fn cosine3() -> Schema {
         Schema::new(3, Metric::Cosine)

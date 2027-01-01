@@ -12,9 +12,9 @@ use object_store::ObjectStore;
 use crate::budget::ReadBudget;
 use crate::cpu::Lane;
 use crate::error::{ItzmaError, Result};
-use crate::layer::{self, Layer};
+use crate::layer::Layer;
 use crate::manifest::{self, Manifest};
-use crate::namespace::is_stale_read;
+use crate::retrieval::stale::is_stale_read;
 use crate::{segment, wal};
 
 /// The WAL past one `folded_through`, folded into a layer.
@@ -42,7 +42,7 @@ pub(crate) async fn extend(
     let base = base.filter(|view| view.folded_through == folded_through);
     let from = base.map_or(folded_through, |view| view.last_seq);
     let log = wal::stream_log(store, namespace, from, budget, Lane::Query).await?;
-    let (new, last) = layer::fold_log(log).await?;
+    let (new, last) = wal::fold_log(log).await?;
     let view = match (base, last) {
         (Some(base), None) => return Ok(base.clone()),
         (Some(base), Some(last)) => {
@@ -343,7 +343,7 @@ mod tests {
         let log = crate::wal::stream_log(store, "ns", folded, &budget, Lane::Query)
             .await
             .unwrap();
-        crate::layer::fold_log(log).await.unwrap().0
+        crate::wal::fold_log(log).await.unwrap().0
     }
 
     #[tokio::test]

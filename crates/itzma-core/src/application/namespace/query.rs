@@ -206,7 +206,7 @@ impl Namespace {
             Some((name, f)) => (Some(name), f.dim, f.metric),
             None => (None, self.schema.dim, self.schema.metric),
         };
-        let q = dense_query::Query {
+        let q = dense::Query {
             store: read.store,
             namespace: &self.id,
             dim,
@@ -223,7 +223,7 @@ impl Namespace {
             attrs: &self.schema.attrs,
             trace: read.recorder,
         };
-        dense_query::run(&q, read.manifest, tail).await
+        dense::run(&q, read.manifest, tail).await
     }
 
     /// Find the `top_k` documents whose sparse vectors score highest against
@@ -302,7 +302,7 @@ impl Namespace {
         top_k: usize,
         options: &SparseQueryOptions,
     ) -> Result<Vec<Hit>> {
-        sparse_query::validate(query, top_k)?;
+        sparse::validate(query, top_k)?;
         self.check_filter(&options.filter)?;
         let mut budget = ReadBudget::new(self.read_budget);
         let mut plan = self.views.plan(&self.reader(&budget)).await?;
@@ -338,7 +338,7 @@ impl Namespace {
         tail: impl std::future::Future<Output = Result<Arc<Layer>>>,
     ) -> Result<Vec<Hit>> {
         let decoded = self.decoded();
-        let q = sparse_query::Query {
+        let q = sparse::Query {
             store: read.store,
             namespace: &self.id,
             dim: self.schema.dim,
@@ -351,7 +351,7 @@ impl Namespace {
             attrs: &self.schema.attrs,
             trace: read.recorder,
         };
-        sparse_query::run(&q, read.manifest, tail).await
+        sparse::run(&q, read.manifest, tail).await
     }
 
     /// One attempt at a filter page against `manifest` and `tail`, read

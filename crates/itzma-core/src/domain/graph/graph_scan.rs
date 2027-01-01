@@ -14,13 +14,13 @@ use std::sync::Arc;
 use object_store::ObjectStore;
 
 use crate::budget::ReadBudget;
+use crate::document::predicate::Predicate;
 use crate::error::Result;
 use crate::filter::FilterOptions;
 use crate::graph::Walked;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
 use crate::namespace::{Namespace, SharedTail};
-use crate::predicate::Predicate;
 use crate::retrieval::{Direction, GraphSource, Snapshot};
 
 /// Rows a page of the scan asks for.

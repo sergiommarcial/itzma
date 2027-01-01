@@ -130,7 +130,7 @@ impl std::error::Error for StreamError {
 struct Encoded {
     object: Object,
     rows: u64,
-    extras: wal_codec::Extras,
+    extras: crate::columns::Extras,
 }
 
 enum Object {

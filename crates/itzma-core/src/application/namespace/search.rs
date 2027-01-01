@@ -1480,7 +1480,7 @@ impl Namespace {
                 vector: dense.vector.as_slice().into(),
             },
             SourceSpec::Sparse(sparse) => {
-                exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&sparse.vector)))
+                exhaustive::Scorer::Sparse(Arc::new(sparse::weights_of(&sparse.vector)))
             }
             // A lookup source is answered, exactly, by `search_lookup` or
             // `lookup_once`, never by a scan.
@@ -1525,7 +1525,7 @@ impl Namespace {
                     vector: source.vector.clone().into(),
                 },
                 SourceSpec::Sparse(source) => {
-                    exhaustive::Scorer::Sparse(Arc::new(sparse_query::weights_of(&source.vector)))
+                    exhaustive::Scorer::Sparse(Arc::new(sparse::weights_of(&source.vector)))
                 }
                 SourceSpec::Lookup(_) => {
                     return Err(ItzmaError::InvalidQuery("lookup is already exact"));

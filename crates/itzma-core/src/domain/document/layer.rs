@@ -13,12 +13,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use futures::stream::{BoxStream, TryStreamExt};
-
 use crate::columnar::{Bitmap, IdColumn};
 use crate::document::{Document, WalOp};
-use crate::error::Result;
-use crate::wal::WalEntry;
 
 /// Live documents and tombstones produced by applying operations in order.
 ///
@@ -69,20 +65,6 @@ impl Layer {
         }
     }
 
-    /// Apply every operation of one WAL entry, in order.
-    pub fn apply_entry(&mut self, entry: WalEntry) {
-        for op in entry.ops {
-            self.apply(op);
-        }
-    }
-
-    /// Apply every operation of every entry, in log order.
-    pub fn apply_log(&mut self, log: Vec<(u64, WalEntry)>) {
-        for (_seq, entry) in log {
-            self.apply_entry(entry);
-        }
-    }
-
     /// Put a newer layer on top of this one: its tombstones remove documents
     /// here, then its documents replace or add. Folding a range of operations
     /// in two halves and overlaying the results equals replaying the whole
@@ -104,50 +86,6 @@ impl Layer {
         self.tombstones.clear();
     }
 
-    /// Set the sparse vector of each of `ids`' documents that this layer
-    /// still holds live, in order. Used to graft `sparse.bin`'s row-ordered
-    /// vectors onto a decoded segment's documents (`crate::sparse`) — a
-    /// document a tombstone or a later overlay already removed is silently
-    /// skipped, since a shadowed row's sparse vector is never seen.
-    pub(crate) fn set_sparse(
-        &mut self,
-        ids: &[String],
-        vectors: Vec<Option<crate::document::SparseVector>>,
-    ) {
-        for (id, sparse) in ids.iter().zip(vectors) {
-            if let Some(doc) = self.docs.get_mut(id) {
-                doc.sparse = sparse;
-            }
-        }
-    }
-
-    /// Set the payload of each of `ids`' documents that this layer still
-    /// holds live, in order: [`set_sparse`](Self::set_sparse) for
-    /// `payload.bin`'s row-ordered values.
-    pub(crate) fn set_payload(&mut self, ids: &[String], payloads: Vec<Option<bytes::Bytes>>) {
-        for (id, payload) in ids.iter().zip(payloads) {
-            if let Some(doc) = self.docs.get_mut(id) {
-                doc.payload = payload;
-            }
-        }
-    }
-
-    /// Graft one named field's vectors onto the documents this layer holds
-    /// live, in order: `vec-<field>.bin`'s row-ordered values, the
-    /// way [`set_payload`](Self::set_payload) grafts payloads.
-    pub(crate) fn set_named(
-        &mut self,
-        ids: &[String],
-        field: &str,
-        vectors: Vec<Option<Vec<f32>>>,
-    ) {
-        for (id, vector) in ids.iter().zip(vectors) {
-            if let (Some(doc), Some(vector)) = (self.docs.get_mut(id), vector) {
-                doc.named.insert(field.to_owned(), vector);
-            }
-        }
-    }
-
     /// Whether the layer holds neither a document nor a tombstone.
     pub(crate) fn is_empty(&self) -> bool {
         self.docs.is_empty() && self.tombstones.is_empty()
@@ -162,6 +100,11 @@ impl Layer {
     /// The live document `id`, if this layer holds one.
     pub(crate) fn doc(&self, id: &str) -> Option<&Document> {
         self.docs.get(id)
+    }
+
+    /// The live document `id`, to graft a sidecar's value onto it.
+    pub(crate) fn doc_mut(&mut self, id: &str) -> Option<&mut Document> {
+        self.docs.get_mut(id)
     }
 
     /// The live documents, borrowed, in no particular order, but the same
@@ -221,22 +164,6 @@ impl Layer {
             tombstones: tombstones.into_iter().collect(),
         }
     }
-}
-
-/// Fold a stream of log entries, in order, into a layer of their own, one
-/// entry at a time, and return it with the seq of the last entry (`None` for
-/// an empty stream). Overlaying the result on older layers equals replaying
-/// the entries on top of them (see [`Layer::overlay`]).
-pub(crate) async fn fold_log(
-    mut log: BoxStream<'_, Result<(u64, WalEntry)>>,
-) -> Result<(Layer, Option<u64>)> {
-    let mut layer = Layer::new();
-    let mut last = None;
-    while let Some((seq, entry)) = log.try_next().await? {
-        layer.apply_entry(entry);
-        last = Some(seq);
-    }
-    Ok((layer, last))
 }
 
 /// The heads of several sources sorted by id, sources numbered oldest first,

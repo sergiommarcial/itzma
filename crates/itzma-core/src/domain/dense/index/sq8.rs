@@ -44,10 +44,10 @@ use super::{
     open_uncached,
 };
 use crate::decoded::What;
+use crate::dense::quant::Sq8Query;
+use crate::dense::search;
 use crate::document::Metric;
 use crate::error::{ItzmaError, Result};
-use crate::quant::Sq8Query;
-use crate::search;
 
 use super::kmeans;
 
@@ -64,7 +64,7 @@ const ENTRY_LEN: u64 = 4 + 8;
 pub(crate) struct Head {
     dim: usize,
     rows: u32,
-    codec: crate::quant::Sq8Codec,
+    codec: crate::dense::quant::Sq8Codec,
     centroids: Vec<f32>,
     partitions: Vec<Entry>,
 }
@@ -139,7 +139,7 @@ pub(crate) fn build(
         return Err(corrupt(label, "a vector holds a value that is not finite"));
     }
 
-    let codec = crate::quant::Sq8Codec::fit(matrix, dim)?;
+    let codec = crate::dense::quant::Sq8Codec::fit(matrix, dim)?;
     let nlist = nlist.clamp(1, rows.max(1));
 
     // One partition keeps the mean of the raw vectors as its centroid and every
@@ -311,7 +311,7 @@ impl Head {
         Ok(Head {
             dim,
             rows: prefix.rows,
-            codec: crate::quant::Sq8Codec::from_parts(min, scale),
+            codec: crate::dense::quant::Sq8Codec::from_parts(min, scale),
             centroids,
             partitions,
         })
@@ -1041,8 +1041,8 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::is_missing;
-    use crate::search::distance;
+    use crate::dense::index::is_missing;
+    use crate::dense::search::distance;
     use object_store::ObjectStoreExt;
 
     const PATH: &str = "idx";

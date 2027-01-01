@@ -95,7 +95,7 @@ impl Namespace {
         for id in &manifest.live_segments {
             let outcome = match field {
                 None => {
-                    indexer::index_segment(
+                    dense::index_segment(
                         &*self.store,
                         &self.id,
                         self.schema.dim,
@@ -109,7 +109,7 @@ impl Namespace {
                     .await
                 }
                 Some((name, vector_field)) => {
-                    indexer::index_named_segment(
+                    dense::index_named_segment(
                         &*self.store,
                         &self.id,
                         name,
@@ -133,7 +133,7 @@ impl Namespace {
                 // moved, it is really missing and that is the error.
                 Err(err) if is_stale_read(&err) => {
                     self.reload_if_moved(&manifest, err).await?;
-                    Outcome::Superseded
+                    IndexOutcome::Superseded
                 }
                 other => other?,
             };
@@ -208,7 +208,7 @@ impl Namespace {
         let manifest = self.load_manifest().await?;
         let mut report = IndexSparseReport::default();
         for id in &manifest.live_segments {
-            let outcome = sparse_indexer::index_segment(
+            let outcome = sparse::index_segment(
                 &*self.store,
                 &self.id,
                 id,
@@ -224,7 +224,7 @@ impl Namespace {
                 // moved, it is really missing and that is the error.
                 Err(err) if is_stale_read(&err) => {
                     self.reload_if_moved(&manifest, err).await?;
-                    sparse_indexer::Outcome::Superseded
+                    sparse::Outcome::Superseded
                 }
                 other => other?,
             };

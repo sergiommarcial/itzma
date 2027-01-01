@@ -22,7 +22,9 @@
 
 mod attr_rows;
 mod columns;
-mod ranged;
+pub(crate) mod prune;
+pub(crate) mod ranged;
+pub(crate) mod sidecars;
 mod v2;
 mod view;
 mod writer;
@@ -35,7 +37,7 @@ pub(crate) use columns::{Texts, fields_of};
 pub(crate) use ranged::{DocWindow, Held, IdAttrWindow, Located, RangedSegment, WindowAttrs};
 pub(crate) use v2::BLOCK_ROWS;
 pub(crate) use view::SegmentView;
-pub(crate) use writer::{AttrIn, Chunks, SegmentWriter, Sidecars, attr_json, encode_attr_block};
+pub(crate) use writer::{AttrIn, SegmentWriter, Sidecars, attr_json, encode_attr_block};
 pub(crate) use zone::{GeoZone, TextZone, ZoneEntry, ZoneStats};
 #[cfg(test)]
 pub(crate) use zone::{decode_zone, encode_zone};
@@ -45,29 +47,18 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
 
-use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
+use crate::document::attrs::AttrSchema;
 use crate::document::{Document, Schema};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
-
-/// The newest segment version this build reads, and the highest level
-/// [`Namespace::upgrade_segment_format`](crate::Namespace::upgrade_segment_format)
-/// accepts. [`decode`] rejects a version above it (and 0) with
-/// [`ItzmaError::UnsupportedFormat`]. A change to an encoding must add a
-/// version, because correctness relies on two builders producing identical
-/// bytes.
-pub const FORMAT_VERSION: u32 = 3;
-
-/// The segment level a namespace created by this build starts at, which can
-/// trail [`FORMAT_VERSION`]: a new version is readable first and written by
-/// default only once it pays off (version 3 is opt-in until its zone
-/// maps are used).
-pub const DEFAULT_FORMAT: u32 = 2;
+pub use crate::manifest::{
+    DEFAULT_SEGMENT_FORMAT as DEFAULT_FORMAT, SEGMENT_FORMAT_VERSION as FORMAT_VERSION,
+};
 
 const MAGIC: [u8; 4] = *b"ITZS";
 /// The id of the segment covering WAL seqs `lo` through `hi`: both numbers
@@ -278,6 +269,7 @@ pub fn encode_as(layer: &Layer, dim: usize, version: u32) -> Result<Bytes> {
         version,
         &AttrSchema::free_form(),
         &std::collections::BTreeMap::new(),
+        &[],
     )?;
     Ok(data.into())
 }
@@ -299,21 +291,23 @@ pub fn encode_with_schema(layer: &Layer, schema: &Schema, version: u32) -> Resul
         version,
         &schema.attrs,
         &schema.vector_fields,
+        &[],
     )?;
     Ok(data.into())
 }
 
-/// [`encode_as`] without joining the chunks, with the segment's sidecars
-/// beside it (`sparse.bin` when a document has a sparse vector, `payload.bin`
-/// when one has a payload): what compaction writes.
+/// [`encode_as`] without joining the chunks, with the sidecars of `sections`
+/// beside it: what compaction writes. The public encoders give no sections,
+/// since they return `data.bin` alone.
 pub(crate) fn encode_parts(
     layer: &Layer,
     dim: usize,
     version: u32,
     attrs: &AttrSchema,
     fields: &std::collections::BTreeMap<String, crate::document::VectorField>,
+    sections: &[std::sync::Arc<dyn crate::document::section::Section>],
 ) -> Result<(PutPayload, Sidecars<PutPayload>)> {
-    let mut writer = SegmentWriter::new(dim, version, attrs)?.with_named_fields(fields);
+    let mut writer = SegmentWriter::new(dim, version, attrs, fields, sections)?;
     let docs = layer.sorted_docs();
     let columnar = version >= 3 && !attrs.is_free_form();
     if columnar {
@@ -614,10 +608,11 @@ pub(crate) async fn encode_parts_on(
     version: u32,
     attrs: AttrSchema,
     fields: std::collections::BTreeMap<String, crate::document::VectorField>,
+    sections: crate::document::section::Sections,
 ) -> Result<(Layer, PutPayload, Sidecars<PutPayload>)> {
     let cost = Cost::Bytes(layer.doc_count().saturating_mul(dim * 4 + 64));
     cpu::run(lane, cost, move || {
-        let (data, sidecars) = encode_parts(&layer, dim, version, &attrs, &fields)?;
+        let (data, sidecars) = encode_parts(&layer, dim, version, &attrs, &fields, &sections)?;
         Ok((layer, data, sidecars))
     })
     .await
@@ -865,11 +860,12 @@ mod tests {
                 version,
                 AttrSchema::free_form(),
                 Default::default(),
+                Vec::new(),
             )
             .await
             .unwrap();
             assert_eq!(Bytes::from(data), direct, "version {version}");
-            assert!(sidecars.sparse.is_none() && sidecars.payload.is_none());
+            assert!(sidecars.0.is_empty());
             assert_eq!(back, layer);
         }
     }

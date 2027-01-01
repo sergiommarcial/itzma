@@ -115,7 +115,7 @@ pub(crate) async fn rebuild(
 
     let prefix = Path::from(format!("{namespace}/segments"));
     let listing: Vec<ObjectMeta> = store.list(Some(&prefix)).try_collect().await?;
-    let found = gc::group(&prefix, listing);
+    let found = gc::group(&prefix, listing, gc::IndexNames::NONE);
     let wal: BTreeMap<u64, u64> = gc::list_wal(store, namespace)
         .await?
         .into_iter()

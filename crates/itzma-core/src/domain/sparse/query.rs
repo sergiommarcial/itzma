@@ -33,27 +33,27 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
+use super::SparseRows;
+use super::index::{self as sparse_index, TermDirectory};
 use crate::attr_index;
 use crate::attribute::eligible::{self, Ranked, Walk, dropped};
-use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::decoded::{DecodedRef, What};
 use crate::document::SparseVector;
+use crate::document::attrs::AttrSchema;
+use crate::document::hit::Hit;
+use crate::document::predicate::Predicate;
+use crate::document::trace::{
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
+};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::predicate::Predicate;
-use crate::retrieval::trace::{
-    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
-};
-use crate::search::Hit;
 use crate::segment::{Held, RangedSegment};
 use crate::sparse;
-use crate::sparse::SparseRows;
-use crate::sparse_index::{self, TermDirectory};
 
 /// Settings for [`Namespace::query_sparse`](crate::Namespace::query_sparse).
 ///
@@ -367,7 +367,7 @@ async fn open_source<'a>(q: &Query<'a>, step: &Step<'a>) -> Result<Source<'a>> {
                 _ => None,
             };
             let filter_first = attr_candidates.as_ref().is_some_and(|rows| {
-                crate::query::goes_filter_first(rows.len(), segment.doc_count(), q.top_k)
+                eligible::goes_filter_first(rows.len(), segment.doc_count(), q.top_k)
             });
             Ok(Source::Indexed(Box::new(Indexed {
                 id,

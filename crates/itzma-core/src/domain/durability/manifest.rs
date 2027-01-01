@@ -19,6 +19,7 @@
 //!   overwrite each other. Compaction publishes segments through
 //!   [`update_if`].
 
+use crate::document::section::Slot;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
@@ -28,12 +29,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::Schema;
 use crate::error::{ItzmaError, Result};
-use crate::{segment, wal};
+use crate::wal;
 
 /// Version stamped into every manifest. [`load`] rejects any other value with
 /// [`ItzmaError::UnsupportedFormat`].
 pub const FORMAT_VERSION: u32 = 1;
 
+/// The newest segment version this build reads, and the highest level
+/// [`Namespace::upgrade_segment_format`](crate::Namespace::upgrade_segment_format)
+/// accepts. [`decode`](crate::segment::decode) rejects a version above it (and 0) with
+/// [`ItzmaError::UnsupportedFormat`]. A change to an encoding must add a
+/// version, because correctness relies on two builders producing identical
+/// bytes.
+pub const SEGMENT_FORMAT_VERSION: u32 = 3;
+
+/// The segment level a namespace created by this build starts at, which can
+/// trail [`SEGMENT_FORMAT_VERSION`]: a new version is readable first and written by
+/// default only once it pays off (version 3 is opt-in until its zone
+/// maps are used).
+pub const DEFAULT_SEGMENT_FORMAT: u32 = 2;
 /// How many read-modify-write rounds [`update`] tries before giving up with
 /// [`ItzmaError::ManifestContention`].
 pub const MAX_UPDATE_ATTEMPTS: u32 = 32;
@@ -65,7 +79,7 @@ pub struct Manifest {
     /// Vector shape and metric, fixed when the namespace was created.
     pub schema: Schema,
     /// Ids of the live segments, oldest first. Each id names the WAL range
-    /// the segment covers (see [`segment`]); the ranges are
+    /// the segment covers (see [`segment`](crate::segment)); the ranges are
     /// contiguous, start at 1, and end at `wal_folded_through`. Empty until
     /// the first compaction.
     pub live_segments: Vec<String>,
@@ -85,8 +99,9 @@ pub struct Manifest {
     pub wal_format: u32,
     /// The newest segment format compaction may write into this namespace, and
     /// the highest one it may contain. A build whose own
-    /// [`segment::FORMAT_VERSION`] is lower refuses the namespace in [`load`]
-    /// with [`ItzmaError::SegmentFormatTooNew`].
+    /// [`SEGMENT_FORMAT_VERSION`] is lower refuses the namespace in [`load`]
+    /// with [`ItzmaError::SegmentFormatTooNew`]. A manifest without the field
+    /// is read as 1.
     ///
     /// A build that reads version 3 also reads version 2, so the level only
     /// decides what a fold or merge writes: at 2 it writes version 2, at 3
@@ -135,6 +150,37 @@ pub struct Manifest {
     /// none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub named_indexes: BTreeMap<String, BTreeMap<String, IndexEntry>>,
+}
+
+impl Manifest {
+    /// Whether this manifest lists `slot`'s object for `segment`. Sparse
+    /// vectors are not listed: a segment may be read without them.
+    pub(crate) fn lists(&self, segment: &str, slot: &Slot) -> bool {
+        match slot {
+            Slot::Sparse => false,
+            Slot::Payload => self.payload_segments.contains(segment),
+            Slot::Named(field) => self
+                .named_segments
+                .get(field)
+                .is_some_and(|segments| segments.contains(segment)),
+        }
+    }
+
+    /// Record that `slot`'s object was written for `segment`.
+    pub(crate) fn list(&mut self, segment: &str, slot: &Slot) {
+        match slot {
+            Slot::Sparse => {}
+            Slot::Payload => {
+                self.payload_segments.insert(segment.to_owned());
+            }
+            Slot::Named(field) => {
+                self.named_segments
+                    .entry(field.clone())
+                    .or_default()
+                    .insert(segment.to_owned());
+            }
+        }
+    }
 }
 
 /// Which index object belongs to a segment: the object is
@@ -187,7 +233,7 @@ pub struct AttrIndexEntry {
 impl Manifest {
     /// A fresh manifest for a new namespace: current format version, no
     /// segments, nothing folded, the newest WAL format this build writes and
-    /// the segment level new namespaces start at ([`segment::DEFAULT_FORMAT`]).
+    /// the segment level new namespaces start at ([`DEFAULT_SEGMENT_FORMAT`]).
     pub fn new(schema: Schema) -> Self {
         Self {
             format_version: FORMAT_VERSION,
@@ -196,7 +242,7 @@ impl Manifest {
             live_segments: Vec::new(),
             wal_folded_through: 0,
             wal_format: wal::FORMAT_VERSION,
-            segment_format: segment::DEFAULT_FORMAT,
+            segment_format: DEFAULT_SEGMENT_FORMAT,
             indexes: BTreeMap::new(),
             sparse_indexes: BTreeMap::new(),
             attr_indexes: BTreeMap::new(),
@@ -325,10 +371,10 @@ fn decode_checked(path: &Path, bytes: &[u8]) -> Result<Manifest> {
     }
     wal::check_level(levels.wal_format)?;
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(serde)?;
-    if manifest.segment_format > segment::FORMAT_VERSION {
+    if manifest.segment_format > SEGMENT_FORMAT_VERSION {
         return Err(ItzmaError::SegmentFormatTooNew {
             found: manifest.segment_format,
-            supported: segment::FORMAT_VERSION,
+            supported: SEGMENT_FORMAT_VERSION,
         });
     }
     Ok(manifest)

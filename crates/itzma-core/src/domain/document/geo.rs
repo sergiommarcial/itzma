@@ -7,9 +7,7 @@
 //! calls this code). It is up to about 0.5% off the ellipsoid: consistent,
 //! not survey-grade.
 
-use serde::{Deserialize, Serialize};
-
-use crate::error::{ItzmaError, Result};
+pub use crate::document::geo_point::GeoPoint;
 
 /// The sphere's radius in metres: the IUGG mean Earth radius.
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
@@ -18,50 +16,6 @@ pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 /// circumference (pi times [`EARTH_RADIUS_M`], about 20,015,114 m), the
 /// distance to the antipode, so it covers every point.
 pub const MAX_RADIUS_M: f64 = std::f64::consts::PI * EARTH_RADIUS_M;
-
-/// A point on the sphere: latitude and longitude in degrees.
-///
-/// **Experimental**: the type, the geo filters, the returned
-/// distance and their storage (the format 3 column, gate level 12) may
-/// change.
-///
-/// Records that want geo filters to skip blocks without a spatial index can
-/// choose ids that sort by place (a geohash or a region code first):
-/// segments are sorted by id, so only then are a block's points close
-/// together.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeoPoint {
-    /// Latitude, -90 to 90.
-    pub lat: f64,
-    /// Longitude, -180 to 180; 180 and -180 are the same meridian.
-    pub lon: f64,
-}
-
-impl GeoPoint {
-    /// A point, checked: both finite, `lat` in [-90, 90], `lon` in
-    /// [-180, 180].
-    ///
-    /// # Errors
-    ///
-    /// [`ItzmaError::InvalidAttrs`] for a value out of range or not finite.
-    pub fn new(lat: f64, lon: f64) -> Result<Self> {
-        if !lat.is_finite() || !lon.is_finite() {
-            return Err(ItzmaError::InvalidAttrs(
-                "a geo point's latitude and longitude must be finite",
-            ));
-        }
-        if !(-90.0..=90.0).contains(&lat) {
-            return Err(ItzmaError::InvalidAttrs("a latitude is outside -90 to 90"));
-        }
-        if !(-180.0..=180.0).contains(&lon) {
-            return Err(ItzmaError::InvalidAttrs(
-                "a longitude is outside -180 to 180",
-            ));
-        }
-        Ok(Self { lat, lon })
-    }
-}
 
 /// The great-circle distance between `a` and `b` in metres (haversine on a
 /// sphere of [`EARTH_RADIUS_M`]).
@@ -292,24 +246,6 @@ mod tests {
     fn minus_zero_is_zero() {
         assert_eq!(distance_m(p(-0.0, -0.0), p(0.0, 0.0)), 0.0);
         assert!(in_box(p(-0.0, -0.0), 0.0, 0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    fn out_of_range_points_are_refused() {
-        for (lat, lon) in [
-            (91.0, 0.0),
-            (-90.5, 0.0),
-            (0.0, 180.5),
-            (0.0, -181.0),
-            (f64::NAN, 0.0),
-            (0.0, f64::INFINITY),
-        ] {
-            assert!(
-                matches!(GeoPoint::new(lat, lon), Err(ItzmaError::InvalidAttrs(_))),
-                "{lat}, {lon}"
-            );
-        }
-        assert!(GeoPoint::new(90.0, -180.0).is_ok());
     }
 
     struct Lcg(u64);

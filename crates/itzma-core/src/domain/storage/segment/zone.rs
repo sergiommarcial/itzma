@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use super::Reader;
 use super::columns::{ColumnBlock, Field, Numbers, Texts, Values, tag};
 use super::v2::corrupt;
-use crate::attrs::AttrType;
+use crate::document::attrs::AttrType;
 use crate::error::Result;
 
 /// Longest `min` or `max` a string zone keeps.
@@ -346,7 +346,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::attrs::{AttrSchema, AttrType};
+    use crate::document::attrs::{AttrSchema, AttrType};
     use crate::error::ItzmaError;
     use crate::segment::columns::{ColumnBlock, fields_of};
 

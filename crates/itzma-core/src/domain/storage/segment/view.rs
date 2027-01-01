@@ -432,9 +432,9 @@ mod tests {
     #[test]
     fn a_version_3_view_agrees_with_the_whole_decoder() {
         let schema = crate::document::Schema::new(DIM, crate::Metric::L2).with_attrs(
-            crate::attrs::AttrSchema::new()
-                .field("n", crate::attrs::AttrType::Number)
-                .field("s", crate::attrs::AttrType::Text),
+            crate::document::attrs::AttrSchema::new()
+                .field("n", crate::document::attrs::AttrType::Number)
+                .field("s", crate::document::attrs::AttrType::Text),
         );
         let mut layer = Layer::new();
         for i in 0..600usize {

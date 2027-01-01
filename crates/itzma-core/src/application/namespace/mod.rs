@@ -29,27 +29,26 @@ use std::time::Duration;
 use futures::StreamExt;
 use object_store::ObjectStore;
 
-use crate::attr_index;
 use crate::attr_indexer::{self, IndexAttrsOptions, IndexAttrsReport};
 use crate::budget::{DEFAULT_READ_BUDGET, ReadBudget};
 use crate::columns::DocColumns;
 use crate::compaction::{self, Compaction, CompactionOptions};
 use crate::decoded::{DecodedCache, DecodedRef};
+use crate::dense::{
+    self, Builtin, IndexOptions, IndexOutcome, IndexReport, MIN_SEGMENT_FORMAT, QueryOptions,
+};
 use crate::document;
 use crate::document::{Document, Schema, SparseVector, WalOp};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
 use crate::filter::{self, FilterOptions, FilterPage};
 use crate::gc::{self, GcOptions, GcReport};
-use crate::index as dense_index;
-use crate::indexer::{self, IndexOptions, IndexReport, MIN_SEGMENT_FORMAT, Outcome};
 use crate::layer::Layer;
 use crate::lease::{LeaseOptions, MaintenanceLease};
 use crate::maintain::{self, MaintenanceOptions, MaintenanceReport};
 use crate::manifest::{self, Manifest};
 use crate::predicate::Predicate;
 use crate::put::{UploadOptions, Uploader};
-use crate::query::{self as dense_query, Builtin, QueryOptions};
 use crate::recover::{self, RecoverReport};
 use crate::retrieval::batch::{self, MAX_BATCH};
 use crate::retrieval::context::{self, Budget, ContextAssembly, ParentContext, ParentSource};
@@ -60,6 +59,7 @@ use crate::retrieval::fuse::{ListedHit, SourceKind, SourceList};
 use crate::retrieval::get::{self, GetOptions, GetResult, LookupOptions, Record};
 use crate::retrieval::rank;
 use crate::retrieval::rerank::{self, RerankBatch};
+use crate::retrieval::stale::is_stale_read;
 use crate::retrieval::tally_store::{PathTally, TallyStore};
 use crate::retrieval::trace::Recorder;
 use crate::retrieval::{Boost, Pin};
@@ -71,9 +71,7 @@ use crate::scan::{self, AttrColumns, ScanOptions, ScanRange, ScanStream};
 use crate::schema_object;
 use crate::search::Hit;
 use crate::segment;
-use crate::sparse_index;
-use crate::sparse_indexer::{self, IndexSparseOptions, IndexSparseReport};
-use crate::sparse_query::{self, SparseQueryOptions};
+use crate::sparse::{self, IndexSparseOptions, IndexSparseReport, SparseQueryOptions};
 use crate::stream::{self, StreamError, StreamOptions, StreamReport};
 use crate::view;
 use crate::wal::{self, WriteKey};
@@ -602,26 +600,12 @@ impl Namespace {
     }
 }
 
-/// Garbage collection removes segments and index objects and fences WAL
-/// objects, so a reader that loaded its manifest before a collection
-/// can meet any of the three. All of them mean "reload and look again" before
-/// they mean damage.
-pub(crate) fn is_stale_read(err: &ItzmaError) -> bool {
-    segment::is_missing(err)
-        || dense_index::is_missing(err)
-        || sparse_index::is_missing(err)
-        || attr_index::is_missing(err)
-        || crate::payload::is_missing(err)
-        || crate::named::is_missing(err)
-        || wal_codec::is_fenced(err)
-}
-
 /// What the upserts in `ops` carry: a sparse vector needs
 /// [`wal::SPARSE_FORMAT_VERSION`], a payload [`wal::PAYLOAD_FORMAT_VERSION`]
 /// and a named vector [`wal::NAMED_VECTORS_FORMAT_VERSION`] before the batch
 /// is written.
-fn extras_of(ops: &[WalOp]) -> wal_codec::Extras {
-    let mut extras = wal_codec::Extras::default();
+fn extras_of(ops: &[WalOp]) -> crate::columns::Extras {
+    let mut extras = crate::columns::Extras::default();
     for op in ops {
         if let WalOp::Upsert(doc) = op {
             extras.sparse |= doc.sparse.is_some();
@@ -709,7 +693,7 @@ fn seeds_from_list(request: &SearchRequest, at: usize, list: Option<&SourceList>
     let crate::retrieval::Seeds::FromSource { k, .. } = &graph.seeds else {
         return Vec::new();
     };
-    crate::graph::seeds_in(
+    crate::retrieval::graph_spec::seeds_in(
         list.hits.iter().take(*k).map(|hit| hit.attrs.as_ref()),
         &graph.link,
     )
@@ -727,7 +711,7 @@ fn reached_filter(
             .visited
             .iter()
             .cloned()
-            .map(crate::predicate::AttrValue::Text)
+            .map(crate::document::predicate::AttrValue::Text)
             .collect(),
     };
     match &request.filter {
@@ -808,11 +792,11 @@ mod tests {
     #[test]
     fn a_missing_named_sidecar_is_a_stale_read_and_a_payload_one_stays_distinct() {
         use object_store::path::Path;
-        let named = crate::named::missing(&Path::from("docs/segments/s/vec-title.bin"));
+        let named = crate::dense::named_missing(&Path::from("docs/segments/s/vec-title.bin"));
         assert!(super::is_stale_read(&named));
-        let payload = crate::payload::missing(&Path::from("docs/segments/s/payload.bin"));
+        let payload = crate::document::payload::missing(&Path::from("docs/segments/s/payload.bin"));
         assert!(super::is_stale_read(&payload));
-        assert!(!crate::named::is_missing(&payload));
+        assert!(!crate::dense::is_named_missing(&payload));
     }
     use std::sync::Arc;
 

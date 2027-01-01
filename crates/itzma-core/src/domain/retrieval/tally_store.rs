@@ -14,7 +14,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 
-use super::trace::SourceLabel;
+use crate::document::trace::SourceLabel;
 
 /// Requests and bytes per object key.
 #[derive(Debug, Default)]

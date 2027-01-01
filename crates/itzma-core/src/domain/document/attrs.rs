@@ -328,7 +328,7 @@ fn check_value(field: &str, ty: AttrType, value: &Value) -> Result<()> {
                             "a geo point's numbers must be finite",
                         ));
                     };
-                    crate::geo::GeoPoint::new(lat, lon)?;
+                    crate::document::geo_point::GeoPoint::new(lat, lon)?;
                     true
                 }
                 _ => false,

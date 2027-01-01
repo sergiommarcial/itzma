@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{AttrValue, Predicate, TextCompare};
+use crate::document::predicate::{AttrValue, Predicate, TextCompare};
 
 use crate::columnar::Bitmap;
 use crate::segment::{Column, ColumnBlock, Values};
@@ -135,7 +135,7 @@ impl Predicate {
                 north,
                 east,
             } => points(block, within, field, |point| {
-                crate::geo::in_box(point, *south, *west, *north, *east)
+                crate::document::geo::in_box(point, *south, *west, *north, *east)
             }),
             Self::IsEmpty(field) => with(block, field, |c| match &c.values {
                 Values::NumberSet { ends, .. } | Values::TextSet { ends, .. } => {
@@ -302,8 +302,8 @@ mod tests {
 
     use super::super::block::tests::{Rng, predicate, row, schema, words};
     use super::*;
-    use crate::attrs::{AttrSchema, AttrType};
-    use crate::predicate::{Compare, TextCompare};
+    use crate::document::attrs::{AttrSchema, AttrType};
+    use crate::document::predicate::{Compare, TextCompare};
     use crate::segment::{Texts, Values, fields_of};
 
     fn check(
@@ -401,20 +401,20 @@ mod tests {
                     },
                     Predicate::Contains {
                         field: "tags".into(),
-                        value: crate::predicate::AttrValue::Text(pivot.clone()),
+                        value: crate::document::predicate::AttrValue::Text(pivot.clone()),
                     },
                     Predicate::ContainsAny {
                         field: "tags".into(),
                         values: vec![
-                            crate::predicate::AttrValue::Text(pivot.clone()),
-                            crate::predicate::AttrValue::Text(name(0)),
+                            crate::document::predicate::AttrValue::Text(pivot.clone()),
+                            crate::document::predicate::AttrValue::Text(name(0)),
                         ],
                     },
                     Predicate::ContainsAll {
                         field: "tags".into(),
                         values: vec![
-                            crate::predicate::AttrValue::Text(pivot.clone()),
-                            crate::predicate::AttrValue::Text(name(1 % distinct)),
+                            crate::document::predicate::AttrValue::Text(pivot.clone()),
+                            crate::document::predicate::AttrValue::Text(name(1 % distinct)),
                         ],
                     },
                 ];

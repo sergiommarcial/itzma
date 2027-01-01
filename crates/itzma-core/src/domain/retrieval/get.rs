@@ -12,15 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::request::Snapshot;
-use crate::attrs::{AttrSchema, AttrType};
 use crate::budget::ReadBudget;
 use crate::decoded::DecodedRef;
+use crate::document::attrs::{AttrSchema, AttrType};
+use crate::document::payload::PayloadRows;
 use crate::document::{self, SparseVector};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::{FETCH_CONCURRENCY, FetchPolicy};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::payload::PayloadRows;
 use crate::scan::AttrColumns;
 use crate::scan::batch::project;
 use crate::segment::{Located, RangedSegment};
@@ -348,10 +348,9 @@ async fn resolve_in_segment<'a>(
         {
             Some(payload_rows) => Some(payload_rows.rows_at(&row_numbers).await?),
             None => {
-                return Err(crate::payload::missing(&crate::payload::payload_path(
-                    open.namespace,
-                    segment,
-                )));
+                return Err(crate::document::payload::missing(
+                    &crate::document::payload::payload_path(open.namespace, segment),
+                ));
             }
         }
     } else {
@@ -359,8 +358,8 @@ async fn resolve_in_segment<'a>(
     };
     let named = match &open.options.named {
         Some((field, dim)) => {
-            let path = crate::named::named_path(open.namespace, segment, field);
-            match crate::named::NamedRows::open(
+            let path = crate::dense::named_path(open.namespace, segment, field);
+            match crate::dense::NamedRows::open(
                 open.store,
                 path.clone(),
                 ranged.doc_count(),
@@ -372,7 +371,7 @@ async fn resolve_in_segment<'a>(
                 Some(named_rows) => Some(named_rows.rows_at(&row_numbers).await?),
                 // The manifest names every segment that holds the field; one
                 // it does not name has no sidecar.
-                None if named_required => return Err(crate::named::missing(&path)),
+                None if named_required => return Err(crate::dense::named_missing(&path)),
                 None => None,
             }
         }

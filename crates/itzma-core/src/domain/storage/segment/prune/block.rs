@@ -9,7 +9,7 @@
 //! The verdict is conservative. Anything the statistics cannot prove is
 //! `Maybe`, including a field the block has no entry for.
 
-use super::{AttrValue, Compare, Predicate, TextCompare};
+use crate::document::predicate::{AttrValue, Compare, Predicate, TextCompare};
 use crate::segment::{Field, TextZone, ZoneEntry, ZoneStats};
 
 /// What a block's statistics prove about a predicate.

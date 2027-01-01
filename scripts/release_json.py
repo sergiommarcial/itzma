@@ -23,8 +23,8 @@ FORMATS = {
     "manifest": ("crates/itzma-core/src/domain/durability/manifest.rs", "FORMAT_VERSION"),
     "schema": ("crates/itzma-core/src/domain/durability/schema_object.rs", "FORMAT_VERSION"),
     "wal": ("crates/itzma-core/src/domain/durability/wal.rs", "FORMAT_VERSION"),
-    "segment": ("crates/itzma-core/src/domain/storage/segment.rs", "FORMAT_VERSION"),
-    "segment_default": ("crates/itzma-core/src/domain/storage/segment.rs", "DEFAULT_FORMAT"),
+    "segment": ("crates/itzma-core/src/domain/durability/manifest.rs", "SEGMENT_FORMAT_VERSION"),
+    "segment_default": ("crates/itzma-core/src/domain/durability/manifest.rs", "DEFAULT_SEGMENT_FORMAT"),
 }
 
 

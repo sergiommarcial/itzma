@@ -3,5 +3,6 @@
 
 pub(crate) mod attr_index;
 pub mod attr_indexer;
+pub mod attrs;
 pub(crate) mod eligible;
 pub(crate) mod nearest;

@@ -406,7 +406,7 @@ impl Namespace {
     pub(crate) async fn append_bytes(
         &self,
         bytes: bytes::Bytes,
-        extras: wal_codec::Extras,
+        extras: crate::columns::Extras,
     ) -> Result<u64> {
         self.ensure_extras(extras).await?;
         let hint = self.next_seq.load(Ordering::Relaxed);
@@ -421,7 +421,7 @@ impl Namespace {
         &self,
         write: &WriteKey,
         object: wal_codec::Keyed,
-        extras: wal_codec::Extras,
+        extras: crate::columns::Extras,
     ) -> Result<u64> {
         write.validate()?;
         self.ensure_wal_level(wal::KEYED_FORMAT_VERSION).await?;
@@ -450,7 +450,7 @@ impl Namespace {
 
     /// Check the levels a batch's extra columns need: sparse, payload and
     /// named vectors. A plain batch reads nothing.
-    pub(super) async fn ensure_extras(&self, extras: wal_codec::Extras) -> Result<()> {
+    pub(super) async fn ensure_extras(&self, extras: crate::columns::Extras) -> Result<()> {
         if extras.sparse {
             self.ensure_wal_level(wal::SPARSE_FORMAT_VERSION).await?;
         }

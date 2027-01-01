@@ -30,10 +30,14 @@
 use std::ops::Range;
 use std::sync::PoisonError;
 
+use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::path::Path;
 
 use crate::budget::ReadBudget;
+use crate::document::section::{
+    RowExtras, Section, SectionRows, SectionValues, SectionWriter, Slot, column,
+};
 use crate::error::{ItzmaError, Result};
 
 const MAGIC: [u8; 4] = *b"ITZV";
@@ -154,7 +158,7 @@ fn tail_bytes(
 pub(crate) struct NamedWriter {
     dim: usize,
     entries: Vec<Entry>,
-    body: crate::segment::Chunks,
+    body: crate::buffer::Chunks,
     block: Vec<f32>,
     bitmap: Vec<u8>,
     rows: u64,
@@ -167,7 +171,7 @@ impl NamedWriter {
         Self {
             dim,
             entries: Vec::new(),
-            body: crate::segment::Chunks::default(),
+            body: crate::buffer::Chunks::default(),
             block: Vec::with_capacity(BLOCK_ROWS * dim),
             bitmap: Vec::new(),
             rows: 0,
@@ -222,7 +226,7 @@ impl NamedWriter {
     }
 
     /// Spill the body's sealed chunks to files under `spill`.
-    pub(crate) fn spill_to(&mut self, spill: &crate::put::Spill) {
+    pub(crate) fn spill_to(&mut self, spill: &crate::buffer::Spill) {
         self.body.spill_to(spill);
     }
 
@@ -233,14 +237,14 @@ impl NamedWriter {
     ///
     /// [`ItzmaError::CorruptSegment`] for more rows than the u32 row count
     /// holds, or a block that cannot be framed.
-    pub(crate) fn finish_body(mut self) -> Result<(crate::put::Body, bool)> {
+    pub(crate) fn finish_body(mut self) -> Result<(crate::buffer::Body, bool)> {
         self.seal()?;
         let too_many = || encoding_error("too many rows for vec-<field>.bin's u32 counts");
         let rows = u32::try_from(self.rows).map_err(|_| too_many())?;
         let present = u32::try_from(self.present).map_err(|_| too_many())?;
         let dim = u32::try_from(self.dim).map_err(|_| too_many())?;
         let dir_offset = (HEADER_LEN as u64) + self.body.len();
-        let mut body = crate::put::Body::default();
+        let mut body = crate::buffer::Body::default();
         body.push(bytes::Bytes::from(header_bytes(dim, rows, present)));
         self.body.into_body(&mut body)?;
         body.push(bytes::Bytes::from(tail_bytes(
@@ -986,6 +990,121 @@ pub(crate) fn is_missing(err: &ItzmaError) -> bool {
     matches!(err, ItzmaError::CorruptSegment { reason, .. } if reason == MISSING)
 }
 
+/// One field's `vec-<field>.bin` as a segment section.
+pub(crate) struct NamedSection {
+    /// The field.
+    pub(crate) field: String,
+    /// Its dimension.
+    pub(crate) dim: usize,
+}
+
+fn give_named(field: String, values: Vec<Option<Vec<f32>>>) -> Box<dyn SectionValues> {
+    column(values, move |document, vector| {
+        document.named.insert(field.clone(), vector);
+    })
+}
+
+impl Section for NamedSection {
+    fn slot(&self) -> Slot {
+        Slot::Named(self.field.clone())
+    }
+    fn path(&self, namespace: &str, id: &str) -> Path {
+        named_path(namespace, id, &self.field)
+    }
+    fn writer(&self) -> Box<dyn SectionWriter> {
+        Box::new(NamedSectionWriter {
+            field: self.field.clone(),
+            inner: NamedWriter::new(self.dim),
+        })
+    }
+    fn required_when_digested(&self) -> bool {
+        true
+    }
+    fn open<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        namespace: &str,
+        id: &str,
+        rows: u64,
+        budget: &'a ReadBudget,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SectionRows + 'a>>>> {
+        let path = self.path(namespace, id);
+        Box::pin(async move {
+            let opened = NamedRows::open(store, path, rows, self.dim, budget).await?;
+            Ok(opened.map(|rows| {
+                Box::new(NamedSectionRows {
+                    field: &self.field,
+                    rows,
+                }) as Box<dyn SectionRows + 'a>
+            }))
+        })
+    }
+    fn fetch<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        path: &'a Path,
+        budget: &'a ReadBudget,
+        policy: &'a crate::fetch::FetchPolicy,
+    ) -> BoxFuture<'a, Result<bytes::Bytes>> {
+        Box::pin(fetch_bytes(store, path, budget, policy))
+    }
+    fn decode(&self, path: &str, bytes: &[u8], rows: u64) -> Result<Box<dyn SectionValues>> {
+        let decoded = decode(path, bytes, rows, self.dim)?;
+        let values = decoded
+            .per_row()
+            .into_iter()
+            .map(|row| row.map(<[f32]>::to_vec))
+            .collect();
+        Ok(give_named(self.field.clone(), values))
+    }
+    fn missing(&self) -> fn(&Path) -> ItzmaError {
+        missing
+    }
+    fn is_missing(&self) -> fn(&ItzmaError) -> bool {
+        is_missing
+    }
+    fn differs(&self) -> &'static str {
+        "an object already at this key differs from the named vector sidecar \
+         this range produces; if the manifest's segment is not live, delete it \
+         and rerun"
+    }
+}
+
+struct NamedSectionRows<'a> {
+    field: &'a str,
+    rows: NamedRows<'a>,
+}
+
+impl SectionRows for NamedSectionRows<'_> {
+    fn bytes_of(&self, rows: Range<u64>) -> u64 {
+        self.rows.bytes_of(rows)
+    }
+    fn values<'a>(&'a self, rows: Range<u64>) -> BoxFuture<'a, Result<Box<dyn SectionValues>>> {
+        Box::pin(async move {
+            let values = self.rows.rows(rows).await?;
+            Ok(give_named(self.field.to_owned(), values))
+        })
+    }
+}
+
+struct NamedSectionWriter {
+    field: String,
+    inner: NamedWriter,
+}
+
+impl SectionWriter for NamedSectionWriter {
+    fn push(&mut self, row: &RowExtras<'_>) -> Result<()> {
+        self.inner
+            .row(row.named.get(&self.field).map(Vec::as_slice))
+    }
+    fn spill_to(&mut self, spill: &crate::buffer::Spill) {
+        self.inner.spill_to(spill);
+    }
+    fn finish(self: Box<Self>) -> Result<(crate::buffer::Body, bool)> {
+        self.inner.finish_body()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::ObjectStoreExt;
@@ -1302,8 +1421,9 @@ mod tests {
     #[test]
     fn a_missing_named_sidecar_is_not_a_missing_payload_sidecar() {
         let err = missing(&named_path(NS, ID, FIELD));
-        assert!(is_missing(&err) && !crate::payload::is_missing(&err));
-        let err = crate::payload::missing(&crate::payload::payload_path(NS, ID));
+        assert!(is_missing(&err) && !crate::document::payload::is_missing(&err));
+        let err =
+            crate::document::payload::missing(&crate::document::payload::payload_path(NS, ID));
         assert!(!is_missing(&err));
     }
 

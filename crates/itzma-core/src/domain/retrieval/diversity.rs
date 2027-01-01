@@ -449,8 +449,9 @@ pub(crate) fn select(
             if let (Some(theirs), Some(mine), Some(Fingerprint::NearDuplicate { max_distance })) =
                 (other.vector, vector, &diversity.fingerprint)
             {
-                other.near_duplicate |=
-                    crate::search::distance(metric, theirs, mine) <= *max_distance;
+                if crate::dense::distance(metric, theirs, mine) <= *max_distance {
+                    other.near_duplicate = true;
+                }
             }
         }
     };

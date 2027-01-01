@@ -1,20 +1,27 @@
 //! The data model: documents, WAL operations, and the per-namespace schema.
 
-pub mod attrs;
+pub(crate) mod attrs;
 pub(crate) mod columnar;
 pub mod columns;
-pub mod geo;
+pub(crate) mod geo;
+pub(crate) mod geo_point;
+pub(crate) mod hit;
 pub mod layer;
-pub mod payload;
-pub mod predicate;
-
+pub(crate) mod payload;
+pub(crate) mod predicate;
+pub(crate) mod section;
+pub(crate) mod trace;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::AttrSchema;
+use crate::document::attrs::AttrSchema;
 use crate::error::{ItzmaError, Result};
+
+/// Rows per block. A constant of the version, so the layout is a function of
+/// the counts alone.
+pub(crate) const BLOCK_ROWS: usize = 256;
 
 /// One stored item: an id, a vector, and optional free-form JSON.
 ///

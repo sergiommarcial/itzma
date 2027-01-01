@@ -642,7 +642,7 @@ mod tests {
         let work = move || {
             let mut s = 0f32;
             for row in rows.chunks_exact(128) {
-                s += crate::search::distance(crate::document::Metric::L2, &q, row);
+                s += crate::dense::distance(crate::document::Metric::L2, &q, row);
             }
             s
         };
@@ -665,11 +665,7 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..200 {
             for row in small_rows.chunks_exact(128) {
-                std::hint::black_box(crate::search::distance(
-                    crate::document::Metric::L2,
-                    &q,
-                    row,
-                ));
+                std::hint::black_box(crate::dense::distance(crate::document::Metric::L2, &q, row));
             }
         }
         println!("500 x 128 inline: {:?}", start.elapsed() / 200);

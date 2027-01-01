@@ -42,12 +42,9 @@ use futures::stream::{self, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
-use crate::attr_index;
 use crate::error::{ItzmaError, Result};
-use crate::index;
 use crate::manifest::Manifest;
 use crate::put;
-use crate::sparse_index;
 use crate::{segment, wal, wal_codec};
 
 /// The default for [`GcOptions::min_age`]: 24 hours.
@@ -258,10 +255,34 @@ impl Covering {
     }
 }
 
+/// What each concept calls its index objects. Storage sorts a directory's
+/// objects by these; the facade says which parser is whose.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexNames {
+    pub(crate) dense: fn(&str) -> Option<u32>,
+    pub(crate) sparse: fn(&str) -> Option<u32>,
+    pub(crate) attr: fn(&str) -> Option<u32>,
+    pub(crate) named: fn(&str) -> Option<(&str, u32)>,
+}
+
+impl IndexNames {
+    /// For a caller that reads only the objects and their ages.
+    pub(crate) const NONE: Self = Self {
+        dense: |_| None,
+        sparse: |_| None,
+        attr: |_| None,
+        named: |_| None,
+    };
+}
+
 /// Group a listing of `segments/` by directory. Objects that sit directly
 /// under the prefix, and directories whose name is not a segment id, are not
 /// ours and are skipped.
-pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String, Found> {
+pub(crate) fn group(
+    prefix: &Path,
+    listing: Vec<ObjectMeta>,
+    names: IndexNames,
+) -> BTreeMap<String, Found> {
     let mut found: BTreeMap<String, Found> = BTreeMap::new();
     for meta in listing {
         let id = {
@@ -298,7 +319,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
         } else {
             entry.modified_ms = entry.modified_ms.max(modified_ms);
         }
-        if let Some(generation) = meta.location.filename().and_then(index::generation_of) {
+        if let Some(generation) = meta.location.filename().and_then(names.dense) {
             entry.indexes.push(FoundIndex {
                 generation,
                 path: meta.location.clone(),
@@ -306,11 +327,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
                 modified_ms,
             });
         }
-        if let Some(generation) = meta
-            .location
-            .filename()
-            .and_then(sparse_index::generation_of)
-        {
+        if let Some(generation) = meta.location.filename().and_then(names.sparse) {
             entry.sparse_indexes.push(FoundIndex {
                 generation,
                 path: meta.location.clone(),
@@ -318,7 +335,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
                 modified_ms,
             });
         }
-        if let Some(generation) = meta.location.filename().and_then(attr_index::generation_of) {
+        if let Some(generation) = meta.location.filename().and_then(names.attr) {
             entry.attr_indexes.push(FoundIndex {
                 generation,
                 path: meta.location.clone(),
@@ -326,11 +343,7 @@ pub(crate) fn group(prefix: &Path, listing: Vec<ObjectMeta>) -> BTreeMap<String,
                 modified_ms,
             });
         }
-        if let Some((field, generation)) = meta
-            .location
-            .filename()
-            .and_then(index::named_generation_of)
-        {
+        if let Some((field, generation)) = meta.location.filename().and_then(names.named) {
             entry
                 .named_indexes
                 .entry(field.to_owned())
@@ -594,6 +607,7 @@ pub(crate) async fn run(
     namespace: &str,
     manifest: &Manifest,
     options: &GcOptions,
+    names: IndexNames,
 ) -> Result<GcReport> {
     if options.fence_wal && manifest.wal_format < wal::FENCE_FORMAT_VERSION {
         return Err(ItzmaError::WalFormatTooOld {
@@ -606,7 +620,7 @@ pub(crate) async fn run(
     // a WAL object written in between has a seq past it too.
     let prefix = Path::from(format!("{namespace}/segments"));
     let listing: Vec<ObjectMeta> = store.list(Some(&prefix)).try_collect().await?;
-    let found = group(&prefix, listing);
+    let found = group(&prefix, listing, names);
     let covering = Covering::new(manifest, &found);
     let age = Age::new(now_millis(), options.min_age);
     let mut indexes = plan_indexes(manifest, &found, age);
@@ -796,6 +810,7 @@ async fn delete_one(store: &dyn ObjectStore, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dense;
     use crate::document::{Metric, Schema};
 
     fn to_fence(seq: u64) -> WalObject {
@@ -1162,7 +1177,7 @@ mod tests {
             .iter()
             .map(|(generation, age)| FoundIndex {
                 generation: *generation,
-                path: index::index_path("docs", &id, *generation),
+                path: dense::index_path("docs", &id, *generation),
                 size: 10,
                 modified_ms: NOW - age * HOUR_MS,
             })
@@ -1254,7 +1269,7 @@ mod tests {
         let (id, mut dir) = found(1, 1, 100);
         dir.indexes = vec![FoundIndex {
             generation: 1,
-            path: index::index_path("docs", &id, 1),
+            path: dense::index_path("docs", &id, 1),
             size: 10,
             modified_ms: NOW - 1_000 * HOUR_MS,
         }];
@@ -1285,7 +1300,7 @@ mod tests {
         let prefix = Path::from("docs/segments");
         let listing: Vec<ObjectMeta> = store.list(Some(&prefix)).try_collect().await.expect("list");
 
-        let found = group(&prefix, listing);
+        let found = group(&prefix, listing, crate::INDEX_NAMES);
         let dir = &found[&id];
         assert_eq!(dir.objects.len(), 5, "everything is still in the directory");
         let mut generations: Vec<u32> = dir.indexes.iter().map(|i| i.generation).collect();

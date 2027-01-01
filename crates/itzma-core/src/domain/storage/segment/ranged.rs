@@ -44,9 +44,10 @@ use crate::bloom::Bloom;
 use crate::budget::ReadBudget;
 use crate::columnar::{Bitmap, IdColumn};
 use crate::decoded::{DecodedRef, What};
+use crate::document::predicate::Predicate;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::{self, FetchPolicy};
-use crate::predicate::{BlockZones, Predicate, Tri};
+use crate::segment::prune::{BlockZones, Tri};
 
 /// How many bytes the opening suffix GET asks for. The directory of a segment
 /// of about 200 thousand rows fits, so opening is one round trip for most.
@@ -1070,7 +1071,7 @@ impl<'a> RangedSegment<'a> {
         };
         let Some(at) = fields
             .iter()
-            .position(|f| f.name == field && f.ty == crate::attrs::AttrType::GeoPoint)
+            .position(|f| f.name == field && f.ty == crate::document::attrs::AttrType::GeoPoint)
         else {
             return Ok(None);
         };
@@ -2888,9 +2889,9 @@ mod tests {
 
     fn typed_schema() -> crate::document::Schema {
         crate::document::Schema::new(4, crate::Metric::L2).with_attrs(
-            crate::attrs::AttrSchema::new()
-                .field("n", crate::attrs::AttrType::Number)
-                .field("s", crate::attrs::AttrType::Text),
+            crate::document::attrs::AttrSchema::new()
+                .field("n", crate::document::attrs::AttrType::Number)
+                .field("s", crate::document::attrs::AttrType::Text),
         )
     }
 
@@ -3109,7 +3110,7 @@ mod tests {
         let budget = ReadBudget::unlimited();
         let policy = FetchPolicy::local();
         let seg = open(&store, 4, &budget, &policy).await.expect("open");
-        let predicate = crate::predicate::Predicate::is_true("active");
+        let predicate = crate::document::predicate::Predicate::is_true("active");
         assert!(
             seg.eligible_of(&predicate, &[0, 1])
                 .await

@@ -4,8 +4,8 @@
 //! does not have to match across machines. It is deterministic for one input
 //! anyway, which keeps the tests exact: a small fixed generator, no `rand`.
 
+use crate::dense::kernels::l2;
 use crate::document::Metric;
-use crate::kernels::l2;
 
 /// Training uses at most this many sampled rows per centroid.
 const SAMPLE_PER_CENTROID: usize = 32;

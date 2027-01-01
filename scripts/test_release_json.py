@@ -26,14 +26,15 @@ CHANGELOG = """# Changelog
 """
 
 SOURCES = {
-    "crates/itzma-core/src/domain/durability/manifest.rs": "pub const FORMAT_VERSION: u32 = 1;\n",
+    "crates/itzma-core/src/domain/durability/manifest.rs": (
+        "pub const FORMAT_VERSION: u32 = 1;\n"
+        "pub const SEGMENT_FORMAT_VERSION: u32 = 3;\n"
+        "pub const DEFAULT_SEGMENT_FORMAT: u32 = 2;\n"
+    ),
     "crates/itzma-core/src/domain/durability/schema_object.rs": "pub const FORMAT_VERSION: u32 = 2;\n",
     "crates/itzma-core/src/domain/durability/wal.rs": (
         "pub const FORMAT_VERSION: u32 = SPARSE_FORMAT_VERSION;\n"
         "pub const SPARSE_FORMAT_VERSION: u32 = 5;\n"
-    ),
-    "crates/itzma-core/src/domain/storage/segment.rs": (
-        "pub const FORMAT_VERSION: u32 = 3;\npub const DEFAULT_FORMAT: u32 = 2;\n"
     ),
 }
 

@@ -21,7 +21,7 @@
 //! has `top_k` live rows, its cursor is exhausted, or the shared top-k bound
 //! proves the rest of it cannot beat what other sources have already
 //! found. An index algorithm only proposes rows through a
-//! [`Cursor`](crate::index::Cursor) (see [`index::Algorithm`](crate::index)), and
+//! [`Cursor`](crate::dense::index::Cursor) (see [`index::Algorithm`](crate::dense::index)), and
 //! its output is checked: a row past the segment is `CorruptIndex`, and a row
 //! repeated across batches is too.
 //!
@@ -39,23 +39,26 @@ use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::attr_index;
+use crate::attribute::eligible::goes_filter_first;
 use crate::attribute::eligible::{self, Ranked, Walk};
-use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
 use crate::decoded::DecodedRef;
+use crate::dense::index::{self, Algorithm, Candidate, Probe};
+use crate::dense::search;
 use crate::document::Metric;
+use crate::document::attrs::AttrSchema;
+use crate::document::hit::Hit;
+use crate::document::predicate::Predicate;
+use crate::document::trace::{
+    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
+};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FETCH_CONCURRENCY;
 use crate::fetch::FetchPolicy;
-use crate::index::{self, Algorithm, Candidate, Probe};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::predicate::Predicate;
-use crate::retrieval::trace::{
-    BatchRecord, DropReason, Recorder, RowRecord, SourceLabel, SourcePlan, SourceStop,
-};
-use crate::search::{self, Hit};
+use crate::segment::sidecars;
 use crate::segment::{self, Held, RangedSegment, SegmentView};
 
 /// The default for [`QueryOptions::rerank`], a guess until the recall harness
@@ -295,7 +298,7 @@ struct Indexed<'a> {
     /// The field's sidecar when the query searches a named vector field
     ///: its index numbers the rows that have a vector, and its
     /// vectors replace `data.bin`'s for the rerank.
-    named: Option<crate::named::NamedRows<'a>>,
+    named: Option<crate::dense::named::NamedRows<'a>>,
 }
 
 impl Indexed<'_> {
@@ -324,29 +327,6 @@ impl Indexed<'_> {
             Some(named) => named.size(),
         }
     }
-}
-
-/// The most resolved rows an indexed source scores directly instead of
-/// searching its vector index. Measured on a 100,000-row segment
-/// of dimension 32 (`attr_index/first/`, 2026-11-24): filter-first was 17%
-/// faster at 2,000 rows and 40% slower at 5,000, so the crossover is near
-/// 3,000; this is that rounded down to a power of two. Wider vectors make
-/// scoring each row dearer and move it down.
-pub const FILTER_FIRST_MAX_ROWS: usize = 2_048;
-
-/// Under [`FILTER_FIRST_MAX_ROWS`], a source goes filter-first only when the
-/// filter is selective: its resolved rows are at most four times what the
-/// cursor proposes first, or at most one in `FILTER_FIRST_SELECTIVITY` of the
-/// segment's rows. A filter keeping 10% of a segment finds `top_k` matches
-/// in the cursor's first few batches, cheaper than scoring every match.
-pub(crate) const FILTER_FIRST_SELECTIVITY: usize = 16;
-
-/// Whether a source of `rows` rows whose filter resolved to `resolved` rows,
-/// proposing `first_batch` candidates first, goes filter-first.
-pub(crate) fn goes_filter_first(resolved: usize, rows: u64, first_batch: usize) -> bool {
-    let selective = resolved <= first_batch.saturating_mul(4)
-        || (resolved as u64).saturating_mul(FILTER_FIRST_SELECTIVITY as u64) <= rows;
-    resolved <= FILTER_FIRST_MAX_ROWS && selective
 }
 
 /// Where a hit's attributes are: already in memory, in the data object, or
@@ -464,7 +444,7 @@ pub(crate) async fn run<'a>(
     // A fresh bound per attempt, never reused across a stale-read retry: a
     // bound built from the old manifest's sources could come from a
     // document the new manifest shadows.
-    let bound = crate::bound::Bound::new(q.top_k);
+    let bound = crate::dense::bound::Bound::new(q.top_k);
     let steps = plan(q, manifest);
     // The tail is read alongside the segments, and it is always its own,
     // newest source: the handle's view shares it between queries,
@@ -571,8 +551,8 @@ async fn open_source<'a>(
             let named = match q.field {
                 None => None,
                 Some(field) => {
-                    let path = crate::named::named_path(q.namespace, id, field);
-                    let rows = crate::named::NamedRows::open(
+                    let path = crate::dense::named::named_path(q.namespace, id, field);
+                    let rows = crate::dense::named::NamedRows::open(
                         q.store,
                         path.clone(),
                         segment.doc_count(),
@@ -580,7 +560,7 @@ async fn open_source<'a>(
                         q.budget,
                     )
                     .await?;
-                    Some(rows.ok_or_else(|| crate::named::missing(&path))?)
+                    Some(rows.ok_or_else(|| crate::dense::named::missing(&path))?)
                 }
             };
             let attr_candidates = match (attr_generation, q.resolvable_filter()) {
@@ -661,26 +641,22 @@ async fn read_named_run(q: &Query<'_>, ids: &[String], manifest: &Manifest) -> R
     let Some(field) = q.field else {
         return Ok(Layer::new());
     };
-    let fields: std::collections::BTreeMap<String, crate::document::VectorField> = [(
-        field.to_owned(),
-        crate::document::VectorField::new(q.dim, q.metric),
-    )]
-    .into();
+    let section: std::sync::Arc<dyn crate::document::section::Section> =
+        std::sync::Arc::new(crate::dense::named::NamedSection {
+            field: field.to_owned(),
+            dim: q.dim,
+        });
     let layers = try_join_all((0..ids.len()).map(|at| {
-        let fields = &fields;
+        let section = &section;
         async move {
             let id = &ids[at];
             // The sidecar is listed for this segment, so a missing one is a
             // stale read, not "no vectors here".
-            let required: std::collections::BTreeSet<String> = manifest
-                .named_segments
-                .get(field)
-                .filter(|segments| segments.contains(id))
-                .map(|_| field.to_owned())
-                .into_iter()
-                .collect();
-            let required = &required;
-            crate::sparse::fetch_with_sidecars(
+            let wanted = [sidecars::Wanted {
+                section: section.clone(),
+                required: manifest.lists(id, &section.slot()),
+            }];
+            sidecars::fetch(
                 q.store,
                 q.namespace,
                 id,
@@ -688,10 +664,7 @@ async fn read_named_run(q: &Query<'_>, ids: &[String], manifest: &Manifest) -> R
                 q.budget,
                 q.policy,
                 Lane::Query,
-                crate::sparse::Wanted {
-                    named: Some(crate::sparse::NamedWanted { fields, required }),
-                    ..crate::sparse::Wanted::default()
-                },
+                &wanted,
             )
             .await
         }
@@ -709,7 +682,7 @@ async fn search_source(
     q: &Query<'_>,
     sources: &[Source<'_>],
     at: usize,
-    bound: &crate::bound::Bound,
+    bound: &crate::dense::bound::Bound,
 ) -> Result<Vec<Scored>> {
     match &sources[at] {
         Source::Indexed(source) => search_indexed(q, sources, at, source, bound).await,
@@ -729,7 +702,7 @@ async fn search_indexed(
     sources: &[Source<'_>],
     at: usize,
     source: &Indexed<'_>,
-    bound: &crate::bound::Bound,
+    bound: &crate::dense::bound::Bound,
 ) -> Result<Vec<Scored>> {
     if let Some(recorder) = q.trace {
         let resolved = source
@@ -866,7 +839,7 @@ async fn search_eligible(
     sources: &[Source<'_>],
     at: usize,
     source: &Indexed<'_>,
-    bound: &crate::bound::Bound,
+    bound: &crate::dense::bound::Bound,
 ) -> Result<Vec<Scored>> {
     let rows: Vec<u32> = source.attr_candidates.iter().flatten().copied().collect();
     let (ids, vectors) =
@@ -1034,7 +1007,7 @@ async fn search_flat(
     sources: &[Source<'_>],
     at: usize,
     layer: &Arc<Layer>,
-    bound: &crate::bound::Bound,
+    bound: &crate::dense::bound::Bound,
 ) -> Result<Vec<Scored>> {
     // Distances computed once; each widening round *partitions* the
     // not-yet-returned suffix (`select_nth_unstable_by`, O(remaining)) for
@@ -1200,7 +1173,7 @@ async fn search_columnar(
     sources: &[Source<'_>],
     at: usize,
     run: &Run,
-    bound: &crate::bound::Bound,
+    bound: &crate::dense::bound::Bound,
 ) -> Result<Vec<Scored>> {
     // The views are `Arc` clones: dropping them on the pool frees nothing,
     // the run keeps them (the rule).
@@ -1834,7 +1807,7 @@ mod tests {
         let vector = [0.0, 0.0];
         let mut q = probe_query(&store, &vector, &budget, &policy, &options);
         q.trace = Some(&recorder);
-        let bound = crate::bound::Bound::new(1);
+        let bound = crate::dense::bound::Bound::new(1);
         bound.offer(&[0.0]);
         let Source::Indexed(source) = &sources[0] else {
             unreachable!()
@@ -1864,7 +1837,7 @@ mod tests {
         // The documents have no attributes, so no one of them is `x = true`.
         let none = QueryOptions::default().filter(Some(Predicate::is_true("x")));
         let q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &none);
-        let bound = crate::bound::Bound::new(q.top_k);
+        let bound = crate::dense::bound::Bound::new(q.top_k);
         let live = search_source(&q, &sources, 0, &bound)
             .await
             .expect("search");
@@ -1874,7 +1847,7 @@ mod tests {
         // stay on the hit so `finish` does not fetch them again.
         let all = QueryOptions::default().filter(Some(Predicate::IsNull("x".into())));
         let q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &all);
-        let bound = crate::bound::Bound::new(q.top_k);
+        let bound = crate::dense::bound::Bound::new(q.top_k);
         let live = search_source(&q, &sources, 0, &bound)
             .await
             .expect("search");
@@ -1886,7 +1859,7 @@ mod tests {
 
         let plain = QueryOptions::default();
         let q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &plain);
-        let bound = crate::bound::Bound::new(q.top_k);
+        let bound = crate::dense::bound::Bound::new(q.top_k);
         let live = search_source(&q, &sources, 0, &bound)
             .await
             .expect("search");
@@ -1981,7 +1954,7 @@ mod tests {
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 5;
 
-        let bound = crate::bound::Bound::new(q.top_k);
+        let bound = crate::dense::bound::Bound::new(q.top_k);
         let live = search_source(&q, &sources, 0, &bound)
             .await
             .expect("search");
@@ -2131,7 +2104,7 @@ mod tests {
         let mut q = probe_query(&store, &[0.0, 0.0], &budget, &policy, &options);
         q.top_k = 3; // more than the dishonest cursor will ever truly deliver
 
-        let bound = crate::bound::Bound::new(q.top_k);
+        let bound = crate::dense::bound::Bound::new(q.top_k);
         let err = match search_source(&q, &sources, 0, &bound).await {
             Ok(_) => panic!("a cursor that repeats a row across batches must not be trusted"),
             Err(e) => e,

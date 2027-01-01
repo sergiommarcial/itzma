@@ -9,13 +9,13 @@ use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
+use crate::document::attrs::AttrSchema;
+use crate::document::predicate::Predicate;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
 use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::predicate::Predicate;
 use crate::scan::merge::{Merge, Mode, Open};
 
 /// The page size when none is asked for.

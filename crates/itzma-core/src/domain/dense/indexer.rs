@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::budget::ReadBudget;
 use crate::cpu::{self, Cost, Lane};
+use crate::dense::index::{self, Kind, hnsw, sq8};
 use crate::document::Metric;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
-use crate::index::{self, Kind, hnsw, sq8};
 use crate::manifest::{self, IndexEntry};
 use crate::segment;
 
@@ -298,18 +298,17 @@ pub(crate) async fn index_named_segment(
     let budget = ReadBudget::new(read_budget);
     let data_path = segment::segment_path(namespace, id);
     let head = segment::peek(store, &data_path, &budget).await?;
-    let sidecar = crate::named::named_path(namespace, id, field);
-    let bytes = match crate::named::fetch_bytes(store, &sidecar, &budget, policy).await {
+    let sidecar = crate::dense::named::named_path(namespace, id, field);
+    let bytes = match crate::dense::named::fetch_bytes(store, &sidecar, &budget, policy).await {
         Ok(bytes) => bytes,
-        // A sidecar the manifest lists is damage or a stale read, not "no
-        // vectors".
-        Err(e) if crate::named::is_missing(&e) && !expect_sidecar => {
+        // A sidecar the manifest's digests name is damage, not "no vectors".
+        Err(e) if crate::dense::named::is_missing(&e) && !expect_sidecar => {
             return Ok(Outcome::SkippedSmall);
         }
         Err(e) => return Err(e),
     };
     let data_size = bytes.len() as u64;
-    let decoded = crate::named::decode(sidecar.as_ref(), &bytes, head.doc_count, dim)?;
+    let decoded = crate::dense::named::decode(sidecar.as_ref(), &bytes, head.doc_count, dim)?;
     let rows = decoded.vectors.len();
     if rows < options.min_rows || rows == 0 {
         return Ok(Outcome::SkippedSmall);

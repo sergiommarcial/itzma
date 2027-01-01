@@ -19,14 +19,14 @@ use std::sync::Arc;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde_json::Value;
 
+use crate::document::geo::{self, GeoPoint};
+use crate::document::predicate::Predicate;
+use crate::document::trace::{DropReason, RowRecord};
 use crate::error::Result;
 use crate::fetch::FETCH_CONCURRENCY;
-use crate::geo::{self, GeoPoint};
 use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::predicate::Predicate;
 use crate::retrieval::get::{GetOpen, open_one};
-use crate::retrieval::trace::{DropReason, RowRecord};
 use crate::segment::{GeoZone, Held, RangedSegment};
 
 /// How many blocks one round fetches together before the bound is looked at

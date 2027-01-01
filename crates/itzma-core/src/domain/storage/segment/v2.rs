@@ -53,9 +53,7 @@ use crate::error::{ItzmaError, Result};
 use crate::layer::Layer;
 
 pub(super) const VERSION: u32 = 2;
-/// Rows per block. A constant of the version, so the layout is a function of
-/// the counts alone.
-pub(crate) const BLOCK_ROWS: usize = 256;
+pub(crate) use crate::document::BLOCK_ROWS;
 /// Magic, version, dim, doc count, tombstone count, block rows.
 pub(super) const HEADER_LEN: usize = 4 + 4 + 4 + 8 + 8 + 4;
 /// Directory offset, directory length, magic.
@@ -1386,9 +1384,9 @@ mod tests {
 
     fn v3_schema() -> crate::document::Schema {
         crate::document::Schema::new(2, crate::Metric::L2).with_attrs(
-            crate::attrs::AttrSchema::new()
-                .field("n", crate::attrs::AttrType::Number)
-                .field("s", crate::attrs::AttrType::Text),
+            crate::document::attrs::AttrSchema::new()
+                .field("n", crate::document::attrs::AttrType::Number)
+                .field("s", crate::document::attrs::AttrType::Text),
         )
     }
 

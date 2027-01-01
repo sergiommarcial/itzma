@@ -4,15 +4,14 @@
 //! nothing the request's filter excludes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::get::Record;
+use super::handle::NamespaceHandle;
 use crate::document::ChunkIds;
-use crate::namespace::Namespace;
 use crate::scan::AttrColumns;
 
 /// The widest window a request may ask for: neighbours on each side of a
@@ -58,7 +57,7 @@ pub struct ContextAssembly {
     /// part of the serialized request: a request deserialized with that
     /// source and no handle is refused.
     #[serde(skip)]
-    pub parent_namespace: Option<ParentHandle>,
+    pub parent_namespace: Option<NamespaceHandle>,
 }
 
 impl ContextAssembly {
@@ -85,9 +84,9 @@ impl ContextAssembly {
     /// Read parents from `namespace`, a namespace of their own, at a snapshot
     /// taken in the same request.
     #[must_use]
-    pub fn parents_in(mut self, namespace: Arc<Namespace>) -> Self {
+    pub fn parents_in(mut self, namespace: impl Into<NamespaceHandle>) -> Self {
         self.parents = ParentSource::Namespace;
-        self.parent_namespace = Some(ParentHandle(namespace));
+        self.parent_namespace = Some(namespace.into());
         self
     }
 
@@ -103,22 +102,6 @@ impl ContextAssembly {
     pub fn hydrate(mut self, hydrate: ContextHydrate) -> Self {
         self.hydrate = hydrate;
         self
-    }
-}
-
-/// A handle to the namespace parents are read from, comparable by identity.
-#[derive(Clone)]
-pub struct ParentHandle(pub(crate) Arc<Namespace>);
-
-impl std::fmt::Debug for ParentHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ParentHandle({})", self.0.id())
-    }
-}
-
-impl PartialEq for ParentHandle {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

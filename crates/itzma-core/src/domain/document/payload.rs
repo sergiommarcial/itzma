@@ -33,17 +33,21 @@
 use std::ops::Range;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::path::Path;
 
 use crate::budget::ReadBudget;
 use crate::document::MAX_PAYLOAD_BYTES;
+use crate::document::section::{
+    RowExtras, Section, SectionRows, SectionValues, SectionWriter, Slot, column,
+};
 use crate::error::{ItzmaError, Result};
 
 const MAGIC: [u8; 4] = *b"ITZY";
 pub(crate) const FORMAT_VERSION: u32 = 1;
 /// Rows to a block, the same as `data.bin`'s.
-pub(crate) const BLOCK_ROWS: usize = crate::segment::BLOCK_ROWS;
+pub(crate) const BLOCK_ROWS: usize = crate::document::BLOCK_ROWS;
 /// Magic, format_version, rows.
 const HEADER_LEN: usize = 4 + 4 + 4;
 /// offset, len, body_len, codec.
@@ -149,7 +153,7 @@ fn tail_bytes(entries: &[Entry], dir_offset: u64, rows: u32) -> Vec<u8> {
 /// body's front.
 pub(crate) struct PayloadWriter {
     entries: Vec<Entry>,
-    body: crate::segment::Chunks,
+    body: crate::buffer::Chunks,
     lens: Vec<u32>,
     bytes: Vec<u8>,
     rows: u64,
@@ -160,7 +164,7 @@ impl PayloadWriter {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            body: crate::segment::Chunks::default(),
+            body: crate::buffer::Chunks::default(),
             lens: Vec::with_capacity(BLOCK_ROWS),
             bytes: Vec::new(),
             rows: 0,
@@ -210,7 +214,7 @@ impl PayloadWriter {
     }
 
     /// Spill the body's sealed chunks to files under `spill`.
-    pub(crate) fn spill_to(&mut self, spill: &crate::put::Spill) {
+    pub(crate) fn spill_to(&mut self, spill: &crate::buffer::Spill) {
         self.body.spill_to(spill);
     }
 
@@ -221,12 +225,12 @@ impl PayloadWriter {
     ///
     /// [`ItzmaError::CorruptSegment`] for more rows than the u32 row count
     /// holds, or a block that cannot be framed.
-    pub(crate) fn finish_body(mut self) -> Result<(crate::put::Body, bool)> {
+    pub(crate) fn finish_body(mut self) -> Result<(crate::buffer::Body, bool)> {
         self.seal()?;
         let rows = u32::try_from(self.rows)
             .map_err(|_| encoding_error("too many rows for payload.bin's u32 row count"))?;
         let dir_offset = (HEADER_LEN as u64) + self.body.len();
-        let mut body = crate::put::Body::default();
+        let mut body = crate::buffer::Body::default();
         body.push(Bytes::from(header_bytes(rows)));
         self.body.into_body(&mut body)?;
         body.push(Bytes::from(tail_bytes(&self.entries, dir_offset, rows)));
@@ -690,6 +694,85 @@ pub(crate) fn is_missing(err: &ItzmaError) -> bool {
     matches!(err, ItzmaError::CorruptSegment { reason, .. } if reason == MISSING)
 }
 
+/// `payload.bin` as a segment section.
+pub(crate) struct PayloadSection;
+
+fn give_payload(values: Vec<Option<Bytes>>) -> Box<dyn SectionValues> {
+    column(values, |document, payload| document.payload = Some(payload))
+}
+
+impl Section for PayloadSection {
+    fn slot(&self) -> Slot {
+        Slot::Payload
+    }
+    fn path(&self, namespace: &str, id: &str) -> Path {
+        payload_path(namespace, id)
+    }
+    fn writer(&self) -> Box<dyn SectionWriter> {
+        Box::new(PayloadWriter::new())
+    }
+    fn required_when_digested(&self) -> bool {
+        true
+    }
+    fn open<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        namespace: &str,
+        id: &str,
+        rows: u64,
+        budget: &'a ReadBudget,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SectionRows + 'a>>>> {
+        let (namespace, id) = (namespace.to_owned(), id.to_owned());
+        Box::pin(async move {
+            let opened = PayloadRows::open(store, &namespace, &id, rows, budget).await?;
+            Ok(opened.map(|r| Box::new(r) as Box<dyn SectionRows + 'a>))
+        })
+    }
+    fn fetch<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        path: &'a Path,
+        budget: &'a ReadBudget,
+        policy: &'a crate::fetch::FetchPolicy,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        Box::pin(fetch_bytes(store, path, budget, policy))
+    }
+    fn decode(&self, path: &str, bytes: &[u8], rows: u64) -> Result<Box<dyn SectionValues>> {
+        Ok(give_payload(decode(path, bytes, rows)?))
+    }
+    fn missing(&self) -> fn(&Path) -> ItzmaError {
+        missing
+    }
+    fn is_missing(&self) -> fn(&ItzmaError) -> bool {
+        is_missing
+    }
+    fn differs(&self) -> &'static str {
+        "an object already at this key differs from the payload sidecar this range \
+         produces; if the manifest's segment is not live, delete it and rerun"
+    }
+}
+
+impl SectionRows for PayloadRows<'_> {
+    fn bytes_of(&self, rows: Range<u64>) -> u64 {
+        self.bytes_of(rows)
+    }
+    fn values<'a>(&'a self, rows: Range<u64>) -> BoxFuture<'a, Result<Box<dyn SectionValues>>> {
+        Box::pin(async move { Ok(give_payload(self.rows(rows).await?)) })
+    }
+}
+
+impl SectionWriter for PayloadWriter {
+    fn push(&mut self, row: &RowExtras<'_>) -> Result<()> {
+        self.row(row.payload)
+    }
+    fn spill_to(&mut self, spill: &crate::buffer::Spill) {
+        self.spill_to(spill);
+    }
+    fn finish(self: Box<Self>) -> Result<(crate::buffer::Body, bool)> {
+        (*self).finish_body()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::ObjectStoreExt;
@@ -1136,7 +1219,7 @@ mod tests {
                 ))
             })
             .collect();
-        let write = |spill: Option<&crate::put::Spill>| {
+        let write = |spill: Option<&crate::buffer::Spill>| {
             let mut w = PayloadWriter::new();
             if let Some(spill) = spill {
                 w.spill_to(spill);

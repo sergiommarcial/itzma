@@ -196,6 +196,7 @@ impl Namespace {
             self.read_budget,
             &self.read_policy,
             &self.upload,
+            &crate::sections(&self.schema.vector_fields),
         )
         .await;
         match outcome {
@@ -313,7 +314,14 @@ impl Namespace {
     /// ```
     pub async fn gc(&self, options: &GcOptions) -> Result<GcReport> {
         let manifest = self.load_manifest().await?;
-        gc::run(&*self.store, &self.id, &manifest, options).await
+        gc::run(
+            &*self.store,
+            &self.id,
+            &manifest,
+            options,
+            crate::INDEX_NAMES,
+        )
+        .await
     }
 
     /// Compact if the WAL tail is long enough, then collect, and report what

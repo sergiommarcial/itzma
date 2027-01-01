@@ -13,7 +13,7 @@ use serde_json::{Map, Number, Value};
 
 use super::Reader;
 use super::v2::corrupt;
-use crate::attrs::{AttrSchema, AttrType};
+use crate::document::attrs::{AttrSchema, AttrType};
 use crate::error::{ItzmaError, Result};
 
 /// Most dictionary entries a text column holds; above it the column is plain.
@@ -735,7 +735,9 @@ impl ColumnBlock {
                 let lat = Numbers::read(r, k)?;
                 let lon = Numbers::read(r, k)?;
                 for row in 0..k {
-                    if crate::geo::GeoPoint::new(lat.as_f64(row), lon.as_f64(row)).is_err() {
+                    if crate::document::geo_point::GeoPoint::new(lat.as_f64(row), lon.as_f64(row))
+                        .is_err()
+                    {
                         return Err(r.corrupt(format!("{}: a geo point out of range", field.name)));
                     }
                 }
@@ -924,7 +926,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::attrs::{AttrSchema, AttrType};
+    use crate::document::attrs::{AttrSchema, AttrType};
 
     fn every_type() -> Fields {
         fields_of(

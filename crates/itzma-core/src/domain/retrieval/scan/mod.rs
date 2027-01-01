@@ -29,13 +29,13 @@ use serde_json::Value;
 
 use crate::budget::ReadBudget;
 use crate::cpu::Lane;
+use crate::document::predicate::Predicate;
 use crate::document::{Schema, SparseVector};
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
-use crate::layer::{self, Layer};
+use crate::layer::Layer;
 use crate::manifest::Manifest;
-use crate::namespace::is_stale_read;
-use crate::predicate::Predicate;
+use crate::retrieval::stale::is_stale_read;
 use crate::segment::Matrix;
 use crate::{view, wal};
 
@@ -312,7 +312,7 @@ pub(crate) fn validate(options: &ScanOptions, schema: &Schema) -> Result<()> {
 /// What `scan`, `get` and `lookup` share.
 pub(crate) fn check_projection(
     attrs: &AttrColumns,
-    schema: &crate::attrs::AttrSchema,
+    schema: &crate::document::attrs::AttrSchema,
 ) -> Result<()> {
     if let AttrColumns::Fields(names) = attrs {
         if schema.is_free_form() {
@@ -487,7 +487,7 @@ async fn read_tail(
     budget: &ReadBudget,
 ) -> Result<Arc<Layer>> {
     let log = wal::stream_log(store, namespace, folded, budget, Lane::Maintenance).await?;
-    let (layer, _) = layer::fold_log(log).await?;
+    let (layer, _) = wal::fold_log(log).await?;
     Ok(Arc::new(layer))
 }
 

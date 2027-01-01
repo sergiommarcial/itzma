@@ -41,6 +41,7 @@ use std::io::Read;
 
 use bytes::Bytes;
 
+use crate::columns::Extras;
 use crate::columns::{AttrColumn, DocColumns};
 use crate::document::{Document, SparseVector, WalOp};
 use crate::error::{ItzmaError, Result};
@@ -146,18 +147,6 @@ pub(crate) fn fenced(path: &str) -> ItzmaError {
 /// Whether `err` is what [`fenced`] builds.
 pub(crate) fn is_fenced(err: &ItzmaError) -> bool {
     matches!(err, ItzmaError::CorruptWal { reason, .. } if reason == FENCED)
-}
-
-/// What a batch's body carries beyond the plain columns, and so which gate
-/// levels writing it needs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Extras {
-    /// A sparse column: needs [`crate::wal::SPARSE_FORMAT_VERSION`].
-    pub(crate) sparse: bool,
-    /// A payload column: needs [`crate::wal::PAYLOAD_FORMAT_VERSION`].
-    pub(crate) payload: bool,
-    /// A named-vector column: needs [`crate::wal::NAMED_VECTORS_FORMAT_VERSION`].
-    pub(crate) named: bool,
 }
 
 /// A keyed object and the `body_len` in its header, which a later attempt

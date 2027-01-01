@@ -14,17 +14,10 @@
 //! rest) but is still a value to `IsNull` and `IsNotNull`. This build cannot
 //! write one, so it only comes from a hand-made object.
 
-mod block;
-mod columns;
-mod passes;
-
-pub(crate) use block::{BlockZones, Tri};
-pub(crate) use passes::Passes;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::attrs::{AttrSchema, AttrType};
+use crate::document::attrs::{AttrSchema, AttrType};
 use crate::error::{ItzmaError, Result};
 
 /// How a number field is compared with a value.
@@ -48,7 +41,7 @@ impl Compare {
     // Exact equality is the semantics: a stored number equals a value when the
     // two `f64`s are the same.
     #[allow(clippy::float_cmp)]
-    fn apply(self, field: f64, value: f64) -> bool {
+    pub(crate) fn apply(self, field: f64, value: f64) -> bool {
         match self {
             Self::Eq => field == value,
             Self::Ne => field != value,
@@ -184,15 +177,15 @@ pub enum Predicate {
     /// A set field is present and has no elements. A null field is not empty.
     IsEmpty(String),
     /// Experimental. A `geo_point` field is within `radius_m` metres of `center`, the edge
-    /// included, by [`geo::distance_m`](crate::geo::distance_m). A
+    /// included, by [`geo::distance_m`](crate::document::geo::distance_m). A
     /// record with no location is never within.
     GeoRadius {
         /// The field.
         field: String,
         /// The center.
-        center: crate::geo::GeoPoint,
+        center: crate::document::geo_point::GeoPoint,
         /// The radius in metres, from 0 to
-        /// [`MAX_RADIUS_M`](crate::geo::MAX_RADIUS_M).
+        /// [`MAX_RADIUS_M`](crate::document::geo::MAX_RADIUS_M).
         radius_m: f64,
     },
     /// A `geo_point` field is inside a latitude and longitude box, every edge
@@ -242,7 +235,7 @@ impl Predicate {
     /// Experimental. A `geo_point` field is within `radius_m` metres of `center`.
     pub fn geo_radius(
         field: impl Into<String>,
-        center: crate::geo::GeoPoint,
+        center: crate::document::geo_point::GeoPoint,
         radius_m: f64,
     ) -> Self {
         Self::GeoRadius {
@@ -364,10 +357,10 @@ impl Predicate {
                 radius_m,
             } => {
                 expect(schema, field, AttrType::GeoPoint)?;
-                crate::geo::GeoPoint::new(center.lat, center.lon).map_err(|_| {
-                    ItzmaError::InvalidQuery("geo radius: the center is not a valid point")
-                })?;
-                if !(0.0..=crate::geo::MAX_RADIUS_M).contains(radius_m) {
+                crate::document::geo_point::GeoPoint::new(center.lat, center.lon).map_err(
+                    |_| ItzmaError::InvalidQuery("geo radius: the center is not a valid point"),
+                )?;
+                if !(0.0..=crate::document::geo::MAX_RADIUS_M).contains(radius_m) {
                     return Err(ItzmaError::InvalidQuery(
                         "geo radius: radius_m must be finite, from 0 to half the circumference",
                     ));
@@ -449,16 +442,16 @@ impl Predicate {
                 field,
                 center,
                 radius_m,
-            } => crate::geo::point_in(attrs, field)
-                .is_some_and(|p| crate::geo::distance_m(*center, p) <= *radius_m),
+            } => crate::document::geo::point_in(attrs, field)
+                .is_some_and(|p| crate::document::geo::distance_m(*center, p) <= *radius_m),
             Self::GeoBox {
                 field,
                 south,
                 west,
                 north,
                 east,
-            } => crate::geo::point_in(attrs, field)
-                .is_some_and(|p| crate::geo::in_box(p, *south, *west, *north, *east)),
+            } => crate::document::geo::point_in(attrs, field)
+                .is_some_and(|p| crate::document::geo::in_box(p, *south, *west, *north, *east)),
         }
     }
 }
@@ -569,10 +562,12 @@ mod tests {
 
     #[test]
     fn geo_predicates_truth_table() {
-        let madrid = crate::geo::GeoPoint::new(40.4168, -3.7038).unwrap();
+        let madrid = crate::document::geo_point::GeoPoint::new(40.4168, -3.7038).unwrap();
         let toledo = located(39.8628, -4.0273);
-        let edge =
-            crate::geo::distance_m(madrid, crate::geo::GeoPoint::new(39.8628, -4.0273).unwrap());
+        let edge = crate::document::geo::distance_m(
+            madrid,
+            crate::document::geo_point::GeoPoint::new(39.8628, -4.0273).unwrap(),
+        );
         let within = |r: f64| Predicate::geo_radius("loc", madrid, r);
         assert!(within(100_000.0).matches(Some(&toledo)));
         assert!(!within(10_000.0).matches(Some(&toledo)));
@@ -601,13 +596,13 @@ mod tests {
     #[test]
     fn geo_predicates_are_checked() {
         let schema = geo_schema();
-        let here = crate::geo::GeoPoint::new(0.0, 0.0).unwrap();
+        let here = crate::document::geo_point::GeoPoint::new(0.0, 0.0).unwrap();
         assert!(
             Predicate::geo_radius("loc", here, 0.0)
                 .check(&schema)
                 .is_ok()
         );
-        for radius in [-1.0, f64::NAN, crate::geo::MAX_RADIUS_M * 2.0] {
+        for radius in [-1.0, f64::NAN, crate::document::geo::MAX_RADIUS_M * 2.0] {
             assert!(
                 matches!(
                     Predicate::geo_radius("loc", here, radius).check(&schema),

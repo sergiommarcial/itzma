@@ -10,9 +10,21 @@
 //! against a namespace's schema the way `upsert` checks documents, column by
 //! column.
 
-use crate::attrs::{AttrType, MAX_SET_ELEMENTS};
+use crate::document::attrs::{AttrType, MAX_SET_ELEMENTS};
 use crate::document::{self, Schema};
 use crate::error::{ItzmaError, Result};
+
+/// What a batch's body carries beyond the plain columns, and so which gate
+/// levels writing it needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Extras {
+    /// A sparse column: needs [`crate::wal::SPARSE_FORMAT_VERSION`].
+    pub(crate) sparse: bool,
+    /// A payload column: needs [`crate::wal::PAYLOAD_FORMAT_VERSION`].
+    pub(crate) payload: bool,
+    /// A named-vector column: needs [`crate::wal::NAMED_VECTORS_FORMAT_VERSION`].
+    pub(crate) named: bool,
+}
 
 /// A batch of upserts as columns. Build it with [`DocColumns::new`], then
 /// [`with_attr`](Self::with_attr) and [`with_sparse`](Self::with_sparse);
@@ -565,8 +577,8 @@ impl DocColumns {
     }
 
     /// What the batch carries beyond its plain columns.
-    pub(crate) fn extras(&self) -> crate::wal_codec::Extras {
-        crate::wal_codec::Extras {
+    pub(crate) fn extras(&self) -> Extras {
+        Extras {
             sparse: self.has_sparse(),
             payload: self.has_payload(),
             named: self.has_named(),
@@ -708,7 +720,7 @@ impl AttrColumn {
             AttrColumn::GeoPoint { valid, lat, lon } => {
                 for row in (0..valid.len()).filter(|&row| valid[row]) {
                     if lat[row].is_finite() && lon[row].is_finite() {
-                        crate::geo::GeoPoint::new(lat[row], lon[row])?;
+                        crate::document::geo_point::GeoPoint::new(lat[row], lon[row])?;
                     }
                 }
                 (0..valid.len())

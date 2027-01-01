@@ -145,7 +145,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "past the block")]
     fn a_column_row_past_the_block_panics_like_a_json_one() {
-        let fields = crate::segment::columns::fields_of(&crate::attrs::AttrSchema::new());
+        let fields = crate::segment::columns::fields_of(&crate::document::attrs::AttrSchema::new());
         let block = ColumnBlock::from_rows(&fields, &[None, None]).unwrap();
         AttrRows::Columns(Arc::new(block)).stored(2);
     }

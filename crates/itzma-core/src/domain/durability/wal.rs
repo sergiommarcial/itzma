@@ -27,6 +27,7 @@ use crate::cpu::{self, Cost, Lane};
 use crate::document::WalOp;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FETCH_CONCURRENCY;
+use crate::layer::Layer;
 use crate::wal_codec::{self, Peek};
 
 /// The newest WAL object format this build reads, and so the highest
@@ -725,6 +726,39 @@ fn decode_object(path: &Path, bytes: &[u8]) -> Result<WalEntry> {
         return Err(wal_codec::fenced(path.as_ref()));
     }
     wal_codec::decode(path.as_ref(), bytes)
+}
+
+/// Fold a stream of log entries, in order, into a layer of their own, one
+/// entry at a time, and return it with the seq of the last entry (`None` for
+/// an empty stream). Overlaying the result on older layers equals replaying
+/// the entries on top of them (see [`Layer::overlay`]).
+pub(crate) async fn fold_log(
+    mut log: BoxStream<'_, Result<(u64, WalEntry)>>,
+) -> Result<(Layer, Option<u64>)> {
+    let mut layer = Layer::new();
+    let mut last = None;
+    while let Some((seq, entry)) = log.try_next().await? {
+        layer.apply_entry(entry);
+        last = Some(seq);
+    }
+    Ok((layer, last))
+}
+
+/// Folding WAL batches into a [`Layer`], in log order.
+impl Layer {
+    /// Apply every operation of one WAL entry, in order.
+    pub fn apply_entry(&mut self, entry: WalEntry) {
+        for op in entry.ops {
+            self.apply(op);
+        }
+    }
+
+    /// Apply every operation of every entry, in log order.
+    pub fn apply_log(&mut self, log: Vec<(u64, WalEntry)>) {
+        for (_seq, entry) in log {
+            self.apply_entry(entry);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,9 +13,9 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::attr_index::{self, FieldBuild, Kind, Value};
-use crate::attrs::AttrSchema;
 use crate::budget::ReadBudget;
 use crate::cpu::Lane;
+use crate::document::attrs::AttrSchema;
 use crate::error::{ItzmaError, Result};
 use crate::fetch::FetchPolicy;
 use crate::manifest::{self, AttrIndexEntry};
@@ -105,7 +105,7 @@ pub(crate) async fn index_segment(
     if have.is_some() && !options.rebuild {
         return Ok(Outcome::AlreadyIndexed);
     }
-    let indexed_fields: Vec<(String, crate::attrs::AttrType)> = attrs
+    let indexed_fields: Vec<(String, crate::document::attrs::AttrType)> = attrs
         .indexed_field_names()
         .map(|name| (name.to_string(), attrs.get(name).expect("declared")))
         .collect();
@@ -129,7 +129,8 @@ pub(crate) async fn index_segment(
         for (name, ty) in &indexed_fields {
             let pairs = per_field.get_mut(name).expect("seeded above");
             match ty {
-                crate::attrs::AttrType::TextSet | crate::attrs::AttrType::NumberSet => {
+                crate::document::attrs::AttrType::TextSet
+                | crate::document::attrs::AttrType::NumberSet => {
                     for value in attr_index::field_elements(doc.attrs.as_ref(), name, *ty) {
                         pairs.push((value, row));
                     }

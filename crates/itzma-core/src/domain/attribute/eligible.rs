@@ -9,10 +9,33 @@ use std::ops::Range;
 
 use serde_json::Value;
 
+use crate::document::predicate::Predicate;
+use crate::document::trace::{BatchRecord, DropReason, Recorder, RowRecord, SourceStop};
 use crate::error::Result;
-use crate::predicate::Predicate;
-use crate::retrieval::trace::{BatchRecord, DropReason, Recorder, RowRecord, SourceStop};
 use crate::segment::RangedSegment;
+
+/// The most resolved rows an indexed source scores directly instead of
+/// searching its vector index. Measured on a 100,000-row segment
+/// of dimension 32 (`attr_index/first/`, 2026-11-24): filter-first was 17%
+/// faster at 2,000 rows and 40% slower at 5,000, so the crossover is near
+/// 3,000; this is that rounded down to a power of two. Wider vectors make
+/// scoring each row dearer and move it down.
+pub const FILTER_FIRST_MAX_ROWS: usize = 2_048;
+
+/// Under [`FILTER_FIRST_MAX_ROWS`], a source goes filter-first only when the
+/// filter is selective: its resolved rows are at most four times what the
+/// cursor proposes first, or at most one in `FILTER_FIRST_SELECTIVITY` of the
+/// segment's rows. A filter keeping 10% of a segment finds `top_k` matches
+/// in the cursor's first few batches, cheaper than scoring every match.
+pub(crate) const FILTER_FIRST_SELECTIVITY: usize = 16;
+
+/// Whether a source of `rows` rows whose filter resolved to `resolved` rows,
+/// proposing `first_batch` candidates first, goes filter-first.
+pub(crate) fn goes_filter_first(resolved: usize, rows: u64, first_batch: usize) -> bool {
+    let selective = resolved <= first_batch.saturating_mul(4)
+        || (resolved as u64).saturating_mul(FILTER_FIRST_SELECTIVITY as u64) <= rows;
+    resolved <= FILTER_FIRST_MAX_ROWS && selective
+}
 
 /// One resolved row with its exact distance (lower is closer).
 pub(crate) struct Ranked {
