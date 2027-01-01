@@ -142,8 +142,34 @@ jobs:
         if: failure()
         run: docker compose logs minio
 
+  # The store adapters depend on itzma-store, not on itzma-core, so a pull
+  # request that leaves them and their build alone skips their jobs. Any other
+  # event runs them.
+  changes:
+    name: what changed
+    runs-on: ubuntu-latest
+    outputs:
+      adapters: ${{ steps.diff.outputs.adapters }}
+    steps:
+      # Two commits: a pull request's merge commit and its base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2
+      - id: diff
+        run: |
+          adapters=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            paths='^(crates/itzma-store|Cargo\.(toml|lock)$|compose\.yaml$|Makefile$|scripts/azurite_sas\.py$|\.github/workflows/ci\.yml$)'
+            grep -qE "$paths" <<< "$files" || adapters=false
+          fi
+          echo "adapters=$adapters" >> "$GITHUB_OUTPUT"
+
   test-gcs:
     name: test (GCS, storage-testbench)
+    needs: changes
+    if: needs.changes.outputs.adapters == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -163,6 +189,8 @@ jobs:
 
   test-azure:
     name: test (Azure, Azurite)
+    needs: changes
+    if: needs.changes.outputs.adapters == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -182,6 +210,8 @@ jobs:
 
   test-aws:
     name: test (AWS, MinIO)
+    needs: changes
+    if: needs.changes.outputs.adapters == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
