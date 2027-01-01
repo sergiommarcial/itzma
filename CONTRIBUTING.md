@@ -39,6 +39,11 @@ runs the tests against MinIO, and `make py` runs the Python bridge's checks.
   does and what errors it returns.
 - A change to the Python API updates the type stubs (`_itzma.pyi`) and the
   tests in `py-itzma/tests`, in both the sync and async form.
+- `itzma-core` is laid out by domain: one directory per context under
+  `src/domain/`, use cases in `src/application/`. The map and its diagrams
+  are in [docs/diagrams](docs/diagrams/README.md). `make boundaries` fails on
+  a new import the map does not allow, and `make diagrams-check` on a diagram
+  that no longer matches it.
 - Add a line under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for
   anything a user would notice.
 - Run `make ci` before opening the pull request.

@@ -42,7 +42,7 @@ PY_BASE_PYTHON = $(shell $(PY_VENV_PYTHON) -c 'import os, sys; print(os.path.rea
 	format doc-open \
 	py-env py-dev py-rust py-rust-one py-lint py-format py-test py \
 	release-test demo-results synthetic package \
-	ci clean clean-all clean-repo clean-docker clean-session clean-caches clean-check
+	ci clean clean-all clean-repo clean-docker clean-session clean-caches clean-check context-graph boundaries boundaries-update boundaries-rename diagrams-check patterns
 
 ##@ General
 
@@ -192,6 +192,26 @@ format: check-cargo ## Reformat the code with rustfmt, writing changes
 doc-open: check-cargo ## Build rustdoc and open it in the browser
 	cargo doc --locked --no-deps -p itzma-core --open
 
+##@ Architecture
+
+context-graph: ## Regenerate docs/architecture/import-graph.md
+	env -u PYTHONHOME python3 scripts/context_graph.py
+
+boundaries: ## Fail on an import the context map does not allow and that is not already listed
+	env -u PYTHONHOME python3 scripts/context_graph.py --check
+
+boundaries-update: ## Take fixed violations off docs/architecture/boundaries-allowed.txt
+	env -u PYTHONHOME python3 scripts/context_graph.py --update
+
+boundaries-rename: ## A module moved: RENAME="old=new .." carries its listed violations over
+	env -u PYTHONHOME python3 scripts/context_graph.py --rename $(RENAME)
+
+diagrams-check: ## Check the diagrams, the context map and the links between the docs
+	env -u PYTHONHOME python3 scripts/architecture_docs.py diagrams
+
+patterns: ## Check every pattern's code and test still exist
+	env -u PYTHONHOME python3 scripts/architecture_docs.py patterns
+
 ##@ Python bridge
 
 py-env: check-uv ## Create py-itzma/.venv with the dev dependencies
@@ -225,7 +245,7 @@ py: py-rust py-lint py-test ## Everything CI's python job runs
 
 ##@ Release
 
-release-test: check-uv ## Test scripts/release.py, release_json.py, readme_check.py, synthetic.py and cleanup.sh (version bumps, changelog, tag checks, release.json, README against the build, deterministic data, what a cleanup removes and keeps)
+release-test: check-uv ## Test the scripts/ tools: release, release.json, README check, synthetic data, cleanup and the architecture checks (version bumps, changelog, tag checks, release.json, README against the build, deterministic data, what a cleanup removes and keeps)
 	uv run --no-project --with pytest pytest -q scripts
 
 demo-results: ## Run the demos that chart their results into DIR (default dist/): VERSION=X.Y.Z [DIR=<folder>] [SIZE=small|full], as Publish does at a tag
@@ -240,7 +260,7 @@ package: check-cargo check-uv ## Build what a release publishes, without publish
 
 ##@ CI
 
-ci: lint release-test test py ## Run what .github/workflows/ci.yml runs on stable, without docker (test-s3 and test-msrv cover the other two test jobs)
+ci: lint release-test boundaries diagrams-check patterns test py ## Run what .github/workflows/ci.yml runs on stable, without docker (test-s3 and test-msrv cover the other two test jobs)
 
 ##@ Cleanup
 
