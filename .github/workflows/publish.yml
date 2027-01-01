@@ -194,13 +194,42 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          # The distributions only: the run also holds the demo results.
+          pattern: "{wheel-*,sdist}"
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
 
+  # The demos that chart their results, at the tag, so each file carries its
+  # version. The release attaches them beside release.json and the site's sync
+  # reads them. A job of their own, so a failed release upload reruns without
+  # them. They count requests and bytes and time nothing, so they are built
+  # without LTO.
+  demos:
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: run the demos that chart their results
+        run: python3 scripts/demo_results.py "${TAG#v}" --out demo-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-results
+          path: demo-results/*.json
+          if-no-files-found: error
+          overwrite: true
+
   github-release:
-    needs: pypi
+    needs: [pypi, demos]
     # ci is skipped when it already passed; without this the skip would
     # cascade down the chain.
     if: ${{ !failure() && !cancelled() }}
@@ -211,17 +240,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      # The demos that chart their results, at the tag, so each file carries its version. They
-      # go up beside release.json and the site's sync reads them.
-      - name: run the demos that chart their results
-        run: python3 scripts/demo_results.py "${TAG#v}" --out dist
       - name: create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
