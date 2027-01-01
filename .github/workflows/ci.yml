@@ -87,9 +87,18 @@ jobs:
         with:
           shared-key: tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: unit, integration, and doctests
+      # nextest runs the tests of every binary side by side; cargo test runs
+      # one binary at a time. It does not run doctests, hence the second step.
+      - if: matrix.toolchain == 'stable'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest
+      - name: unit and integration tests
         if: matrix.toolchain == 'stable'
-        run: cargo test --locked
+        run: cargo nextest run --locked
+      - name: doctests
+        if: matrix.toolchain == 'stable'
+        run: cargo test --locked --doc
       # The floor claim is that everything compiles on 1.87, benches and
       # tests included; the stable job runs the tests.
       - name: everything builds on the floor
@@ -119,11 +128,14 @@ jobs:
         with:
           shared-key: tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest
       - name: start MinIO and create the bucket
         run: docker compose up -d --wait
-      # Not the doctests: none of them reaches a store.
+      # Integration tests only: no unit test or doctest reaches a store.
       - name: storage tests against S3
-        run: cargo test --locked --tests
+        run: cargo nextest run --locked --test '*'
         env:
           ITZMA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
       - name: MinIO logs
