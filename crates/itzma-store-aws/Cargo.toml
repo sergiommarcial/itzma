@@ -7,6 +7,7 @@ edition.workspace = true
 rust-version = "1.94.1"
 description = "An object_store::ObjectStore over Amazon's official S3 SDK"
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["object-storage", "s3", "aws", "object-store", "itzma"]
@@ -34,5 +35,5 @@ sha2 = "0.11"
 # A fake HTTP client for the multipart checksum test; already in the tree
 # through aws-sdk-s3.
 aws-smithy-runtime-api = { version = "1.19", features = ["client"] }
-itzma-store = { path = "../itzma-store", version = "=0.7.0", features = ["conformance"] }
+itzma-store = { path = "../itzma-store", version = "=0.8.0", features = ["conformance"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

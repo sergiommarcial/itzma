@@ -218,7 +218,8 @@ py-format: py-env ## Reformat the Python package with ruff and apply its safe fi
 	cd $(PY_DIR) && uv run --no-sync ruff format . && uv run --no-sync ruff check --fix .
 
 py-test: py-dev ## Run the Python tests (MinIO, storage-testbench and Azurite too when their ITZMA_TEST_*_ENDPOINT is set)
-	cd $(PY_DIR) && uv run --no-sync pytest
+	cd $(PY_DIR) && uv run --no-sync pytest -n 4 -m "not serial"
+	cd $(PY_DIR) && uv run --no-sync pytest -m serial
 
 py: py-rust py-lint py-test ## Everything CI's python job runs
 

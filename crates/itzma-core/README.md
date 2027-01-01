@@ -6,9 +6,11 @@ and the data. Any process that can reach the bucket can write, and any can
 query. Correctness rests on two things the object store already does:
 put-if-absent and conditional update.
 
+Documentation and guides are at [itzma.dev](https://itzma.dev).
+
 ```toml
 [dependencies]
-itzma-core = "0.6"
+itzma-core = "0.8"
 object_store = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

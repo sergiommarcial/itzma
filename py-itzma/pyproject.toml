@@ -26,6 +26,8 @@ classifiers = [
 ]
 
 [project.urls]
+Homepage = "https://itzma.dev"
+Documentation = "https://itzma.dev/docs/"
 Repository = "https://github.com/sergiommarcial/itzma"
 Changelog = "https://github.com/sergiommarcial/itzma/blob/main/CHANGELOG.md"
 
@@ -41,6 +43,7 @@ dev = [
     "pyarrow>=14",
     "pytest>=8",
     "pytest-asyncio>=0.24",
+    "pytest-xdist>=3",
     "ruff>=0.6",
 ]
 
@@ -52,6 +55,7 @@ features = ["extension-module"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = ["serial: measures timing, so it runs alone, after the parallel tests"]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["tests", "demos", "../scripts"]

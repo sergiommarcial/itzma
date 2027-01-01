@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Conformance checks for an object_store::ObjectStore that itzma runs on"
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["object-storage", "object-store", "testing", "conformance"]

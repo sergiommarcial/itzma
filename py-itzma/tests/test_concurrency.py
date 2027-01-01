@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import pytest
 from conftest import Model, assert_hits, random_rows, schema
 
 import itzma
@@ -83,6 +84,7 @@ async def test_gathered_queries_agree(ns_id: str) -> None:
     assert all(r.ids == expected for r in results)
 
 
+@pytest.mark.serial
 async def test_the_loop_is_not_blocked(ns_id: str) -> None:
     ns = big_namespace(ns_id)
     ans = itzma.AsyncNamespace(ns._ns)  # the same Rust handle, async face
