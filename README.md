@@ -63,6 +63,9 @@ Documentation and guides are at [itzma.dev](https://itzma.dev).
 
 Rust: add `itzma-core` from crates.io. Python: `pip install itzma` (wheels for macOS and Linux, Python 3.10 and later; see [py-itzma](py-itzma/README.md)). This example uses the in-memory store.
 
+> [!WARNING]
+> **Deprecation:** Python 3.10 is deprecated and 0.10.0 will drop it. 0.9.x is the last series that runs on 3.10; move to Python 3.11 or later. On 3.10 there is no fixed `pyarrow` (26.0.1, for a flaw in its Brotli decoder).
+
 ```toml
 [dependencies]
 itzma-core = "0.9"
@@ -165,7 +168,8 @@ Writes also take NumPy arrays (`ids=`, `vectors=`, `attrs=`) and Arrow, Polars o
 
 A batch is one object and is refused above 64 MiB uncompressed (`BatchTooLarge`). Split bigger loads into several batches; each is atomic, the whole is not.
 
-A write that fails after the request was sent may or may not have landed. A plain retry can append it twice, which is harmless for the end state of upserts and deletes but can overwrite a newer write to the same id. For loads that must land once, use the keyed forms, `upsert_keyed` and `delete_keyed`, with a `WriteKey`: `WriteKey::new(key)` on the first attempt, `WriteKey::retry(key, from)` on a retry, which looks for the key from sequence `from` on and returns the original's sequence number if it finds it.
+> [!IMPORTANT]
+> A write that fails after the request was sent may or may not have landed. A plain retry can append it twice, which is harmless for the end state of upserts and deletes but can overwrite a newer write to the same id. For loads that must land once, use the keyed forms, `upsert_keyed` and `delete_keyed`, with a `WriteKey`: `WriteKey::new(key)` on the first attempt, `WriteKey::retry(key, from)` on a retry, which looks for the key from sequence `from` on and returns the original's sequence number if it finds it.
 
 ```rust
 use std::sync::Arc;
@@ -331,9 +335,10 @@ greater than its east edge crosses the antimeridian. A missing point never
 matches those filters. Search can also report each hit's distance from a
 separate origin.
 
-Geographic points are experimental. They require WAL gate level 12.
-WAL objects keep versions 2–5, and typed segment format 3 stores points
-in column tag 5.
+> [!NOTE]
+> Geographic points are experimental. They require WAL gate level 12.
+> WAL objects keep versions 2–5, and typed segment format 3 stores points
+> in column tag 5.
 
 ## Record payloads
 
@@ -577,7 +582,10 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **`compact`** folds the WAL tail into a new segment and publishes it with one conditional manifest update. When there are more than `max_segments` (default 8) live segments, or one is at `max_segment_bytes` (default 128 MiB), it merges instead, into size-capped segments, streaming the inputs. A segment's bytes depend only on its WAL range, so a rerun after a crash writes the same object, and racing compactors cannot publish different answers. Compaction never deletes anything.
 
-**Large segments.** A segment (or its `sparse.bin`) over 64 MiB is not sent as one PUT. It goes up in parts of 8 MiB, four at a time, to `segments/<id>/staging-<nonce>.bin`, then is copied to its key with put-if-absent (`CopyMode::Create`), so the byte compare and the race between two compactors work exactly as above. The staging object is deleted afterwards, and one a stopped run leaves is collected by `gc` once it is older than `min_age`. A merge whose output is expected over that size also writes its sections to spill files in an `itzma-<pid>` directory under the system temp directory as they fill, so it holds a few parts instead of its whole output. `Namespace::with_upload_options(UploadOptions)` changes the threshold, the part size (at least 5 MiB), the parts in flight and the spill directory. On a store that cannot copy with put-if-absent, an object up to `fallback_max` (256 MiB) is written with one PUT instead and a larger one fails. A multipart upload that never completed does not show in a listing, so give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day. The Azure adapter copies by reading the staging object back and writing it in one request, so on Azure a streamed segment is held whole while it is copied.
+**Large segments.** A segment (or its `sparse.bin`) over 64 MiB is not sent as one PUT. It goes up in parts of 8 MiB, four at a time, to `segments/<id>/staging-<nonce>.bin`, then is copied to its key with put-if-absent (`CopyMode::Create`), so the byte compare and the race between two compactors work exactly as above. The staging object is deleted afterwards, and one a stopped run leaves is collected by `gc` once it is older than `min_age`. A merge whose output is expected over that size also writes its sections to spill files in an `itzma-<pid>` directory under the system temp directory as they fill, so it holds a few parts instead of its whole output. `Namespace::with_upload_options(UploadOptions)` changes the threshold, the part size (at least 5 MiB), the parts in flight and the spill directory. On a store that cannot copy with put-if-absent, an object up to `fallback_max` (256 MiB) is written with one PUT instead and a larger one fails. The Azure adapter copies by reading the staging object back and writing it in one request, so on Azure a streamed segment is held whole while it is copied.
+
+> [!TIP]
+> A multipart upload that never completed does not show in a listing, so give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day.
 
 **`gc`** deletes segments that a merge or a later fold replaced, once they and their replacement are at least `min_age` old (default 24 hours), so readers still holding an old manifest have time to finish. With `fence_wal: true` it also replaces folded WAL objects with 8-byte fences, which keep put-if-absent working at their keys. WAL objects are never deleted. `dry_run` reports what it would do.
 
@@ -593,7 +601,10 @@ A batch with a sparse vector is written as WAL version 4 (5 with a key), which n
 
 **Alignment.** `FetchPolicy::align` rounds block reads out to a grid (64 KiB by default) so neighbouring reads share one cached window. It applies only behind a cache; with none, reads are exact, since nothing would share the extra bytes. On the synthetic `align-behind-cache` data (20,000 rows, a filter matching 20), reads with and without `align` were the same 413,672 bytes uncached; behind a cache the default fetched 474,436 from the origin against 413,672 with `align(1)`, the difference being what later reads share.
 
-**One directory, one store.** Entries on disk are named by object path and byte range, so two stores that hold a namespace of one name and share a cache directory would answer each other's reads. Set `NvmeOptions::owner` to a name for the store (the same in every process that opens it) and the directory keeps it in `.itzma-cache-owner`: a directory with no owner yet has its entries cleared first, since nothing says whose they are, and one that another owner claimed is refused when the `CacheStore` is built. The Python package names the store from its URL, endpoint and account for you, and a `memory://` store is its own owner. On the synthetic `cache-owner` data, with no owner store B's top 10 held ten of store A's ids; with owners the directory refused store B. With no owner set nothing is checked.
+> [!CAUTION]
+> With no `NvmeOptions::owner` set, nothing stops two stores that share a cache directory from answering each other's reads.
+
+**One directory, one store.** Entries on disk are named by object path and byte range, so two stores that hold a namespace of one name and share a cache directory would answer each other's reads. Set `NvmeOptions::owner` to a name for the store (the same in every process that opens it) and the directory keeps it in `.itzma-cache-owner`: a directory with no owner yet has its entries cleared first, since nothing says whose they are, and one that another owner claimed is refused when the `CacheStore` is built. The Python package names the store from its URL, endpoint and account for you, and a `memory://` store is its own owner. On the synthetic `cache-owner` data, with no owner store B's top 10 held ten of store A's ids; with owners the directory refused store B.
 
 **Staleness.** By default every query loads the manifest and lists the WAL, so it sees every write that landed before it. `Namespace::with_staleness(max_age)` lets a handle reuse its last view for up to `max_age`: a young view costs no request at all, and queries that arrive while it refreshes share one refresh. The handle's own writes are always visible; other writers' show up within `max_age`. Keep it far below `gc`'s `min_age`. In Python, `staleness=` on `open` and `create`.
 
@@ -700,7 +711,10 @@ Every fallible call returns `itzma_core::Result<T>` with `ItzmaError`, which is 
 
 ## Storage backends
 
-Anything that implements `object_store::ObjectStore` works: S3, GCS, Azure, local disk, memory. Itzma needs put-if-absent (writes, create) and conditional update (every manifest change: compaction, indexing, format upgrades). `InMemory` and S3 have both. `LocalFileSystem` has no conditional update, so on local disk you can create, write and query, but `compact`, `index` and the upgrades fail with a storage error.
+Anything that implements `object_store::ObjectStore` works: S3, GCS, Azure, local disk, memory. Itzma needs put-if-absent (writes, create) and conditional update (every manifest change: compaction, indexing, format upgrades). `InMemory` and S3 have both.
+
+> [!WARNING]
+> `LocalFileSystem` has no conditional update, so on local disk you can create, write and query, but `compact`, `index` and the upgrades fail with a storage error.
 
 The tests run against MinIO as well (`make test-s3`), which checks that conditional writes really are atomic under concurrent writers.
 

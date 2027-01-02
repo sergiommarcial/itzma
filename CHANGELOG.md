@@ -10,6 +10,11 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+### Deprecated
+
+- Python 3.10. 0.10.0 will need Python 3.11 or later, and 0.9.x is the last
+  series that runs on 3.10.
+
 ## [0.9.0] - 2027-01-01
 
 ### Changed
