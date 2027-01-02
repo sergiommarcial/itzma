@@ -753,12 +753,18 @@ make test             # unit, integration and doctests, each benchmark once
 make test-fast TESTS="query filter"   # library unit tests plus the named files
 make test-s3          # the tests against MinIO (needs docker)
 make lint             # fmt, clippy, rustdoc, cargo-deny, cargo-machete
+make boundaries       # imports against the context map (Python 3.11+)
+make diagrams-check   # diagrams and links against that map
 make py               # the Python bridge's checks (needs uv)
 make ci               # what CI runs on stable
 make bench            # timings, in-memory store
 ```
 
 Requires Rust 1.87 or newer (edition 2024).
+
+`itzma-core` is laid out by domain. [docs/diagrams](docs/diagrams/README.md)
+shows the contexts and what each one holds, and [the glossary](docs/glossary.md)
+defines the words.
 
 ## Releases
 

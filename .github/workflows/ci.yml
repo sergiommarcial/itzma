@@ -55,8 +55,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - name: release script tests
+      - name: script tests
         run: make release-test
+      # The code keeps to the context map, and the docs match it. Needs
+      # Python 3.11 or newer.
+      - run: make boundaries diagrams-check patterns
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The store adapters are not default members (their SDKs need newer
       # Rust than the 1.87 floor), so each is named on its own.

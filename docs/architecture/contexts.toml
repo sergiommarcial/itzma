@@ -1,0 +1,88 @@
+# The context map as data: contexts follow domain concepts.
+# `modules` are module paths under crates/itzma-core/src; an entry covers its
+# submodules unless they are listed themselves. `uses` is the target map, not
+# what the code does today (see import-graph.md for that).
+
+[document]
+name = "Document"
+kind = "core"
+modules = ["domain/document"]
+uses = []
+
+[durability]
+name = "Durability"
+kind = "supporting"
+modules = ["domain/durability"]
+uses = ["document"]
+
+[storage]
+name = "Storage lifecycle"
+kind = "supporting"
+modules = ["domain/storage"]
+uses = ["document", "durability"]
+
+[dense]
+name = "Dense vector"
+kind = "core"
+modules = ["domain/dense"]
+sealed = ["domain/dense"]
+uses = ["document", "durability", "storage", "attribute"]
+
+[sparse]
+name = "Sparse vector"
+kind = "core"
+modules = ["domain/sparse"]
+# Submodules no other module may name: the context's one entry.
+sealed = ["domain/sparse"]
+uses = ["document", "durability", "storage", "attribute"]
+
+[attribute]
+name = "Attribute"
+kind = "core"
+modules = ["domain/attribute"]
+uses = ["document", "durability", "storage"]
+
+[graphs]
+name = "Graph"
+kind = "core"
+modules = ["domain/graph"]
+# A graph source is a walk, then a search: it sits on top of Search, which
+# knows only the words a request asks it in (retrieval/graph_spec).
+uses = ["document", "durability", "storage", "attribute", "dense", "search"]
+
+[search]
+name = "Search"
+kind = "core"
+modules = ["domain/retrieval"]
+uses = ["document", "durability", "storage", "dense", "sparse", "attribute"]
+
+# How much a read may cost and how it is made cheap: any context may use it.
+[readpath]
+name = "Read path"
+kind = "supporting"
+foundation = true
+modules = ["domain/readpath"]
+uses = []
+
+# The one error type every context returns.
+[kernel]
+name = "Shared kernel"
+foundation = true
+modules = ["domain/error"]
+uses = []
+
+# Not a subdomain: any context may use it.
+[infra]
+name = "Infrastructure"
+kind = "generic"
+foundation = true
+modules = ["infrastructure"]
+uses = []
+
+# The application layer: the handle every context's use cases run through, and
+# the application services over all of them.
+[facade]
+name = "Application"
+facade = true
+modules = ["application", "lib"]
+uses = []

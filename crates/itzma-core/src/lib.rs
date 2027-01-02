@@ -130,54 +130,65 @@ pub struct ReadmeDoctest;
 #[doc = include_str!("../../../README.md")]
 pub struct RootReadmeDoctest;
 
-mod attr_index;
-pub mod attr_indexer;
-pub mod attrs;
-mod bloom;
-mod bound;
-mod budget;
-mod cache;
-mod columnar;
-pub mod columns;
-pub mod compaction;
-mod cpu;
-mod decoded;
-pub mod document;
-pub mod error;
-mod fetch;
-pub mod filter;
-mod gate;
-pub mod gc;
-pub mod geo;
-mod index;
-pub mod indexer;
-pub mod inspect;
-mod kernels;
-pub mod layer;
-pub mod lease;
-pub mod maintain;
-pub mod manifest;
-pub mod named;
-pub mod namespace;
-pub mod payload;
-pub mod predicate;
-mod put;
-pub mod quant;
-mod query;
-pub mod recover;
-pub mod retrieval;
-pub mod scan;
-pub mod schema_object;
-pub mod search;
-pub mod segment;
-pub mod sparse;
-mod sparse_index;
-pub mod sparse_indexer;
-mod sparse_query;
-mod stream;
-mod view;
-pub mod wal;
-mod wal_codec;
+mod application;
+mod domain;
+mod infrastructure;
+
+// The modules under their older paths, so a path names a module rather than
+// its layer. The public ones are the crate's API.
+pub(crate) use application::stream;
+pub use application::{inspect, maintain, namespace};
+pub(crate) use domain::{attribute, dense, durability, graph, readpath, storage};
+pub use domain::{document, error, retrieval, sparse};
+pub(crate) use infrastructure::{buffer, cpu};
+
+pub(crate) use attribute::attr_index;
+pub use attribute::{attr_indexer, attrs};
+pub(crate) use document::columnar;
+pub use document::{columns, layer};
+pub use durability::{lease, manifest, schema_object, wal};
+pub(crate) use durability::{put, wal_codec};
+pub(crate) use readpath::{budget, cache, decoded, fetch, gate};
+pub(crate) use retrieval::view;
+pub use retrieval::{filter, scan};
+pub(crate) use storage::bloom;
+pub use storage::{compaction, gc, recover, segment};
+
+/// Building the dense index of a segment.
+pub mod indexer {
+    pub use crate::dense::{
+        DEFAULT_MIN_ROWS, IndexKind, IndexOptions, IndexReport, default_nlist, default_nprobe,
+    };
+}
+/// Named vector fields.
+pub mod named {
+    pub use crate::dense::named_path;
+}
+/// Scalar quantization of dense vectors.
+pub mod quant {
+    pub use crate::dense::{Sq8Codec, Sq8Query};
+}
+/// Distances and the flat top-k over documents.
+pub mod search {
+    pub use crate::dense::{distance, flat_top_k};
+    pub use crate::document::hit::Hit;
+}
+/// Geographic points and the distances between them.
+pub mod geo {
+    pub use crate::document::geo::{EARTH_RADIUS_M, GeoPoint, MAX_RADIUS_M, distance_m};
+}
+/// The `payload.bin` sidecar's path.
+pub mod payload {
+    pub use crate::document::payload::payload_path;
+}
+/// Filters on attributes.
+pub mod predicate {
+    pub use crate::document::predicate::{AttrValue, Compare, Predicate, TextCompare};
+}
+/// Building the sparse inverted index.
+pub mod sparse_indexer {
+    pub use crate::sparse::{IndexSparseOptions, IndexSparseReport};
+}
 
 pub use attr_indexer::{IndexAttrsOptions, IndexAttrsReport};
 pub use attrs::{AttrSchema, AttrType};
@@ -187,6 +198,10 @@ pub use columns::{AttrColumn, DocColumns, NamedColumn, PayloadColumn, SparseColu
 pub use compaction::{Compaction, CompactionOptions};
 pub use cpu::{CpuThreads, configure_cpu};
 pub use decoded::{DEFAULT_DECODED_MAX_BYTES, DecodedCache, DecodedCacheOptions};
+pub use dense::{
+    DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, IndexKind, IndexOptions, IndexReport, QueryOptions,
+};
+pub use document::hit::Hit;
 pub use document::{
     ChunkIds, Document, MAX_CHUNK_WIDTH, MAX_VECTOR_FIELDS, Metric, Schema, SparseVector,
     VectorField, WalOp,
@@ -196,7 +211,6 @@ pub use fetch::FetchPolicy;
 pub use filter::{FilterOptions, FilterPage, Row};
 pub use gate::{DEFAULT_GATE_MAX_BYTES, DEFAULT_GATE_MAX_REQUESTS, GateOptions, GatedStore};
 pub use gc::{GcOptions, GcReport};
-pub use indexer::{IndexKind, IndexOptions, IndexReport};
 pub use lease::{DEFAULT_LEASE_RENEW, DEFAULT_LEASE_TTL, LeaseOptions, MaintenanceLease, Role};
 pub use maintain::{CompactTrigger, MaintenanceOptions, MaintenanceReport};
 pub use manifest::{AttrIndexEntry, IndexEntry, Manifest, SparseIndexEntry};
@@ -206,7 +220,6 @@ pub use put::{
     DEFAULT_FALLBACK_MAX, DEFAULT_PART_SIZE, DEFAULT_STREAM_ABOVE, DEFAULT_UPLOAD_CONCURRENCY,
     MIN_PART_SIZE, UploadOptions,
 };
-pub use query::{DEFAULT_RERANK, FILTER_FIRST_MAX_ROWS, QueryOptions};
 pub use recover::RecoverReport;
 pub use retrieval::{
     BaseExplain, BaseScore, Boost, Bound, Budget, ContextAssembly, ContextChunk, ContextHydrate,
@@ -226,11 +239,37 @@ pub use retrieval::{
     SourcePlan, SourceSpec, SourceStop, SourceTrace, SparseSource, Stage, StageTrace, Trace,
     TraceLevel, TracedId, TracedIds, UnitBudget, Window, source_depth,
 };
-pub use search::Hit;
 pub use segment::Matrix;
-pub use sparse_indexer::{IndexSparseOptions, IndexSparseReport};
-pub use sparse_query::SparseQueryOptions;
+pub use sparse::{IndexSparseOptions, IndexSparseReport, SparseQueryOptions};
 pub use stream::{
     DEFAULT_STREAM_DEPTH, DEFAULT_STREAM_TARGET_BYTES, StreamError, StreamOptions, StreamReport,
 };
 pub use wal::WriteKey;
+
+/// The sections a namespace's segments may have, for a schema with
+/// these named vector `fields`: the one place that names each concept's
+/// section, in the order they are written.
+pub(crate) fn sections(
+    fields: &std::collections::BTreeMap<String, document::VectorField>,
+) -> document::section::Sections {
+    use std::sync::Arc;
+    let mut sections: document::section::Sections = vec![
+        Arc::new(sparse::SparseSection),
+        Arc::new(document::payload::PayloadSection),
+    ];
+    sections.extend(fields.iter().map(|(field, of)| {
+        Arc::new(dense::NamedSection {
+            field: field.clone(),
+            dim: of.dim,
+        }) as Arc<dyn document::section::Section>
+    }));
+    sections
+}
+
+/// Whose index object is whose, as [`sections`] says for sidecars.
+pub(crate) const INDEX_NAMES: gc::IndexNames = gc::IndexNames {
+    dense: dense::index_generation_of,
+    sparse: sparse::index_generation_of,
+    attr: attr_index::generation_of,
+    named: dense::named_generation_of,
+};

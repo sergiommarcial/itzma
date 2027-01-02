@@ -10,9 +10,9 @@ use futures::TryStreamExt;
 use itzma_core::compaction::DEFAULT_MAX_SEGMENT_BYTES;
 use itzma_core::scan::ScanOptions;
 use itzma_core::{
-    AttrSchema, AttrType, CompactionOptions, Compare, Document, FilterOptions, GetOptions,
-    ItzmaError, Metric, Namespace, Predicate, Schema, SearchRequest, SparseQueryOptions, payload,
-    segment,
+    AttrSchema, AttrType, Compaction, CompactionOptions, Compare, Document, FilterOptions,
+    GetOptions, ItzmaError, Metric, Namespace, Predicate, Schema, SearchRequest,
+    SparseQueryOptions, payload, segment,
 };
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -377,4 +377,43 @@ async fn a_payload_get_does_not_ask_a_segment_the_manifest_says_has_none() {
         plain_ops + 2,
         "{payload_ops} against {plain_ops}"
     );
+}
+
+#[tokio::test]
+async fn a_merge_does_not_ask_a_segment_the_manifest_says_has_no_payloads() {
+    use common::faulty::FaultyStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let faulty = FaultyStore::new(Arc::new(InMemory::new()));
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let ns = Namespace::create(store, "docs", schema()).await.unwrap();
+    for i in 0..2 {
+        let mut d = doc(i, 50);
+        d.payload = None;
+        ns.upsert(vec![d]).await.unwrap();
+        ns.compact(&ROOMY).await.unwrap();
+    }
+    // A request for an object that is not there counts too, so hook the read.
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    faulty.before_get("payload.bin", async move {
+        seen.store(true, Ordering::SeqCst);
+    });
+    let done = ns
+        .compact(&CompactionOptions {
+            max_segments: 1,
+            ..ROOMY
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            done,
+            Compaction::Published {
+                merged_segments: 2,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert!(!asked.load(Ordering::SeqCst));
 }

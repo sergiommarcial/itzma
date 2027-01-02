@@ -1,9 +1,9 @@
 //! The indexed query: `Namespace::query_with`, the
-//! engine in `src/query.rs`, and how it uses `Namespace::index`'s indexes.
+//! engine in `src/domain/dense/query.rs`, and how it uses `Namespace::index`'s indexes.
 //!
 //! The stub-kind tests that check the engine never trusts what an algorithm
 //! returns (a row past the segment, a repeated row, too many rows) are unit
-//! tests inside `src/query.rs`, since the algorithm interface is crate-private.
+//! tests inside `src/domain/dense/query.rs`, since the algorithm interface is crate-private.
 //! Everything here goes through the public API with real, published indexes.
 
 mod common;

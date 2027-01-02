@@ -250,8 +250,8 @@ pub(crate) async fn build(
 pub(crate) type Stores = (Arc<dyn ObjectStore>, Arc<dyn ObjectStore>);
 
 /// The maintenance store and the query store for `raw`: both `raw` when no
-/// limit is given, else a maintenance gate and a query gate over it
-///. `limits` is the query gate's bytes and requests, then the
+/// limit is given, else a maintenance gate and a query gate over it.
+/// `limits` is the query gate's bytes and requests, then the
 /// maintenance gate's; all four or none.
 pub(crate) fn gates(raw: Arc<dyn ObjectStore>, limits: [Option<u64>; 4]) -> Result<Stores, String> {
     let gate = |bytes: u64, requests: u64| -> Result<Arc<dyn ObjectStore>, String> {

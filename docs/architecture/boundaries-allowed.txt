@@ -1,0 +1,3 @@
+domain/attribute -> domain/retrieval 2
+domain/graph -> application 2
+domain/retrieval -> application 1
