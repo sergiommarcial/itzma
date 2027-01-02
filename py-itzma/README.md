@@ -13,6 +13,8 @@ pip install "itzma[pyarrow]"    # Arrow input and output through pyarrow
 
 Wheels cover macOS (Apple silicon and Intel) and Linux (x86_64 and aarch64, glibc and musl), Python 3.10 and later. Elsewhere pip builds from the source distribution, which needs Rust.
 
+> **Deprecation:** Python 3.10 is deprecated and 0.10.0 will drop it. 0.9.x is the last series that runs on 3.10; move to Python 3.11 or later. On 3.10 there is no fixed `pyarrow` (26.0.1, for a flaw in its Brotli decoder).
+
 ## Install from source
 
 You need Rust (see `rust-version` in the root `Cargo.toml`) and [uv](https://docs.astral.sh/uv/).
