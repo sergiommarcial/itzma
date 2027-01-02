@@ -10,6 +10,8 @@ that section into the version's notes.
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-01
+
 ### Changed
 
 - The source of `itzma-core` is laid out by domain: `domain/`, one directory
