@@ -940,8 +940,7 @@ mod tests {
     }
 
     /// A merge that does not find a `vec-<field>.bin` the manifest names
-    /// stops: carrying on would write a segment without those vectors
-    ///.
+    /// stops: carrying on would write a segment without those vectors.
     #[tokio::test]
     async fn a_missing_named_sidecar_the_manifest_names_stops_the_merge() {
         let mut layer = Layer::new();

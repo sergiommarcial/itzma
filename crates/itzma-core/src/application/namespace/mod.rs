@@ -476,7 +476,7 @@ impl Namespace {
         self
     }
 
-    /// Set how this handle's compactions, merges and purges write segments
+    /// Set how this handle's compactions and merges write segments
     /// and return the handle: an object over
     /// [`UploadOptions::stream_above`] goes up in parts through a staging key
     /// and a conditional copy, which needs a store that supports

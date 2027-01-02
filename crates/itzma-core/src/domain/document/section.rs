@@ -1,6 +1,6 @@
 //! The segment section port: what a concept keeps in an object of
 //! its own beside a segment's rows. Each concept implements it for its own
-//! format; storage writes, merges, digests and checks every section the same
+//! format; storage writes, merges, lists and checks every section the same
 //! way and names none. Row `i` of a section belongs to row `i` of the
 //! segment's documents.
 
@@ -23,7 +23,7 @@ use crate::fetch::FetchPolicy;
 /// written. An empty list writes and reads none.
 pub(crate) type Sections = Vec<Arc<dyn Section>>;
 
-/// Which section, as the manifest's digests name them.
+/// Which section, as the manifest lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Slot {
     /// `sparse.bin`.
@@ -92,13 +92,13 @@ pub(crate) trait SectionRows: Send + Sync {
 
 /// One sidecar object of a segment.
 pub(crate) trait Section: Send + Sync {
-    /// Which digest it is recorded under.
+    /// Which list of the manifest it goes in.
     fn slot(&self) -> Slot;
     /// Its object key in segment `id`.
     fn path(&self, namespace: &str, id: &str) -> Path;
     /// A new, empty writer.
     fn writer(&self) -> Box<dyn SectionWriter>;
-    /// Whether a segment whose digests name this object may be read without it.
+    /// Whether a segment the manifest lists this object for may be read without it.
     fn required_when_digested(&self) -> bool;
     /// Open it to read by rows, or `None` when the segment has none.
     fn open<'a>(

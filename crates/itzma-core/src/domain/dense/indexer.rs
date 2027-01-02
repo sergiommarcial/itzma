@@ -272,7 +272,7 @@ pub(crate) async fn index_segment(
 /// vectors in the field's sidecar. Index rows number the sidecar's present
 /// rows, the field's `dim` and `metric` apply, and a segment with no vector
 /// for the field, or fewer than `min_rows`, is skipped, unless
-/// `expect_sidecar` says the manifest's digests record one, when its absence
+/// `expect_sidecar` says the manifest lists one, when its absence
 /// is an error.
 ///
 /// # Errors
@@ -301,7 +301,7 @@ pub(crate) async fn index_named_segment(
     let sidecar = crate::dense::named::named_path(namespace, id, field);
     let bytes = match crate::dense::named::fetch_bytes(store, &sidecar, &budget, policy).await {
         Ok(bytes) => bytes,
-        // A sidecar the manifest's digests name is damage, not "no vectors".
+        // A sidecar the manifest lists is damage, not "no vectors".
         Err(e) if crate::dense::named::is_missing(&e) && !expect_sidecar => {
             return Ok(Outcome::SkippedSmall);
         }

@@ -270,7 +270,7 @@ async fn inspect_reports_a_named_index_the_store_lost() {
     );
 }
 
-/// A sidecar the manifest's digests name but the store lost is damage, not
+/// A sidecar the manifest lists but the store lost is damage, not
 /// "no vectors here": an index build refuses instead of skipping the segment.
 #[tokio::test]
 async fn indexing_a_field_whose_recorded_sidecar_is_gone_is_corrupt_segment() {

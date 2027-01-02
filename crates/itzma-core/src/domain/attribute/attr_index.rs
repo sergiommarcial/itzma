@@ -232,7 +232,7 @@ pub(crate) fn build(rows: u32, fields: &BTreeMap<String, FieldBuild>) -> Bytes {
 }
 
 /// A cursor over the object's bytes, bounds-checked, raising
-/// `CorruptAttrIndex` (mirrors `the sparse index's `Reader``).
+/// `CorruptAttrIndex` (mirrors the sparse index's `Reader`).
 struct Reader<'a> {
     path: &'a str,
     buf: &'a [u8],
@@ -461,7 +461,7 @@ pub(crate) fn open_bytes_for_check(path: &str, bytes: &[u8], rows: u64) -> Resul
 }
 
 /// How many bytes the first request asks for — enough for most segments'
-/// whole object in one round trip (mirrors `the sparse index's `HEAD_GUESS``).
+/// whole object in one round trip (mirrors the sparse index's `HEAD_GUESS`).
 const HEAD_GUESS: u64 = 64 * 1024;
 
 /// One charged `GET` of `range`.

@@ -635,7 +635,7 @@ async fn open_source<'a>(
 
 /// A run of unindexed segments as one layer whose documents carry the query's
 /// named field: each segment read whole with its sidecar, a sidecar
-/// the manifest's digests name but the store lost being damage, and the
+/// the manifest lists but the store lost being damage, and the
 /// segments overlaid oldest to newest.
 async fn read_named_run(q: &Query<'_>, ids: &[String], manifest: &Manifest) -> Result<Layer> {
     let Some(field) = q.field else {

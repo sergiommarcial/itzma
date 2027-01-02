@@ -22,6 +22,8 @@ that section into the version's notes.
   `retrieval::filter`, `retrieval::scan`, `document::columns`,
   `document::layer`, and `IndexSparseOptions`, `IndexSparseReport` and
   `SparseQueryOptions` under `sparse`.
+- `manifest::SEGMENT_FORMAT_VERSION` and `manifest::DEFAULT_SEGMENT_FORMAT`,
+  the same values as `segment::FORMAT_VERSION` and `segment::DEFAULT_FORMAT`.
 
 ### Compatibility
 

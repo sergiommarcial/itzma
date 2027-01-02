@@ -1,5 +1,5 @@
-//! What a candidate source writes down while it works, when a search is traced
-//!. Search assembles these records into the `Trace` it reports.
+//! What a candidate source writes down while it works, when a search is traced.
+//! Search assembles these records into the `Trace` it reports.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -121,16 +121,14 @@ pub enum DropReason {
     PinMissing,
     /// Its group already held the request's cap of hits.
     GroupFull,
-    /// Another hit already had its fingerprint or a near-identical vector
-    ///.
+    /// Another hit already had its fingerprint or a near-identical vector.
     Duplicate,
     /// A chunk a context wanted that is not available to it: it has no live
     /// record, or the request's filter excludes it. The two are not
     /// told apart and neither is named, so a trace cannot be used to find out
     /// that a record the filter hides exists.
     Missing,
-    /// A chunk a context wanted that would have gone over its budget
-    ///.
+    /// A chunk a context wanted that would have gone over its budget.
     OverBudget,
 }
 

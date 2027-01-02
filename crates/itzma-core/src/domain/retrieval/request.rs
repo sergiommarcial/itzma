@@ -133,8 +133,8 @@ pub struct SearchRequest {
     /// request can filter one area and measure from another point.
     #[serde(default)]
     pub geo_distance: Option<GeoDistance>,
-    /// Terms added to each candidate's base relevance, in this order
-    ///. Boosts reach only the records the sources returned; a
+    /// Terms added to each candidate's base relevance, in this order.
+    /// Boosts reach only the records the sources returned; a
     /// record outside every source's depth cannot be promoted, however close
     /// or fresh. At most [`MAX_BOOSTS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1654,8 +1654,8 @@ pub struct SparseSource {
     /// see [`DenseSource::depth`].
     #[serde(default)]
     pub depth: Option<usize>,
-    /// Drop a match whose dot product is below this, before fusion
-    ///. Equal passes. Finite.
+    /// Drop a match whose dot product is below this, before fusion.
+    /// Equal passes. Finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_score: Option<f32>,
     /// A name for the source; see [`DenseSource::label`].

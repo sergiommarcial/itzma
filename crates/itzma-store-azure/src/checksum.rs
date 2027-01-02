@@ -2,8 +2,8 @@
 //!
 //! `azure_storage_blob` 1.1's `upload` gives no way to send one: a body up to
 //! 4 MiB goes up in one Put Blob that takes only the stored, unchecked
-//! Content-MD5 property, and a larger one is staged in blocks without any
-//!. A policy sees every request just before it leaves, body
+//! Content-MD5 property, and a larger one is staged in blocks without any.
+//! A policy sees every request just before it leaves, body
 //! included, so it adds the header the service checks, with no request of
 //! its own.
 

@@ -60,15 +60,15 @@ const V4: u32 = 4;
 /// Version 4's body with version 3's idempotency key in the header. Keyed.
 const V5: u32 = 5;
 /// Version 6: a flags byte after `body_len` says which of a key, a sparse
-/// column and a payload column the object has. Written only with a payload
-/// column.
+/// column, a payload column and a named column the object has. Written only
+/// with a payload or a named column.
 const V6: u32 = 6;
 const FLAG_KEY: u8 = 1;
 const FLAG_SPARSE: u8 = 2;
 /// A payload column after the sparse column. Flag value 4 is unassigned.
 const FLAG_PAYLOAD: u8 = 8;
 /// A named-vector column after the payload column. A version 6
-/// object has an envelope, a payload column, a named column or any of them.
+/// object has a payload column, a named column or both.
 const FLAG_NAMED: u8 = 16;
 /// The most named fields one body holds, which is the most a schema declares.
 const MAX_NAMED_FIELDS: usize = crate::document::MAX_VECTOR_FIELDS;

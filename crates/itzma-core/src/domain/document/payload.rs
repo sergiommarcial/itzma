@@ -28,7 +28,7 @@
 //! The whole decoder checks both; the ranged reader opens with the trailer
 //! alone and trusts the rest as the ranged segment reader trusts its Bloom
 //! filter, since a leading-magic check would cost the request the suffix read
-//! saves. `verify` and the digests cover what it does not read.
+//! saves.
 
 use std::ops::Range;
 
@@ -1075,7 +1075,7 @@ mod tests {
     /// The ranged reader is held to the whole decoder's standard: every
     /// truncation of the object is refused at open, and no flipped byte makes
     /// the open or a read panic (a damaged block is an error or, where only
-    /// payload bytes changed, different bytes that `verify`'s digests catch).
+    /// payload bytes changed, different bytes).
     #[tokio::test]
     async fn the_ranged_reader_survives_every_truncation_and_bit_flip() {
         let good = reference_encode(&text_layer(300)).unwrap();

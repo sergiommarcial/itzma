@@ -575,8 +575,8 @@ impl Section for SparseSection {
     fn writer(&self) -> Box<dyn SectionWriter> {
         Box::new(SparseWriter::new())
     }
-    // A segment with no sparse document has no object, and the digests are
-    // not asked: the rule before the port, kept.
+    // The manifest does not list sparse sidecars, so a segment without one
+    // is a segment with no sparse document.
     fn required_when_digested(&self) -> bool {
         false
     }

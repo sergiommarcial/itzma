@@ -17,7 +17,7 @@ use crate::layer::Layer;
 #[derive(Clone)]
 pub(crate) struct Wanted {
     pub(crate) section: Arc<dyn Section>,
-    /// Its absence is damage: the manifest's digests name it.
+    /// Its absence is damage: the manifest lists it.
     pub(crate) required: bool,
 }
 

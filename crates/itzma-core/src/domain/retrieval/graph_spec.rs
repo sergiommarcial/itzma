@@ -225,8 +225,7 @@ impl EdgeSpec {
 ///
 /// Records that are only reachable through the walk rank behind the nearest
 /// ones. To bring them in, set the request's `diversity` with a `GroupBy` on
-/// a grouping attribute of the searched namespace; on the spike's
-/// fixture a cap of 10 per group did not lower NDCG.
+/// a grouping attribute of the searched namespace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GraphSource {
